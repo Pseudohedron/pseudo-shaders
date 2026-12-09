@@ -7,6 +7,8 @@
 
 #include "Common/FrameBuffer.hlsli"
 #include "Common/MotionBlur.hlsli"
+#include "Common/ReverseZ.hlsli"
+#include "Common/VR.hlsli"
 #include "PostProcessing/common.hlsli"
 
 // Textures and buffers
@@ -114,7 +116,7 @@ float2 GetVelocityTexCoord(float2 targetTexCoord)
 	// Sample center pixel data
 	float2 texCoord = (pixelPos + 0.5f) / float2(dimensions);
 	float4 centerColor = TexColor.SampleLevel(LinearSampler, texCoord, 0);
-	float centerDepth = TexDepth.SampleLevel(PointSampler, texCoord, 0);
+	float centerDepth = FrameBuffer::ToStandardDepth(TexDepth.SampleLevel(PointSampler, texCoord, 0));
 	float2 centerVelocity = TexVelocity.SampleLevel(PointSampler, GetVelocityTexCoord(texCoord), 0).xy;
 
 	centerVelocity *= g_VelocityParams.x;
@@ -146,16 +148,19 @@ float2 GetVelocityTexCoord(float2 targetTexCoord)
 
 	float centerVelocityLen = length(centerVelocity);
 
+	// Blur direction can point anywhere and the radius can reach g_MaxBlurRadius
+	// pixels, which can cross the packed stereo buffer's eye seam; clamp per-eye.
+	uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(texCoord);
+
 	// Initialize for sampling
 	float4 sum = float4(0.0f, 0.0f, 0.0f, 0.0f);
-	uint sampleCount = uint(g_SampleCount);
-	uint halfSampleCount = sampleCount / 2u;
 	float pixelToSampleUnitsScale = float(g_SampleCount) / blurLength;
+	int samplePairCount = g_SampleCount >> 1;
 
 	// Sample in pairs (mirrored)
-	for (uint i = 0; i < halfSampleCount; i++) {
+	for (int i = 0; i < samplePairCount; i++) {
 		// Calculate offset
-		float offset = (float(i) + 0.5f) / float(halfSampleCount) * blurLength;
+		float offset = (float(i) + 0.5f) / float(samplePairCount) * blurLength;
 		offset += GetDitheredOffset(pixelPos, i);
 
 		// Sample pairs in opposite directions
@@ -164,10 +169,12 @@ float2 GetVelocityTexCoord(float2 targetTexCoord)
 
 		float2 sampleTexCoordsFwd = (pixelPos + pixelOffsetFwd + 0.5f) / float2(dimensions);
 		float2 sampleTexCoordsBck = (pixelPos + pixelOffsetBck + 0.5f) / float2(dimensions);
+		sampleTexCoordsFwd = Stereo::ClampToEyeUV(sampleTexCoordsFwd, eyeIndex);
+		sampleTexCoordsBck = Stereo::ClampToEyeUV(sampleTexCoordsBck, eyeIndex);
 
 		// Sample depth and velocity
-		float sampleDepthFwd = TexDepth.SampleLevel(PointSampler, sampleTexCoordsFwd, 0);
-		float sampleDepthBck = TexDepth.SampleLevel(PointSampler, sampleTexCoordsBck, 0);
+		float sampleDepthFwd = FrameBuffer::ToStandardDepth(TexDepth.SampleLevel(PointSampler, sampleTexCoordsFwd, 0));
+		float sampleDepthBck = FrameBuffer::ToStandardDepth(TexDepth.SampleLevel(PointSampler, sampleTexCoordsBck, 0));
 
 		float4 rawVelocityDepthFwd = TexVelocity.SampleLevel(PointSampler, GetVelocityTexCoord(sampleTexCoordsFwd), 0);
 		float4 rawVelocityDepthBck = TexVelocity.SampleLevel(PointSampler, GetVelocityTexCoord(sampleTexCoordsBck), 0);
@@ -198,8 +205,8 @@ float2 GetVelocityTexCoord(float2 targetTexCoord)
 	}
 
 	// Normalize
-	sum.rgb *= 1.0f / float(sampleCount);
-	sum.w *= 1.0f / float(sampleCount);
+	sum.rgb *= 1.0f / float(g_SampleCount);
+	sum.w *= 1.0f / float(g_SampleCount);
 
 	// Final blend with background
 	float4 outputColor = float4(

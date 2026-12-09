@@ -127,11 +127,11 @@ namespace
 	const char* GetSectionDescription(std::string_view id)
 	{
 		if (id == Ids::kShadersCache)
-			return T("menu.settings.desc_shaders_cache", "Whether Community Shaders replaces the game's shaders, how compiled shaders are cached, and how many threads compile them.");
+			return T("menu.settings.desc_shaders_cache", "Whether {brand} replaces the game's shaders, how compiled shaders are cached, and how many threads compile them.");
 		if (id == Ids::kKeybindings)
 			return T("menu.settings.desc_keybindings", "Keys that open the menu and editors, toggle overlays, take screenshots and drive debugging.");
 		if (id == Ids::kLanguage)
-			return T("menu.settings.desc_language", "The language of the Community Shaders menu.");
+			return T("menu.settings.desc_language", "The language of the {brand} menu.");
 		if (id == Ids::kTheme)
 			return T("menu.settings.desc_theme", "Pick a theme preset, or save the current look as your own theme.");
 		if (id == Ids::kFonts)
@@ -141,13 +141,13 @@ namespace
 		if (id == Ids::kStyling)
 			return T("menu.settings.desc_styling", "Animations, layout, spacing and rounding, and the surfaces behind cards, toasts and panels.");
 		if (id == Ids::kHeaderEffects)
-			return T("menu.settings.desc_header_effects", "The header's icons and layout, the status bar, and effects such as background blur and menu fade.");
+			return T("menu.settings.desc_header_effects", "Editor action icons, background blur, menu fade and the cursor.");
 		if (id == Ids::kDeveloper)
-			return T("menu.advanced.desc_developer", "Developer mode, shader compiler flags and build statistics, for working on Community Shaders itself.");
+			return T("menu.advanced.desc_developer", "Developer mode, shader compiler flags and build statistics, for working on {brand} itself.");
 		if (id == Ids::kLogging)
-			return T("menu.advanced.desc_logging", "How much goes into CommunityShaders.log, extra shader defines, and quick access to the logs.");
+			return T("menu.advanced.desc_logging", "How much goes into OpenShaders.log, extra shader defines, and quick access to the logs.");
 		if (id == Ids::kShaderDebug)
-			return T("menu.advanced.desc_shader_debug", "Choose which game shaders Community Shaders replaces, to compare against vanilla or isolate a problem.");
+			return T("menu.advanced.desc_shader_debug", "Choose which game shaders {brand} replaces, to compare against vanilla or isolate a problem.");
 		if (id == Ids::kActiveShaders)
 			return T("menu.advanced.desc_active_shaders", "Shaders drawn in the last second. Click a row to block that shader, right-click to copy its details.");
 		if (id == Ids::kTesting)
@@ -165,7 +165,7 @@ namespace
 		{
 			MenuFonts::FontRoleGuard titleFont(Menu::FontRole::Title);
 			ImGui::SetWindowFontScale(titleScale);
-			ImGui::TextUnformatted(GetSectionTitle(section.id));
+			ImGui::TextWrapped("%s", GetSectionTitle(section.id));
 			ImGui::SetWindowFontScale(1.0f);
 		}
 		{
@@ -200,8 +200,13 @@ namespace
 			}
 
 			ImGui::PushID(section.id.data(), section.id.data() + section.id.size());
-			if (Util::Selectable(GetSectionTitle(section.id), state.section == section.id))
+			const char* title = GetSectionTitle(section.id);
+			if (Util::Selectable("##Section", state.section == section.id))
 				state.section = std::string(section.id);
+			const ImVec2 rowMin = ImGui::GetItemRectMin();
+			const float textX = rowMin.x + Util::Surface::ListHighlightTextInset() + ImGui::GetStyle().ItemInnerSpacing.x;
+			const ImVec2 textPos(textX, Util::CenterTextTopY(rowMin.y, ImGui::GetItemRectSize().y));
+			ImGui::GetWindowDrawList()->AddText(textPos, ImGui::GetColorU32(ImGuiCol_Text), title);
 			if (section.id == Ids::kTheme && SettingsTabRenderer::IsThemeDirty()) {
 				const ImVec2 min = ImGui::GetItemRectMin();
 				const ImVec2 max = ImGui::GetItemRectMax();
@@ -226,6 +231,8 @@ namespace
 
 void SettingsPageRenderer::Render(PageState& state)
 {
+	if (state.section == Ids::kBehavior || state.section == Ids::kSurfaces)
+		state.section = std::string(Ids::kStyling);
 	if (!IsKnownSection(state.section))
 		state.section = std::string(GetFirstSection());
 
@@ -245,6 +252,8 @@ void SettingsPageRenderer::Render(PageState& state)
 
 void SettingsPageRenderer::RenderSectionList(PageState& state)
 {
+	if (state.section == Ids::kBehavior || state.section == Ids::kSurfaces)
+		state.section = std::string(Ids::kStyling);
 	if (!IsKnownSection(state.section))
 		state.section = std::string(GetFirstSection());
 	RenderNav(state);
@@ -276,4 +285,12 @@ std::optional<std::string_view> SettingsPageRenderer::GetAliasSection(std::strin
 	if (pageId == MenuPageIds::kAdvanced)
 		return FirstSectionOf(Group::Advanced).id;
 	return std::nullopt;
+}
+
+void SettingsPageRenderer::OpenSection(std::string_view id)
+{
+	if (id == SettingsSectionIds::kBehavior || id == SettingsSectionIds::kSurfaces)
+		id = SettingsSectionIds::kStyling;
+	globals::menu->GetSettings().LastSettingsSection = std::string(IsKnownSection(id) ? id : GetFirstSection());
+	globals::menu->SelectFeatureMenu(std::string(MenuPageIds::kSettings));
 }

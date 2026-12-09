@@ -78,9 +78,9 @@ namespace LandscapeSeams
 			float weight = WEIGHT;                                                                                                                                                         \
 			float4 landColor = SampleTerrainColor(COLOR_TEX, SampColorSampler, uv, sharedOffset, LandscapeSeams::HasFlag(LandscapeSeams::FlagPbr, INDEX));                                 \
 			float3 landColorRGB = landColor.rgb;                                                                                                                                           \
-			[branch] if (!LandscapeSeams::HasFlag(LandscapeSeams::FlagPbr, INDEX) && !LandscapeLayers::LinearLighting)                                                                     \
+			[branch] if (!LandscapeSeams::HasFlag(LandscapeSeams::FlagPbr, INDEX) && !ENABLE_LL)                                                                                           \
 			{                                                                                                                                                                              \
-				landColorRGB = TransferFunctions::Gamma22ToLinear(landColorRGB / Color::PBRLightingScale);                                                                                 \
+				landColorRGB = Color::SrgbToLinear(landColorRGB / Color::PBRLightingScale);                                                                                                \
 			}                                                                                                                                                                              \
 			float landAlpha = landColor.a;                                                                                                                                                 \
 			float4 landNormal = SampleTerrain(NORM_TEX, SampColorSampler, uv, sharedOffset);                                                                                               \

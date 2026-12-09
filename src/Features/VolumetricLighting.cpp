@@ -6,6 +6,7 @@
 #include "ShaderCache.h"
 #include "State.h"
 #include "Utils/Game.h"
+#include "Utils/UI.h"
 
 #define I18N_KEY_PREFIX "feature.volumetric_lighting."
 
@@ -26,14 +27,22 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 
 void VolumetricLighting::DrawSettings()
 {
+	// VR pre-allocates VL render targets at boot, so a runtime toggle can't
+	// resize them -- gate only in VR. Non-VR resizes live.
 	if (ImGui::Checkbox(T(TKEY("enable_exteriors"), "Enable Volumetric Lighting in Exteriors"), &settings.ExteriorEnabled))
 		SetupVL();
+	if (globals::game::isVR)
+		Util::UI::RestartGatedAnnotate(bootSnapshot, settings, &Settings::ExteriorEnabled,
+			T(TKEY("enable_exteriors_tooltip"), "Volumetric god-rays / fog scattering in exterior cells."));
 
 	if (settings.ExteriorEnabled)
 		DrawVolumetricLightingSettings(settings.ExteriorQuality, settings.ExteriorCustomSize, false, !inInterior);
 
 	if (ImGui::Checkbox(T(TKEY("enable_interiors"), "Enable Volumetric Lighting in Interiors"), &settings.InteriorEnabled))
 		SetupVL();
+	if (globals::game::isVR)
+		Util::UI::RestartGatedAnnotate(bootSnapshot, settings, &Settings::InteriorEnabled,
+			T(TKEY("enable_interiors_tooltip"), "Volumetric god-rays / fog scattering in interior cells."));
 
 	if (settings.InteriorEnabled)
 		DrawVolumetricLightingSettings(settings.InteriorQuality, settings.InteriorCustomSize, true, inInterior);
@@ -41,7 +50,6 @@ void VolumetricLighting::DrawSettings()
 
 void VolumetricLighting::DrawVolumetricLightingSettings(int32_t& quality, TextureSize& customSize, const bool isInterior, const bool inLocationType)
 {
-	auto& [Width, Height, Depth] = FetchCurrentSizeInUnits(isInterior);
 	const char* qualityNames[] = {
 		T(TKEY("quality_low"), "Low"),
 		T(TKEY("quality_medium"), "Medium"),
@@ -54,89 +62,37 @@ void VolumetricLighting::DrawVolumetricLightingSettings(int32_t& quality, Textur
 			SetupVL();
 	}
 
-	const bool isCustomQuality = static_cast<Quality>(quality) == Quality::Custom;
-	if (!isCustomQuality)
-		ImGui::BeginDisabled();
+	const auto selected = static_cast<Quality>(quality);
+	TextureSize preview = defaultSizeHigh;
+	if (selected == Quality::Low)
+		preview = *gVolumetricLightingSizeLow;
+	else if (selected == Quality::Medium)
+		preview = *gVolumetricLightingSizeMedium;
 
-	if (ImGui::SliderInt(isInterior ? T(TKEY("interior_width"), "Interior Width") : T(TKEY("exterior_width"), "Exterior Width"), &Width, 1, 20, FromUnits(Width, 32), ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput)) {
-		customSize.Width = Width * 32;
-		if (inLocationType)
-			SetupVL();
-	}
-
-	if (ImGui::SliderInt(isInterior ? T(TKEY("interior_height"), "Interior Height") : T(TKEY("exterior_height"), "Exterior Height"), &Height, 1, 20, FromUnits(Height, 32), ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput)) {
-		customSize.Height = Height * 32;
-		if (inLocationType)
-			SetupVL();
-	}
-
-	if (ImGui::SliderInt(isInterior ? T(TKEY("interior_depth"), "Interior Depth") : T(TKEY("exterior_depth"), "Exterior Depth"), &Depth, 1, 64, FromUnits(Depth, 10), ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput)) {
-		customSize.Depth = Depth * 10;
-		if (inLocationType)
-			SetupVL();
-	}
-
-	if (!isCustomQuality)
-		ImGui::EndDisabled();
-}
-
-inline const char* VolumetricLighting::FromUnits(const int32_t value, const int32_t unitScale)
-{
-	static std::string s;
-	s = std::to_string(value * unitScale);
-	return s.c_str();
-}
-
-VolumetricLighting::TextureSize& VolumetricLighting::FetchCurrentSizeInUnits(const bool interior)
-{
-	auto& size = interior ? interiorSizeInUnits : exteriorSizeInUnits;
-	if (interior) {
-		switch (static_cast<Quality>(settings.InteriorQuality)) {
-		case Quality::Low:
-			size = *gVolumetricLightingSizeLow;
-			break;
-		case Quality::Medium:
-			size = *gVolumetricLightingSizeMedium;
-			break;
-		case Quality::High:
-			size = defaultSizeHigh;
-			break;
-		case Quality::Custom:
-			size = settings.InteriorCustomSize;
-			break;
-		default:
-			break;
-		}
-	} else {
-		switch (static_cast<Quality>(settings.ExteriorQuality)) {
-		case Quality::Low:
-			size = *gVolumetricLightingSizeLow;
-			break;
-		case Quality::Medium:
-			size = *gVolumetricLightingSizeMedium;
-			break;
-		case Quality::High:
-			size = defaultSizeHigh;
-			break;
-		case Quality::Custom:
-			size = settings.ExteriorCustomSize;
-			break;
-		default:
-			break;
-		}
-	}
-
-	size.Height /= 32;
-	size.Width /= 32;
-	size.Depth /= 10;
-
-	return size;
+	const bool custom = selected == Quality::Custom;
+	auto& size = custom ? customSize : preview;
+	ImGui::BeginDisabled(!custom);
+	auto drawDimension = [](const char* label, int& texels, int step, int maxSteps) {
+		return SettingsControl::InterceptInt(label, texels, [&](int& value) {
+			int units = value / step;
+			if (!ImGui::SliderInt(label, &units, 1, maxSteps, std::to_string(value).c_str(), ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput))
+				return false;
+			value = units * step;
+			return true;
+		});
+	};
+	bool changed = drawDimension(isInterior ? T(TKEY("interior_width"), "Interior Width") : T(TKEY("exterior_width"), "Exterior Width"), size.Width, 32, 20);
+	changed |= drawDimension(isInterior ? T(TKEY("interior_height"), "Interior Height") : T(TKEY("exterior_height"), "Exterior Height"), size.Height, 32, 20);
+	changed |= drawDimension(isInterior ? T(TKEY("interior_depth"), "Interior Depth") : T(TKEY("exterior_depth"), "Exterior Depth"), size.Depth, 10, 64);
+	ImGui::EndDisabled();
+	if (changed && inLocationType && custom)
+		SetupVL();
 }
 
 void VolumetricLighting::ApplyIfChanged(const Settings& previous)
 {
 	// Before the first EarlyPrepass the game addresses aren't ready; that pass applies the settings itself
-	if (initialised && settings != previous)
+	if (loaded && initialised && gVolumetricLightingSizeHigh && settings != previous)
 		SetupVL();
 }
 
@@ -164,18 +120,38 @@ void VolumetricLighting::RestoreDefaultSettings()
 {
 	const Settings previous = settings;
 	settings = {};
+	if (globals::game::isVR) {
+		Util::ResetGameSettingsToDefaults(hiddenVRSettings);
+		// The reset overwrote the VR toggles, so push them even when the settings did not change.
+		if (loaded && initialised && gVolumetricLightingSizeHigh)
+			SetupVL();
+		return;
+	}
 	ApplyIfChanged(previous);
-}
-
-void VolumetricLighting::DataLoaded()
-{
 }
 
 void VolumetricLighting::PostPostLoad()
 {
-	gVolumetricLightingSizeLow = reinterpret_cast<TextureSize*>(REL::RelocationID(527970, 414916).address());
-	gVolumetricLightingSizeMedium = reinterpret_cast<TextureSize*>(REL::RelocationID(527973, 414919).address());
-	gVolumetricLightingSizeHigh = reinterpret_cast<TextureSize*>(REL::RelocationID(527976, 414922).address());
+	bootSnapshot.LatchIfNeeded(settings);
+	if (globals::game::isVR) {
+		if (settings.ExteriorEnabled || settings.InteriorEnabled)
+			EnableBooleanSettings(hiddenVRSettings, GetName());
+		auto address = REL::RelocationID(100475, 0).address() + 0x45b;  // AE not needed, VR only hook
+		logger::info("[{}] Hooking CopyResource at {:x}", GetName(), address);
+		REL::safe_fill(address, REL::NOP, 7);
+		stl::write_thunk_call<CopyResource>(address);
+
+		// Skip volumetric lighting rendering
+		REL::safe_write(REL::RelocationID(35560, 0).address() + REL::Relocate(0x254, 0), &REL::JMP8, 1);
+		// Move it to render after depth to ensure camera matches rest of scene
+		stl::write_thunk_call<RenderDepth>(REL::RelocationID(35560, 0).address() + REL::Relocate(0x2EE, 0));
+	}
+
+	static_assert(sizeof(TextureSize) == 12);
+	auto* const textureSizes = reinterpret_cast<TextureSize*>(REL::RelocationID(527970, 414916).address());
+	gVolumetricLightingSizeLow = textureSizes;
+	gVolumetricLightingSizeMedium = textureSizes + 1;
+	gVolumetricLightingSizeHigh = textureSizes + 2;
 	defaultSizeHigh = *gVolumetricLightingSizeHigh;
 
 	// Ensure the VL raymarch compute shader is only dispatched once, rather than once for every level of depth
@@ -193,8 +169,11 @@ void VolumetricLighting::SetupResources()
 
 void VolumetricLighting::EarlyPrepass()
 {
-	int32_t width = static_cast<int32_t>(globals::game::graphicsState->screenWidth);
-	int32_t height = static_cast<int32_t>(globals::game::graphicsState->screenHeight);
+	// globals::game::graphicsState->screenWidth/Height is the desktop preview window's resolution on
+	// VR, not the HMD's -- use the same nominal size UpdateGrass/HiZPyramid derive from the live
+	// render target.
+	int32_t width = static_cast<int32_t>(globals::state->screenSize.x);
+	int32_t height = static_cast<int32_t>(globals::state->screenSize.y);
 
 	if (width != fullScreenX || height != fullScreenY) {
 		blurHCS = nullptr;
@@ -213,6 +192,10 @@ void VolumetricLighting::EarlyPrepass()
 	vlData.screenY = std::max(1, static_cast<int32_t>(renderSize.y));
 	vlData.screenXMin1 = vlData.screenX - 1;
 	vlData.screenYMin1 = vlData.screenY - 1;
+	vlData.eyeWidth = Util::EyeWidth(vlData.screenX);
+	const int32_t maximumEyeWidth = globals::game::isVR ? vlData.screenX - vlData.eyeWidth : vlData.screenX;
+	vlData.horizontalGroupsPerEye =
+		(maximumEyeWidth + BlurThreadGroupSizeX - BlurWindow * 2u - 1u) / (BlurThreadGroupSizeX - BlurWindow * 2u);
 	vlDataCB->Update(vlData);
 
 	const auto interiorCell = RE::TES::GetSingleton()->interiorCell;
@@ -232,28 +215,32 @@ void VolumetricLighting::EarlyPrepass()
 void VolumetricLighting::SetupVL()
 {
 	if (inInterior) {
-		*globals::game::bEnableVolumetricLighting = settings.InteriorEnabled && inInteriorWithSun;
+		if (globals::game::isVR)
+			SetBooleanSettings(hiddenVRSettings, GetName(), settings.InteriorEnabled && inInteriorWithSun);
+		else
+			*globals::game::bEnableVolumetricLighting = settings.InteriorEnabled && inInteriorWithSun;
 		*gVolumetricLightingSizeHigh = static_cast<Quality>(settings.InteriorQuality) == Quality::Custom ? settings.InteriorCustomSize : defaultSizeHigh;
-		SetVLQuality(GetVLDescriptor(), settings.InteriorQuality);
+		SetVLQuality(settings.InteriorQuality);
 	} else {
-		*globals::game::bEnableVolumetricLighting = settings.ExteriorEnabled;
+		if (globals::game::isVR)
+			SetBooleanSettings(hiddenVRSettings, GetName(), settings.ExteriorEnabled);
+		else
+			*globals::game::bEnableVolumetricLighting = settings.ExteriorEnabled;
 		*gVolumetricLightingSizeHigh = static_cast<Quality>(settings.ExteriorQuality) == Quality::Custom ? settings.ExteriorCustomSize : defaultSizeHigh;
-		SetVLQuality(GetVLDescriptor(), settings.ExteriorQuality);
+		SetVLQuality(settings.ExteriorQuality);
 	}
 }
 
-VolumetricLighting::VolumetricLightingDescriptor& VolumetricLighting::GetVLDescriptor()
+void VolumetricLighting::SetVLQuality(const uint32_t quality)
 {
-	using func_t = decltype(&VolumetricLighting::GetVLDescriptor);
-	static REL::Relocation<func_t> func{ REL::RelocationID(100297, 107014) };
-	return func();
+	RE::SetVolumetricLightingQuality(RE::GetVolumetricLightingDescriptor(), std::clamp<uint32_t>(quality, 0, 2));
 }
 
-void VolumetricLighting::SetVLQuality(VolumetricLightingDescriptor& descriptor, const uint32_t quality)
+void VolumetricLighting::RenderDepth::thunk()
 {
-	using func_t = decltype(&VolumetricLighting::SetVLQuality);
-	static REL::Relocation<func_t> func{ REL::RelocationID(100299, 107016).address() };
-	func(descriptor, std::clamp<uint32_t>(quality, 0, 2));
+	func();
+	if (globals::game::bEnableVolumetricLighting && *globals::game::bEnableVolumetricLighting)
+		RE::RenderVolumetricLighting(&RE::GetVolumetricLightingDescriptor(), RE::Main::WorldRootCamera(), false);
 }
 
 RE::BSImagespaceShader* VolumetricLighting::CreateShader(const std::string_view& name, const std::string_view& fileName, RE::BSComputeShader* computeShader)
@@ -323,7 +310,8 @@ void VolumetricLighting::SetGenerateResources(const bool bind) const
 
 void VolumetricLighting::SetGroupCountsHCS(uint32_t& threadGroupCountX, uint32_t& threadGroupCountY) const
 {
-	threadGroupCountX = (vlData.screenX + BlurThreadGroupSizeX - BlurWindow * 2u - 1u) / (BlurThreadGroupSizeX - BlurWindow * 2u);
+	threadGroupCountX = globals::game::isVR ? Util::EyeCount() * vlData.horizontalGroupsPerEye :
+	                                          (vlData.screenX + BlurThreadGroupSizeX - BlurWindow * 2u - 1u) / (BlurThreadGroupSizeX - BlurWindow * 2u);
 	// One group per row, so the game's full-height count would blur rows outside the dynamic resolution area.
 	threadGroupCountY = static_cast<uint32_t>(vlData.screenY);
 }
@@ -335,4 +323,18 @@ void VolumetricLighting::SetGroupCountsVCS(uint32_t& threadGroupCountX, uint32_t
 	threadGroupCountY = (vlData.screenY + BlurThreadGroupSizeY - BlurWindow * 2u - 1u) / (BlurThreadGroupSizeY - BlurWindow * 2u);
 }
 
-#undef I18N_KEY_PREFIX
+void VolumetricLighting::CopyResource::thunk(ID3D11DeviceContext* a_this, ID3D11Resource* a_renderTarget, ID3D11Resource* a_renderTargetSource)
+{
+	// In VR with dynamic resolution enabled, there's a bug with the depth stencil.
+	// The depth stencil passed to IsFullScreenVR is scaled down incorrectly.
+	// The fix is to stop a CopyResource from replacing kMAIN_COPY with kMAIN after
+	// ISApplyVolumetricLighting because it clobbers a properly scaled kMAIN_COPY.
+	// The kMAIN_COPY does not appear to be used in the remaining frame after
+	// ISApplyVolumetricLighting except for IsFullScreenVR.
+	// But, the copy might have to be done manually later after IsFullScreenVR if
+	// used in the next frame.
+
+	if (!(Util::IsDynamicResolution() && globals::game::bEnableVolumetricLighting && *globals::game::bEnableVolumetricLighting)) {
+		a_this->CopyResource(a_renderTarget, a_renderTargetSource);
+	}
+}

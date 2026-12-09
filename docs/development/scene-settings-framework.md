@@ -3,14 +3,10 @@
 Catalog-backed system that overrides feature settings by **interior**, **time of day**, **weather**, and
 **location**, blending between them as the game state changes.
 
-**Provenance:** ported from `Dlizzio/open-shaders` branch `feat/scene-manager` (upstream range
-`06eaa584a..1119234f9`), squashed into `feat(scene-manager): port scene settings framework`, then
-re-synced against upstream **rev4** (location regions replacing rev3's categories, instant apply across a
-loading screen, apply verification, the cached apply document; rev3 brought location transitions, resolver
-caching and the generic scene copy API). The port is **backend only**: upstream's authoring UI was never taken, and
-Community Shaders branding was kept throughout. This fork grows its own editor in `src/CSEditor/`. See
-[What was dropped](#what-was-dropped) and [Known gaps](#known-gaps) before assuming a missing piece is a
-bug.
+This integration includes the authoring UI and unified preset packs from
+[Community Shaders PR #2824](https://github.com/community-shaders/skyrim-community-shaders/pull/2824).
+Scene Manager lives on its own main-menu feature page and in each supported feature's top bar.
+OS Editor remains a separate form-editing workspace.
 
 **On-disk compatibility with upstream is a hard requirement:** a `SceneManager.json` authored in
 open-shaders must load in Community Shaders with every setting honored, and vice versa. Any divergence
@@ -18,17 +14,18 @@ below is behavioral, never a change to the file format.
 
 ## Files
 
-Everything belonging to the system lives under `src/CSEditor/SceneManager/`.
+The manager and its UI live under `src/CSEditor/SceneManager/`; the named-feature policy lives in
+`src/SceneSettingsPolicy.h`.
 
-| File                                             | Role                                                                                                                            |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
-| `SceneSettingsManager.h`                         | The public interface: storage, persistence, resolver, apply/restore, blending.                                                  |
-| `SceneSettingsPolicy.h`                          | Hand-maintained allow/deny lists consumed by the manager.                                                                       |
-| `SceneManager.{h,cpp}`                           | The `Feature` that _is_ the manager: it inherits `SceneSettingsManager`, forwards the lifecycle hooks and draws the debug view. |
-| `cmake/generate_scene_settings_catalog.py`       | Build-time generator; parses `src/**/*.{h,hpp,cpp,cxx}`.                                                                        |
-| `features/Scene Manager/`                        | `CORE` marker + `SceneManager.ini` (version `1-0-0`).                                                                           |
-| `tests/test_scene_settings_catalog_generator.py` | Generator unit tests (hermetic + catalog assertions).                                                                           |
-| `tests/test_scene_settings_policy.py`            | Checks the policy lists against the real catalog.                                                                               |
+| File                                             | Role                                                                                                                                       |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `SceneSettingsManager.h`                         | The public interface: storage, persistence, resolver, apply/restore, blending.                                                             |
+| `src/SceneSettingsPolicy.h`                      | Hand-maintained allow/deny lists consumed by the manager.                                                                                  |
+| `SceneManager.{h,cpp}`                           | The `Feature` that _is_ the manager: it inherits `SceneSettingsManager`, forwards lifecycle hooks and draws the standalone authoring page. |
+| `cmake/generate_scene_settings_catalog.py`       | Build-time generator; parses `src/**/*.{h,hpp,cpp,cxx}`.                                                                                   |
+| `features/Scene Manager/`                        | `CORE` marker + `SceneManager.ini` (version `1-0-0`).                                                                                      |
+| `tests/test_scene_settings_catalog_generator.py` | Generator unit tests (hermetic + catalog assertions).                                                                                      |
+| `tests/test_scene_settings_policy.py`            | Checks the policy lists against the real catalog.                                                                                          |
 
 Generated into `${CMAKE_CURRENT_BINARY_DIR}/generated` (e.g. `build/ALL/generated`), never committed:
 
@@ -69,9 +66,7 @@ when, and only when, a second TU needs it.
 `--min-entries 645 --min-controllable 538 --min-controllable-features 32` as a regression gate. The two
 controllable floors are the ones that matter: a parser change that stops binding a control does not
 remove the entry, it silently drops its `SceneControllable` flag. Keep them just under the real numbers.
-`--feature-floors cmake/scene_settings_catalog_floors.json` adds a floor per feature, which the totals
-cannot give: one feature losing part of its bindings hides behind another's growth. Lower a feature's
-floor only when it really lost those settings. The custom command's output is a stamp file and the
+The custom command's output is a stamp file and the
 generated sources are byproducts, since the generator leaves an unchanged file's timestamp alone.
 It statically parses feature sources and derives, for every persisted setting:
 
@@ -92,7 +87,7 @@ This makes the framework **feature-agnostic**: a feature exposes scene-controlla
 persisting them and drawing them with a recognized ImGui call. There is no registration API and no
 per-feature code to write. This is what replaced the deleted `WeatherVariableRegistry`.
 
-Current catalog on this fork: **733 entries**, 628 of them scene-controllable across 32 features.
+Current catalog on this fork: **1221 entries**, 1013 of them scene-controllable across 42 features.
 
 A non-primitive member persisted under its own JSON key fails the build unless its type is listed in
 `UNCATALOGED_PERSISTED_AGGREGATE_TYPES`. Generic type names are qualified there (`PostProcessing::Settings`,
@@ -143,11 +138,10 @@ valid at its source), so the exposure is the on-disk contract: `IsSceneSettingVa
 _type_ of a value, not its range, and a hand-edited or foreign `SceneManager.json` can carry anything.
 
 `ClampCatalogNumericValue()` closes that in `ApplyCatalogSceneSettings()`, the one place any scene value
-reaches a feature. It covers `EditorSemantic::Numeric` entries carrying `hasNumericBounds` (416 of the
-current catalog's 660). Bounds are authored in **display** space, so the range is converted once through
-`ConvertCatalogNumericDisplayToStored()` rather than round-tripping every value; both transforms are
-monotonic, so the min stays the min. An integer-typed value clamps to the whole numbers inside the range,
-since an integer control cannot land on a fractional bound.
+reaches a feature. It covers `EditorSemantic::Numeric` entries carrying `hasNumericBounds`. Generated
+bounds are already in **persisted** units, so apply clamps directly to them. Table controls use
+`GetCatalogNumericDisplayBounds()` to convert the endpoints into display space. An integer-typed value
+clamps to the whole numbers inside the range, since an integer control cannot land on a fractional bound.
 
 **Only the applied copy is clamped.** The scene entry keeps the value it was authored with, so a document
 written by another implementation survives the round trip, the same intent-preserving trade the
@@ -253,13 +247,11 @@ pops every affected setting.
 A duration set on one component of an aggregate control (a colour, a vector) applies to the whole control:
 `SetLocationEntryTransitionSeconds()` expands the selection through `GetCopyGroupKey()` before validating.
 
-**Durations are edited from the scene editor.** The global duration is a typed field in the location
-page's toolbar (`ScenePageToolbar`), shown only for `SceneContextType::Location`. The per-entry
-override is the third slot of each control's gutter (`SceneWidgetBinding::Guard::DrawTransitionSlot`),
-shown only when the page is a location page and every catalog component the control covers carries
+**Durations are edited from Scene Manager.** The global duration is under **Manage Settings** on the
+standalone page. Location rows in `SceneEntryTable` and location controls' gutters share
+`SceneTransitionField`; the gutter is shown only when every catalog component carries
 `SettingFlag::Transitionable`, the same predicate `FindAllowedCatalogSetting` applies when loading a
-document. A gutter field left empty inherits the global; a row with no override yet shows the
-inherited value inert.
+document. An empty field inherits the global duration; a control with no override shows that value inert.
 
 Typed values are clamped to `0..kMaxLocationTransitionSeconds`, whereas a value loaded from a
 document that falls outside that range is still rejected and flagged `retainSerializedTransition`.
@@ -307,9 +299,9 @@ resolve it triggers on destruction does not run while the lock is held.
 ## Generic Scene Copy API
 
 Copies settings between any two scene contexts (a time-of-day period, the interior scene, or one saved set
-of a weather or location target). Driven by `ScenePageToolbar`, which puts the From/To submenus on every
-scene page. Only a scene's active set is offered: its flat set, or one entry per period when time of day
-is on.
+of a weather or location target). `SceneCopyModal` opens from the standalone **Copy Scene Settings** tab
+or the compact feature-page toolbar. The latter scopes copying to that feature. Only a scene's active set
+is offered: its flat set, or one entry per period when time of day is on.
 
 A context is a `SceneContextId`: a `SceneContextType` plus whichever of `period` / `weatherId` /
 `locationType` + `locationFormKey` that type uses. `IsValidSceneContext()` rejects any mixed combination,
@@ -387,7 +379,7 @@ are **blocked** rather than clobbering it, and unknown fields on an entry are pr
 
 ## Policy
 
-`src/CSEditor/SceneManager/SceneSettingsPolicy.h` is hand-maintained and pruned to features that exist in this fork:
+`src/SceneSettingsPolicy.h` owns the hand-maintained feature and setting policy:
 
 - `kSettingBlacklist` — settings that must never be scene-overridden, matched by catalog address prefix;
   a bare feature name excludes the whole feature. Upstream's entries all pointed at features this fork
@@ -404,7 +396,7 @@ are **blocked** rather than clobbering it, and unknown fields on an entry are pr
     - `ScreenSpaceGI`'s `ResolutionMode`, `EnableGI`, `EnableTemporalDenoiser` and
       `EnableExperimentalSpecularGI`: each is a shader define, so a change recompiles every SSGI compute
       shader on the render thread and a location transition would hitch.
-- `kLocationFeatureWhitelist` (10) and `kTimeOfDayFeatureWhitelist` (13): which features those scene types
+- `kLocationFeatureWhitelist` and `kTimeOfDayFeatureWhitelist`: which features those scene types
   may target. Weather pages use the time-of-day list.
 
 `PostProcessing` defers its load: `LoadSettings` stores the JSON and `ProcessSettings` applies it in
@@ -474,51 +466,27 @@ discovered in the generated catalog.
 `Feature::RegisterWeatherVariables()` was **removed**. Features no longer register anything; they just draw
 plain ImGui controls over persisted members.
 
-## What was dropped
+## Authoring UI
 
-Everything below exists upstream and was intentionally left out. Do not treat it as missing work unless
-someone asks for the UI layer.
+The standalone Scene Manager page has **Interior**, **Time of Day**, **Locations**, **Weather**, and
+**Copy Scene Settings** tabs. **Manage Settings** opens transition controls and optional resolver debug output.
+Feature-page layer controls replay the feature's own settings through the generic interceptor.
+The OS Editor has no Scene Manager category or weather scene tab; scene-navigation actions open the main menu.
 
-### Excluded upstream files
+Performance Overlay visibility is menu state (`Menu::Settings::ShowPerformanceOverlay`), not a feature setting,
+so scenes cannot control it. Saved override entries for the old checkbox stop resolving: they are kept as
+unresolved entries, written back on save and never applied.
 
-| File                                  | Lines | What it was                                                                                                                                                                                              |
-| ------------------------------------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| upstream `SceneSettingsUI.{h,cpp}`    | ~3180 | The authoring UI: add-setting dialogs, per-scene panels, weather scene panel. This fork's `src/CSEditor/SceneManager/SceneSettingsUI.{h,cpp}` is unrelated in-house work that happens to share the name. |
-| `src/SceneSettingsUIHooks.{h,cpp}`    | ~776  | ImGui interception marking scene-controlled widgets and offering right-click capture.                                                                                                                    |
-| `src/Features/SceneManagerUI.{h,cpp}` | ~34   | `SceneManager::DrawSettings()` body.                                                                                                                                                                     |
+### Shared controls
 
-Correspondingly, `SceneManager` here has **no** `PostPostLoad()` (upstream's called
-`SceneSettingsUIHooks::Install()`), and its `DrawSettings()` is a debug view of the resolver's live state
-rather than an authoring panel.
-
-### Removed from this fork
-
-- `src/WeatherManager.{h,cpp}`, `src/WeatherVariableRegistry.h` and `docs/weather-system-docs/` — the old
-  registry the catalog replaces.
-- `Util::WeatherUI::{IsWeatherControlled,SliderFloat,Checkbox,ColorEdit3,ColorEdit4}` — its only call sites
-  were in `ExponentialHeightFog` (22) and `IBL` (7), and both are now plain `ImGui::` calls.
-- `src/CSEditor/InteriorOnlyPanel.{h,cpp}` and its EditorWindow category. `EditorWindow::LoadSettings()`
-  remaps a saved `"Interior Only"` category to `"Weather"`.
-- The WeatherWidget per-feature "Features" tab and its `featureSettings` map (upstream replaced it with a
-  "Scene Settings" tab that lives in the excluded UI), plus `OpenWeatherFeatureSetting()`.
-- The "Pause Weather Overrides" checkbox in `FeatureListRenderer`.
-- `SupportsVR()` on `SceneManager` — that virtual is an `alandtse` lineage concept and does not exist on
-  this fork's `Feature`.
-- Upstream's `InvertedCheckbox`, `RadioButton`, `ActiveControlStorageGuard` and
-  `GetActiveControlStorageAddress` UI helpers, used only by the excluded UI.
-- `PerformanceOverlay` visibility as a scene-controllable checkbox. It is `Menu::Settings::ShowPerformanceOverlay`,
-  not a feature setting, so `PerformanceOverlay` drops from 12 to 11 in the floors file.
-  Existing override entries for it in `SceneManager.json` or the overwrite folders stop resolving: the loader keeps
-  them as unresolved entries and writes them back on save, but never applies them, so they are inert. The overlay
-  is still toggled from the Profiling page's power button and the overlay hotkey.
-
-### Existing UI
-
-- `src/CSEditor/SceneManager/SceneSettingsUI.cpp` is this fork's own editor: the time-of-day period bar with its
-  automatic time pause, the interior toggle, the per-feature list, and per-location windows. Weather and
-  location pages carry a **Time of Day** toggle that switches the page's saved set. It uses only
-  `GetCurrentGameHour` / `SetGameHour`, `GetCurrentPeriod`, `Get*RelevantFeatureNames`,
-  `GetFeatureDisplayName`, and the `LocationTarget` accessors.
+- `SceneSettingsUI` hosts the standalone page and compact feature toolbar. `SceneEntryTable` separates
+  **Overwrite Files** from **User Settings**, with search and catalog-backed add controls. Periodic
+  contexts show all six periods in one matrix. Weather and location tabs carry a **Time of Day** toggle
+  that switches the saved set; the standalone page does not embed feature pages.
+- The feature toolbar selects a context and target, with preview, Save, Copy, Pause, Delete and Close
+  actions. Its draft belongs to one context and feature. Save writes it explicitly; Close retains the
+  draft while restoring the saved scene values. Reopening resumes it, and switching contexts asks whether
+  to save or discard pending changes. Unrelated scene edits remain independently persistable.
 - `FeatureListRenderer` draws a feature's `DrawSettings()` inside a baseline `SceneWidgetInterceptor::Scope`
   (`Context::baseline`), so every catalogued control stays editable and edits the feature's base. The
   guard tints each control by the layer winning it: blue for a Scene Manager value, yellow for a feature
@@ -529,21 +497,19 @@ rather than an authoring panel.
   is the incoming context, or the outgoing one when the incoming context supplies nothing; a sketched one
   commits into it (`CommitSketches`). The feature list shows a blue dot for a feature authored anywhere
   (`HasAnySceneEntriesForFeature`), filled while it applies here, and a green dot while it has sketches.
-  **Apply Override** and **Restore Defaults** rewrite the base behind a live scene layer, so the first
+  **Reapply Override** and **Restore Defaults** rewrite the base behind a live scene layer, so the first
   holds a `SceneLayerGuard` and the second follows with `CaptureExternalFeatureChanges`; without either
   the next resolve puts the old values back.
 - `CSEditor` flags a weather that has scene settings via `HasWeatherConfig`.
 - `SceneFeatureReplica::Draw()` replays a feature's real `DrawSettings()` inside a
-  `SceneWidgetInterceptor::Scope`, whose ImGui detours bind every control to the scene context, so entry
-  authoring needs no per-scene tables: `SceneWidgetBinding::Guard` creates, edits, pauses and deletes
-  entries in place. A control that draws a rescaled temporary instead of its settings member declares a
-  `ProxyScope` so it still binds.
+  `SceneWidgetInterceptor::Scope`, whose ImGui detours bind controls to the scene context.
+  `SceneWidgetBinding::Guard` creates, edits, pauses and deletes entries in place on the actual feature
+  page. A `ProxyScope` can bind a rescaled temporary to its persisted setting without changing the feature's UI.
   `GutterPolicy::GroupMember` is kept although no intercepted feature currently draws a radio group: it is
   what stops several calls against one address (`RadioButton`) from each drawing their own gutter toggle,
   and the alternative to keeping it is a latent double-gutter bug the first time a feature adds one.
-- `src/CSEditor/SceneManager/ScenePageToolbar.cpp` drives the [copy API](#generic-scene-copy-api) and opens
-  the preset export dialog (`ScenePresetExport`). `SceneTransitionField` is the one clamped duration field
-  shared by the toolbar and the widget gutter.
+- `SceneCopyModal` drives the [copy API](#generic-scene-copy-api). `ScenePresetExport` opens from the
+  standalone page. `SceneTransitionField` is shared by the location entry table and widget gutter.
 
 ## Known gaps
 
@@ -553,25 +519,12 @@ rather than an authoring panel.
   scene layer's own writes are bounded. The apply verification compares against the clamped value.
 - **OpenDRT is not scene-controllable.** Color Grading persists its OpenDRT parameters through the
   `ODRT1`/`ODRT2` split structs, which the generator does not catalog, so no scene can hold them.
-- Presentation metadata that survives into the generated C++ (`sourceWidget`, `hdrColor`,
-  `clampNumericInput`) is emitted but unread: the interceptor replays the feature's own widget instead of
-  rebuilding one. It stays because `validate_entries` uses it, `sourceWidget` against
-  `SOURCE_WIDGET_ENTRY_POINTS` and the other two to enforce colour-metadata invariants.
-  `displayPath` / `selectorPath` are read, they name entries.
+- `SceneEntryTable` consumes `hdrColor`, `clampNumericInput`, and localized choice display metadata.
+  `sourceWidget` remains validation metadata checked against `SOURCE_WIDGET_ENTRY_POINTS`;
+  `displayPath` / `selectorPath` name entries.
 
-**Presentation-only concepts do not belong in the generated C++.** `AggregatePresentation`,
-`UnifiedEditMode`, choice display names and `GetVirtualAggregateControls` were each generated without a
-consumer and have been removed. Consuming any of them would mean the editor synthesizing a widget that does
-not exist in the feature's own panel, which breaks the invariant the whole interceptor rests on: a scene
-page shows the feature's real `DrawSettings()`, replayed. Do not re-add an emission without a caller that
-justifies the second rendering path.
-
-## TODO
-
-- More UI elements so users can understand which layer is winning, when, and where.
-- A unified preset system with E11.
-- Preset metadata and preset JSONs.
-- Presets are read from a single folder only, and every preset file is loaded at all times.
+Generate presentation metadata only for an existing consumer. Localized choice labels support the
+standalone entry table, while feature-page editing continues to replay the feature's real `DrawSettings()`.
 
 ## Testing
 
@@ -579,18 +532,15 @@ justifies the second rendering path.
 python -m unittest tests.test_scene_settings_catalog_generator tests.test_scene_settings_policy
 ```
 
-91 tests. Both suites run in CI via `.github/workflows/pr-python-tests.yaml`, on any PR touching `src/**`,
-the generator, its floors file, `CMakeLists.txt`, or `tests/**`. Run them locally after touching the
-generator or the policy lists. The generator needs Python 3.10 or newer.
+Both suites run with the C++ checks in `.github/workflows/_shared-build.yaml`. Run them locally
+after touching the generator or the policy lists. The generator needs Python 3.10 or newer.
 
 The generator can be run standalone to inspect its output:
 
 ```bash
 python cmake/generate_scene_settings_catalog.py --source-dir . --out-dir /tmp/catalog --min-entries 645 \
-    --min-controllable 538 --min-controllable-features 32 \
-    --feature-floors cmake/scene_settings_catalog_floors.json
+    --min-controllable 538 --min-controllable-features 32
 ```
 
-The generator test file is upstream's with the open-shaders-coupled assertions removed (`CSUtility`,
-`PostProcessing`, `LightLimitFix` contact shadows, the `ExtendedTranslucency`/`Upscaling`/`VR` regression
-list, and the inverted-display IBL toggles). Do not re-add assertions naming features this fork lacks.
+The generator tests use synthetic feature fixtures for discovery behavior. The policy tests validate
+catalog entries against the actual fork settings and the sole named-feature policy in `SceneSettingsPolicy.h`.

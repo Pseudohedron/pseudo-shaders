@@ -47,4 +47,8 @@ public:
 
 	/** @brief Clears the once-per-game state, so the next Development Conditions run reapplies tai and tcl. Call on game load and reset. */
 	static void ResetDevelopmentConditionsState();
+
+private:
+	static void RenderShaderCompileStatistics();
+	static void RenderCompileTraceExport();
 };

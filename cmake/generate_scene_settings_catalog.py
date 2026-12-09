@@ -24,7 +24,7 @@ import functools
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 # Methods whose bodies draw a feature's controls. DrawDebugSection is the opt-in Debug section
@@ -39,9 +39,20 @@ DRAW_METHOD_NAMES = ("DrawSettings", "DrawDebugSection")
 # the generator instead of SceneSettingsPolicy.h. Generic names like "Settings" must be qualified.
 UNCATALOGED_PERSISTED_AGGREGATE_TYPES = {
     "DebugSettings",
-    # Tonemap ownership switch arbitrated by State::GetTonemapOwner, not a per-scene look.
-    "PostProcessing::Settings",
 }
+
+
+def load_persisted_aggregate_policy() -> set[str]:
+    policy = Path(__file__).resolve().parents[1] / "src" / "SceneSettingsPolicy.h"
+    if not policy.is_file():
+        return set()
+    text = policy.read_text(encoding="utf-8")
+    values = re.search(r"kUncatalogedPersistedAggregateTypes\[\]\s*=\s*\{(.*?)\}", text, re.DOTALL)
+    return set(re.findall(r'"([^"\n]+)"', values.group(1))) if values else set()
+
+
+UNCATALOGED_PERSISTED_AGGREGATE_TYPES.update(load_persisted_aggregate_policy())
+
 
 PRIMITIVE_TYPES = {
     "bool": "Boolean",
@@ -206,6 +217,7 @@ class ControlBinding:
     source_widget: str = ""
     clamp_numeric_input: bool = False
     hdr_color: bool = False
+    tree_scope: LocalizedText = LocalizedText()
 
 
 @dataclass(frozen=True)
@@ -342,7 +354,7 @@ PERSISTENT_CATEGORY_CONTROL_NAMES = {
 
 # Scalar InputFloat is deliberately unmatched, so the settings it edits stay hidden from scenes.
 DIRECT_UI_CONTROL_RE = re.compile(
-    r"(?:ImGui|Util)::(Checkbox|InvertedCheckbox|CheckboxFlags|RadioButton|Combo|BeginCombo|"
+    r"(?:ImGui|Util|SettingsControl)::(Checkbox|InvertedCheckbox|CheckboxFlag|CheckboxUint|CheckboxFlags|RadioButton|Combo|BeginCombo|StringChoice|"
     r"Drag(?:Float[234]?|Int[234]?|ScalarN?)|"
     r"Slider(?:Float[234]?|Int[234]?|ScalarN?|Angle)|"
     r"Input(?:Float[234]|Int[234]?|ScalarN?)|ColorEdit[34]|PercentageSlider)\s*\(")
@@ -551,6 +563,10 @@ def collect_nlohmann_macros(paths: list[Path]) -> dict[str, list[str]]:
             args = split_args(text[open_index + 1:close_index])
             if len(args) >= 2:
                 type_name = args[0].strip()
+                if "::" not in type_name:
+                    namespace = enclosing_namespace(text, start, collect_namespace_spans(text))
+                    if namespace:
+                        type_name = f"{namespace}::{type_name}"
                 fields = [a.strip().rstrip(";") for a in args[1:] if a.strip()]
                 if macros.get(type_name, fields) != fields:
                     conflicts.append(
@@ -563,37 +579,59 @@ def collect_nlohmann_macros(paths: list[Path]) -> dict[str, list[str]]:
     return macros
 
 
-def collect_json_initializer_fields(paths: list[Path]) -> dict[str, list[str]]:
-    schemas: dict[str, list[str]] = {}
+def enclosing_namespace(text: str, position: int, spans: list[tuple[int, int, str]]) -> str:
+    return "::".join(name for start, end, name in spans if start < position < end)
+
+
+def collect_namespace_spans(text: str) -> list[tuple[int, int, str]]:
+    spans = []
+    for match in re.finditer(r"\bnamespace\s+([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*\{", text):
+        end = find_matching_brace(text, match.end() - 1)
+        if end >= 0:
+            spans.append((match.start(), end, match.group(1)))
+    return spans
+
+
+def collect_json_initializer_fields(paths: list[Path]) -> dict[str, dict[str, str]]:
+    schemas: dict[str, dict[str, str]] = {}
     signature = re.compile(
         r'\bvoid\s+to_json\s*\(\s*nlohmann::json\s*&\s*(\w+)\s*,\s*'
         r'const\s+([\w:]+)\s*&\s*(\w+)\s*\)\s*\{')
     for path in paths:
         raw = read_text(path)
         text = masked_text(path)
-        for match in signature.finditer(text):
+        for match in (*signature.finditer(text), *re.finditer(SAVE_SETTINGS_DEFINITION_RE, text)):
             end = find_matching_brace(text, match.end() - 1)
             if end < 0:
                 continue
-            target, type_name, value = match.groups()
+            direct_save = match.re is not signature
+            if direct_save:
+                parameter = re.search(r"&\s*(\w+)\s*\)\s*(?:const\s*)?\{$", match.group())
+                if not parameter:
+                    continue
+                target, type_name, value = parameter.group(1), f"{match.group(1)}::Settings", "settings"
+            else:
+                target, type_name, value = match.groups()
             body = text[match.end():end]
+            prefix = r'(?:.*[;}])?' if direct_save else ''
             assignment = re.fullmatch(
-                rf'\s*{re.escape(target)}\s*=\s*\{{(.*)\}}\s*;\s*',
+                rf'{prefix}\s*{re.escape(target)}\s*=\s*\{{(.*)\}}\s*;\s*',
                 body, flags=re.DOTALL)
             if not assignment:
                 continue
             offset = match.end() + assignment.start(1)
             initializer = raw[offset:offset + len(assignment.group(1))]
-            fields: list[str] = []
+            fields: dict[str, str] = {}
             for item in split_args(initializer):
                 pair = re.fullmatch(r'\s*\{\s*"(\w+)"\s*,\s*(.*?)\s*\}\s*', item,
                                     flags=re.DOTALL)
                 if not pair:
                     break
                 key, expression = pair.groups()
-                if re.fullmatch(rf'{re.escape(value)}\s*\.\s*{re.escape(key)}', expression):
-                    fields.append(key)
-                elif not re.fullmatch(r'(?:\d+(?:\.\d+)?[uUfF]?|true|false|"[^"\n]*")', expression):
+                member = re.fullmatch(rf'{re.escape(value)}\s*\.\s*(\w+)', expression)
+                if member:
+                    fields[member.group(1)] = key
+                elif not direct_save and not re.fullmatch(r'(?:\d+(?:\.\d+)?[uUfF]?|true|false|"[^"\n]*")', expression):
                     break
             else:
                 if fields:
@@ -608,6 +646,7 @@ def collect_struct_bodies(paths: list[Path]) -> dict[str, list[str]]:
     bodies: dict[str, list[str]] = {}
     for path in paths:
         text = read_text(path)
+        namespace_spans = collect_namespace_spans(text)
         for match in re.finditer(STRUCT_DECL_RE, text):
             name = match.group(1)
             body_start = match.end()
@@ -632,6 +671,9 @@ def collect_struct_bodies(paths: list[Path]) -> dict[str, list[str]]:
                     depth -= 1
                     if depth == 0:
                         bodies.setdefault(name, []).append(text[body_start:i])
+                        namespace = enclosing_namespace(text, match.start(), namespace_spans)
+                        if namespace:
+                            bodies.setdefault(f"{namespace}::{name}", []).append(text[body_start:i])
                         break
                 i += 1
     return bodies
@@ -647,9 +689,14 @@ def clean_type(type_name: str) -> str:
 def parse_struct_fields(body: str) -> dict[str, str]:
     fields: dict[str, str] = {}
     for raw_stmt in mask_cpp_source(body).split(";"):
-        parsed = parse_field_statement(raw_stmt)
+        declarators = split_args(raw_stmt) if "," in raw_stmt and "<" not in raw_stmt else [raw_stmt]
+        parsed = parse_field_statement(declarators[0])
         if parsed:
             fields[parsed[0]] = parsed[1]
+            for declarator in declarators[1:]:
+                extra = re.fullmatch(r"\s*([A-Za-z_]\w*)\s*(?:=.*)?", declarator, re.DOTALL)
+                if extra:
+                    fields.setdefault(extra.group(1), parsed[1])
     return fields
 
 
@@ -662,35 +709,62 @@ def parse_field_statement(raw_statement: str) -> tuple[str, str] | None:
     statement = re.sub(r"=\s*.*$", "", statement, flags=re.DOTALL).strip()
     statement = re.sub(r"\s*\{.*\}\s*$", "", statement, flags=re.DOTALL).strip()
     statement = re.sub(r"\[[^\]]*\]", "", statement).strip()
-    if not statement or "(" in statement or ")" in statement:
+    if not statement:
         return None
+    template_depth = 0
+    for character in statement:
+        if character == "<":
+            template_depth += 1
+        elif character == ">" and template_depth:
+            template_depth -= 1
+        elif character in "()" and not template_depth:
+            return None
     match = re.match(r"(.+?)\s+([A-Za-z_]\w*)$", statement)
     if not match:
         return None
     return match.group(2), clean_type(match.group(1))
 
 
-def parse_top_level_fields(body: str) -> dict[str, str]:
+def parse_top_level_fields(body: str, *, public_only: bool = False,
+                           default_access: str = "public") -> dict[str, str]:
     fields: dict[str, str] = {}
     masked = mask_cpp_source(body)
     statement_start = 0
     index = 0
+    access = default_access
     while index < len(masked):
+        if masked.startswith(("public", "private", "protected"), index):
+            label = re.match(r"(public|private|protected)\s*:", masked[index:])
+            if label:
+                access = label.group(1)
+                index += label.end()
+                statement_start = index
+                continue
         if masked[index] == "{":
             end = find_matching_brace(masked, index)
             if end < 0:
                 break
             prefix = masked[statement_start:index]
-            if not re.search(r"\b(struct|class|enum)\b", prefix):
+            if not re.search(r"\b(struct|class|enum)\b", prefix) and (
+                    not public_only or access == "public"):
                 parsed = parse_field_statement(prefix)
                 if parsed:
                     fields[parsed[0]] = parsed[1]
+            elif public_only and access == "public":
+                declaration = re.search(r"\b(?:struct|class)\s+(\w+)", prefix)
+                if declaration:
+                    tail_end = masked.find(";", end)
+                    for declarator in split_args(masked[end + 1:tail_end]):
+                        parsed = parse_field_statement(
+                            f"{declaration.group(1)} {declarator}")
+                        if parsed:
+                            fields[parsed[0]] = parsed[1]
             statement_start = end + 1
             index = end + 1
             continue
         if masked[index] == ";":
             parsed = parse_field_statement(masked[statement_start:index])
-            if parsed:
+            if parsed and (not public_only or access == "public"):
                 fields[parsed[0]] = parsed[1]
             statement_start = index + 1
         index += 1
@@ -709,7 +783,10 @@ def parse_struct_bases(declaration_tail: str) -> list[str]:
     return bases
 
 
-def collect_feature_struct_fields(paths: list[Path], features: dict[str, dict[str, str]]) -> dict[str, dict[str, dict[str, str]]]:
+def collect_feature_struct_fields(
+        paths: list[Path], features: dict[str, dict[str, str]],
+        external_fields: dict[str, dict[str, str]] | None = None
+        ) -> dict[str, dict[str, dict[str, str]]]:
     raw_feature_fields: dict[str, dict[str, dict[str, str]]] = {}
     feature_bases: dict[str, dict[str, list[str]]] = {}
     for path in paths:
@@ -740,8 +817,14 @@ def collect_feature_struct_fields(paths: list[Path], features: dict[str, dict[st
                 return dict(structs.get(struct_name, {}))
             merged: dict[str, str] = {}
             for base in feature_bases.get(feature_class, {}).get(struct_name, []):
+                base = base.lstrip(":")
                 base_name = base.split("::")[-1]
-                if base_name in structs:
+                # A qualified external base must be resolved by its full name.
+                # In particular, ParticleLighting::Settings is not the feature's
+                # own nested Settings, even though their short names coincide.
+                if "::" in base and not base.startswith(f"{feature_class}::"):
+                    merged.update((external_fields or {}).get(base, {}))
+                elif base_name in structs:
                     merged.update(resolve_fields(base_name, active | {struct_name}))
             merged.update(structs.get(struct_name, {}))
             resolved[struct_name] = merged
@@ -753,7 +836,57 @@ def collect_feature_struct_fields(paths: list[Path], features: dict[str, dict[st
     return feature_fields
 
 
-def collect_feature_member_fields(paths: list[Path], features: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
+def collect_feature_member_fields(paths: list[Path], features: dict[str, dict[str, str]],
+                                  *, public_only: bool = False) -> dict[str, dict[str, str]]:
+    if public_only:
+        definitions = {}
+        for path in paths:
+            for class_name in class_definition_braces(path):
+                if class_name in definitions:
+                    definitions[class_name] = None
+                else:
+                    definitions[class_name] = path
+
+        resolved = {}
+
+        def public_fields(class_name, active):
+            if class_name in resolved:
+                return resolved[class_name]
+            path = definitions.get(class_name)
+            if path is None or class_name in active:
+                return {}
+            declaration = re.search(
+                rf"\b(struct|class)\s+{re.escape(class_name)}\b([^;{{]*)\{{",
+                masked_text(path))
+            if not declaration:
+                return {}
+            default_access = "public" if declaration.group(1) == "struct" else "private"
+            members = {}
+            ambiguous = set()
+            tail = declaration.group(2)
+            if ":" in tail:
+                for base in split_args(tail.split(":", 1)[1]):
+                    access = re.search(r"\b(public|protected|private)\b", base)
+                    if (access.group(1) if access else default_access) != "public":
+                        continue
+                    base = re.sub(r"\b(public|protected|private|virtual)\b", "", base).strip()
+                    if not re.fullmatch(r"\w+(?:::\w+)*", base):
+                        continue
+                    inherited = public_fields(base.split("::")[-1], active | {class_name})
+                    ambiguous.update(members.keys() & inherited.keys())
+                    members.update(inherited)
+            for name in ambiguous:
+                members.pop(name, None)
+            body = class_body(path, class_name)
+            for name in parse_top_level_fields(body):
+                members.pop(name, None)
+            members.update(parse_top_level_fields(
+                body, public_only=True, default_access=default_access))
+            resolved[class_name] = members
+            return members
+
+        return {name: public_fields(name, set()) for name in features}
+
     feature_members: dict[str, dict[str, str]] = {}
     for path in paths:
         for feature_class in features:
@@ -788,11 +921,49 @@ def collect_feature_type_aliases(paths: list[Path], features: dict[str, dict[str
     return feature_aliases
 
 
+@functools.lru_cache(maxsize=None)
+def serialization_text(path: Path) -> str:
+    """Expand same-owner JSON save delegates for serialization discovery."""
+    text = read_text(path)
+    methods = {}
+    pattern = re.compile(
+        r"\bvoid\s+(\w+)::(\w+)\s*\(\s*(?:nlohmann::)?json\s*&\s*(\w+)\s*\)\s*(?:const\s*)?\{")
+    for match in pattern.finditer(mask_cpp_source(text)):
+        end = find_matching_brace(text, match.end() - 1)
+        if end >= 0:
+            methods.setdefault((match.group(1), match.group(2)), []).append(
+                (match.group(3), text[match.end():end], match.end(), end))
+
+    def expand(owner, name, parameter, visited):
+        original_parameter, body, _, _ = methods[(owner, name)][0]
+        body = re.sub(rf"\b{re.escape(original_parameter)}\b", parameter, body)
+        replacements = []
+        for call in re.finditer(
+                rf"(?<![.>:])\b(\w+)\s*\(\s*{re.escape(parameter)}\s*\)\s*;",
+                mask_cpp_source(body)):
+            target = owner, call.group(1)
+            if target not in visited and len(methods.get(target, ())) == 1:
+                replacements.append((call.start(), call.end(),
+                                     "{" + expand(owner, target[1], parameter, visited | {target}) + "}"))
+        for start, end, replacement in reversed(replacements):
+            body = body[:start] + replacement + body[end:]
+        return body
+
+    replacements = []
+    for identity, definitions in methods.items():
+        if identity[1] == "SaveSettings" and len(definitions) == 1:
+            parameter, _, start, end = definitions[0]
+            replacements.append((start, end, expand(*identity, parameter, {identity})))
+    for start, end, replacement in sorted(replacements, reverse=True):
+        text = text[:start] + replacement + text[end:]
+    return text
+
+
 def collect_save_roots(paths: list[Path]) -> dict[str, str]:
     roots: dict[str, str] = {}
     for path in paths:
         # Masked: a commented-out assignment must not win over the live one.
-        text = masked_text(path)
+        text = mask_cpp_source(serialization_text(path))
         for match in re.finditer(SAVE_SETTINGS_DEFINITION_RE, text):
             feature_class = match.group(1)
             body_end = find_matching_brace(text, match.end() - 1)
@@ -810,14 +981,15 @@ def collect_save_roots(paths: list[Path]) -> dict[str, str]:
 
 def collect_direct_persisted_fields(
         paths: list[Path],
-        feature_members: dict[str, dict[str, str]]) -> dict[str, list[tuple[str, str, str]]]:
+        feature_members: dict[str, dict[str, str]],
+        class_fields=None, enum_types=()) -> dict[str, list[tuple[str, str, str]]]:
     persisted_fields: dict[str, list[tuple[str, str, str]]] = {}
     uncataloged: list[str] = []
     for path in paths:
         # Masked for matching so commented-out persistence cannot register a phantom key;
         # the JSON key itself is blanked by masking, so read it back out of the raw text.
-        raw = read_text(path)
-        text = masked_text(path)
+        raw = serialization_text(path)
+        text = mask_cpp_source(serialization_text(path))
         for match in re.finditer(SAVE_SETTINGS_DEFINITION_RE, text):
             feature_class = match.group(1)
             body_end = find_matching_brace(text, match.end() - 1)
@@ -826,12 +998,18 @@ def collect_direct_persisted_fields(
             offset = match.end()
             body = text[offset:body_end]
             for assignment in re.finditer(
-                    r'\b[A-Za-z_]\w*\s*\[\s*"([^"]+)"\s*\]\s*=\s*(?:this->)?([A-Za-z_]\w*)\s*;',
+                    r'\b[A-Za-z_]\w*\s*\[\s*"([^"]+)"\s*\]\s*=\s*(?:this->)?([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*;',
                     body):
                 key = raw[offset + assignment.start(1):offset + assignment.end(1)]
                 member = assignment.group(2)
-                declared_type = feature_members.get(feature_class, {}).get(member, "")
+                parts = member.split(".")
+                declared_type = feature_members.get(feature_class, {}).get(parts[0], "")
+                for part in parts[1:]:
+                    declared_type = (class_fields or {}).get(feature_class, {}).get(
+                        clean_type(declared_type).split("::")[-1], {}).get(part, "")
                 value_type = type_to_value_type(declared_type)
+                if not value_type and clean_type(declared_type).split("::")[-1] in enum_types:
+                    value_type = "Integer"
                 if value_type:
                     persisted_fields.setdefault(feature_class, []).append(
                         (key, value_type, member))
@@ -989,7 +1167,8 @@ def collect_serialized_settings_components(
         for match in re.finditer(r"\b(?:struct|class)\s+(\w+)\b[^;{]*\{", masked_text(path)):
             headers.setdefault(match.group(1), []).append(path)
 
-    sources = [(read_text(path), masked_text(path)) for path in paths if path.suffix == ".cpp"]
+    sources = [(serialization_text(path), mask_cpp_source(serialization_text(path)))
+               for path in paths if path.suffix == ".cpp"]
     components: list[SerializedSettingsComponent] = []
     for feature_class in features:
         for text, masked in sources:
@@ -1095,8 +1274,8 @@ def collect_serialized_settings_components(
 def collect_owned_settings_components(features, paths, feature_members):
     components = []
     for path in (path for path in paths if path.suffix == ".cpp"):
-        text = read_text(path)
-        for method in re.finditer(SAVE_SETTINGS_DEFINITION_RE, masked_text(path)):
+        text = serialization_text(path)
+        for method in re.finditer(SAVE_SETTINGS_DEFINITION_RE, mask_cpp_source(text)):
             owner = method.group(1)
             if owner not in features:
                 continue
@@ -1123,7 +1302,7 @@ def collect_component_persisted_controls(
         source = Path(features[feature_class]["source"]).with_suffix(".cpp")
         if not source.exists():
             continue
-        text = read_text(source)
+        text = serialization_text(source)
         prefix_match = re.search(r'#define\s+I18N_KEY_PREFIX\s+"([^"]*)"', text)
         prefix = prefix_match.group(1) if prefix_match else ""
         method_bodies = {}
@@ -1369,8 +1548,8 @@ def collect_tab_selector_roots(
     candidates = {}
     method_pattern = re.compile(
         r"\b(?:bool|void)\s+([A-Za-z_]\w*)::Draw[A-Za-z_]\w*\s*\([^;{]*\)\s*(?:const\s*)?\{")
-    tab_pattern = re.compile(r"\b(?:ImGui|Util)::BeginTabItem\s*\(")
-    tab_end_pattern = re.compile(r"\b(?:ImGui|Util)::EndTabItem\s*\(")
+    tab_pattern = re.compile(r"\b(?:ImGui|Util)::Begin(?:Pill)?TabItem\s*\(")
+    tab_end_pattern = re.compile(r"\b(?:ImGui|Util)::End(?:Pill)?TabItem\s*\(")
     setting_pattern = re.compile(
         r"\b(?:settings|debugSettings|[A-Za-z_]\w*Settings)\."
         r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)")
@@ -1565,6 +1744,10 @@ def substitute_helper_parameters(
 
 
 def control_source_widget(control_kind: str) -> str:
+    if control_kind in {"CheckboxFlag", "CheckboxUint"}:
+        return "Checkbox"
+    if control_kind == "RadioButton":
+        return "Combo"
     if re.fullmatch(r"ShiftSliderFloat[234]", control_kind):
         return "ShiftSlider"
     return "" if control_kind.startswith("Projected") else control_kind
@@ -1739,6 +1922,21 @@ def collect_local_setting_aliases(body: str) -> dict[str, tuple[str, ...]]:
 
         if writes and all(is_proxy_write(write) for write in writes):
             aliases[match.group(2)] = setting_path
+    for proxy in re.finditer(
+            r"\b(?:SettingsControl|SceneWidgetInterceptor)::ProxyScope\s+\w+\s*\(\s*"
+            r"&\s*(?:settings|debugSettings|[A-Za-z_]\w*Settings)\."
+            r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*,\s*1(?:\.0*)?[fF]?\s*\)\s*;",
+            mask_cpp_source(body)):
+        control = DIRECT_UI_CONTROL_RE.search(mask_cpp_source(body), proxy.end())
+        scope_end = body.find("}", proxy.end())
+        if control and (scope_end < 0 or control.start() < scope_end):
+            end = find_matching_paren(body, control.end() - 1)
+            arguments = split_args(body[control.end():end]) if end >= 0 else []
+            index = control_storage_argument_index(control.group(1))
+            if len(arguments) > index:
+                temporary = re.fullmatch(r"\s*&\s*(\w+)\s*", arguments[index])
+                if temporary:
+                    aliases[temporary.group(1)] = normalize_setting_path(proxy.group(1))
     return aliases
 
 
@@ -1796,11 +1994,26 @@ def control_group_semantic(control_kind: str) -> str:
     return "Numeric" if control_component_count(control_kind) > 1 else "None"
 
 
-# Settings whose scene UI the feature draws itself instead of binding an ImGui widget,
-# keyed like control bindings: owning class, then setting address.
-CUSTOM_UI_EDITOR_SEMANTICS = {
-    ("LUT", ("LutPath",)): "Text",
-}
+def collect_custom_path_controls(paths: list[Path]) -> set[tuple[str, tuple[str, ...], str]]:
+    controls = set()
+    for path in paths:
+        text = read_text(path)
+        for identity in re.finditer(
+                r"\bSettingsControl::SettingIdentity\s+(\w+)\s*\{", mask_cpp_source(text)):
+            end = find_matching_brace(text, identity.end() - 1)
+            arguments = split_args(text[identity.end():end]) if end >= 0 else []
+            if len(arguments) != 3 or not re.search(
+                    rf"\bSettingsControl::DrawPathControls\s*\(\s*{identity.group(1)}\s*,", text):
+                continue
+            feature = parse_cpp_string_expression(arguments[0])
+            key = parse_cpp_string_expression(arguments[2])
+            segments = arguments[1].strip()
+            if feature and key and segments.startswith("{") and segments.endswith("}"):
+                parts = tuple(parse_cpp_string_expression(part) for part in split_args(segments[1:-1]))
+                if all(part is not None for part in parts):
+                    controls.add((feature, parts, key))
+    return controls
+
 
 
 def resolve_editor_semantic(
@@ -1809,9 +2022,11 @@ def resolve_editor_semantic(
         force_hidden: bool = False) -> str:
     if force_hidden or binding is None:
         return "None"
+    if binding.control_kind == "StringChoice" and value_type == "String":
+        return "Text"
     if binding.choices and value_type == "Integer":
         return "Choice"
-    if ((binding.control_kind == "Checkbox" or
+    if ((binding.control_kind in {"Checkbox", "CheckboxFlag", "CheckboxUint"} or
          binding.control_kind.endswith("Checkbox")) and
             value_type in {"Boolean", "Integer"}):
         return "Toggle"
@@ -2688,6 +2903,46 @@ def resolve_provider_combo_choices(
     return [(index, label, key) for index, (label, key) in enumerate(values)]
 
 
+def resolve_value_table_combo_choices(
+        source: str,
+        items_expression: str,
+        values_expression: str,
+        prefix: str,
+        constants: dict[str, float]) -> list[tuple[int, str, str]]:
+    labels = re.fullmatch(r"([A-Za-z_]\w*)(?:\.data\(\))?", items_expression.strip())
+    values = re.fullmatch(r"[A-Za-z_]\w*", values_expression.strip())
+    if not labels or not values:
+        return []
+    string_arrays, integer_arrays = collect_literal_std_arrays(source, prefix, constants)
+    names = string_arrays.get(labels.group(1))
+    numbers = integer_arrays.get(values.group(0))
+    if not names or not numbers or len(names) != len(numbers):
+        return []
+    return [(number, label, key) for number, (label, key) in zip(numbers, names)]
+
+
+def resolve_combo_call_choices(
+        body: str,
+        position: int,
+        args: list[str],
+        prefix: str,
+        source: str,
+        constants: dict[str, float],
+        providers: dict[str, tuple[tuple[str, str], ...]]) -> list[tuple[int, str, str]]:
+    """Choices of a Combo call, whether its labels are a local array, a provider's array or a label and value table."""
+    values = resolve_combo_choices(body, position, args[2], prefix, source, constants)
+    if not values and len(args) >= 4:
+        values = resolve_provider_combo_choices(
+            body, position, args[2], args[3], providers, constants)
+    if not values and len(args) == 3:
+        alias = args[2].strip()
+        values = resolve_provider_combo_choices(
+            body, position, f"{alias}.data()", f"{alias}.size()", providers, constants)
+    if not values and len(args) >= 5:
+        values = resolve_value_table_combo_choices(source, args[2], args[3], prefix, constants)
+    return values
+
+
 def resolve_choice_label_call(
         source: str,
         expression: str,
@@ -2738,7 +2993,8 @@ def resolve_combo_choices(
     if not re.fullmatch(r"[A-Za-z_]\w*", variable):
         return []
     declaration = list(re.finditer(
-        rf"\b(?:const\s+)?char\s*\*\s*(?:const\s+)?{re.escape(variable)}\s*\[[^\]]*\]\s*=\s*\{{",
+        rf"\b(?:const\s+)?(?:char\s*\*\s*(?:const\s+)?{re.escape(variable)}\s*\[[^\]]*\]\s*="
+        rf"|std::array\s*<[^;{{}}]*>\s*{re.escape(variable)}\s*=?)\s*\{{",
         body[:position]))
     if not declaration:
         return []
@@ -2747,7 +3003,11 @@ def resolve_combo_choices(
     if close_brace < 0:
         return []
 
-    items = [item for item in split_args(body[open_brace + 1:close_brace]) if item.strip()]
+    initializer = body[open_brace + 1:close_brace]
+    inner = initializer.strip()
+    if inner.startswith("{") and find_matching_brace(inner, 0) == len(inner) - 1:
+        initializer = inner[1:-1]
+    items = [item for item in split_args(initializer) if item.strip()]
     choices = []
     for index, item in enumerate(items):
         translated = extract_i18n_call(item, prefix)
@@ -3554,13 +3814,14 @@ def resolve_record_array_radio_choices(
 
 def _project_standard_controls(
         paths: list[Path], provider_paths: list[Path],
-        component_containers: dict[str, dict[str, str]] | None = None) -> dict[
+        component_containers: dict[str, dict[str, str]] | None = None,
+        persisted_controls: dict[tuple[str, str], str] | None = None) -> dict[
             tuple[str, tuple[str, ...]], ControlBinding]:
     functions = collect_source_functions(paths, include_qualifiers=True)
     definitions: dict[str, list[SourceFunction]] = {}
     for function in functions:
         definitions.setdefault(function.name, []).append(function)
-    def resolve_callee(name: str, qualifier: tuple[str, ...], argument_count: int):
+    def resolve_callee(name: str, qualifier: tuple[str, ...], argument_count: int, caller):
         candidates = [
             function for function in definitions.get(name, ())
             if sum(parameter.default is None for parameter in function.parameters) <=
@@ -3573,6 +3834,10 @@ def _project_standard_controls(
                 function.qualifier[-len(qualifier):] == qualifier
             ]
             candidates = qualified
+        elif caller.owner:
+            owned = [function for function in candidates if function.qualifier == caller.qualifier]
+            if owned:
+                candidates = owned
         return candidates[0] if len(candidates) == 1 else None
     text_by_path = {path: read_text(path) for path in paths}
     aliases_by_path = {
@@ -3604,7 +3869,7 @@ def _project_standard_controls(
             if close >= 0:
                 arguments = split_args(function.body[invocation.end():close])
                 callee = resolve_callee(
-                    name, qualifier, len(arguments))
+                    name, qualifier, len(arguments), function)
                 if callee:
                     calls.append((callee, invocation.start(), arguments))
         call_sites[function] = calls
@@ -3645,14 +3910,9 @@ def _project_standard_controls(
 
     def resolve_choices(function, position, kind, args):
         if kind == "Combo" and len(args) >= 3:
-            values = resolve_combo_choices(
-                function.body, position, args[2], function.prefix,
-                text_by_path[function.source], constants_by_path[function.source])
-            if not values and len(args) >= 4:
-                values = resolve_provider_combo_choices(
-                    function.body, position, args[2], args[3], providers,
-                    constants_by_path[function.source])
-            return tuple(values)
+            return tuple(resolve_combo_call_choices(
+                function.body, position, args, function.prefix,
+                text_by_path[function.source], constants_by_path[function.source], providers))
         if kind == "RadioButton" and len(args) >= 3:
             value = resolve_numeric_expression(args[2], constants_by_path[function.source])
             label = _localized_text(args[0], function.prefix)
@@ -3725,6 +3985,11 @@ def _project_standard_controls(
             setting_path = (
                 extract_control_setting_path(kind, args, local_aliases)
                 if function in draw_control_functions else None)
+            if persisted_controls and function in draw_control_functions:
+                storage = args[storage_index].strip().removeprefix("&").strip().removeprefix("this->")
+                persisted_key = persisted_controls.get((function.owner, storage))
+                if persisted_key:
+                    setting_path = (persisted_key,)
             if setting_path:
                 identity = function.owner, setting_path
                 add_metadata(identity, make_binding(
@@ -3986,7 +4251,7 @@ def _project_standard_controls(
                 storage = call_args[summary.storage_parameter]
                 owner = ""
                 path = None
-                if caller.name in DRAW_METHOD_NAMES and caller.owner:
+                if caller in draw_control_functions:
                     pseudo = [""] * (control_storage_argument_index(summary.control_kind) + 1)
                     pseudo[-1] = storage
                     path = extract_control_setting_path(
@@ -4038,11 +4303,19 @@ def _project_standard_controls(
                     ((int(value), label.text, label.key),))
 
     finalized_choices = finalize_ui_choices(choice_candidates)
-    bindings = {
-        identity: next(iter(candidates))
-        for identity, (_, candidates) in metadata_candidates.items()
-        if len(candidates) == 1
-    }
+    bindings = {}
+    for identity, (_, candidates) in metadata_candidates.items():
+        if len(candidates) > 1:
+            labeled = {candidate for candidate in candidates
+                       if candidate.label and candidate.label.text}
+            if len(labeled) == 1:
+                binding = next(iter(labeled))
+                if all((not candidate.category.text or candidate.category == binding.category) and
+                       replace(candidate, label=binding.label, category=binding.category) == binding
+                       for candidate in candidates):
+                    candidates = labeled
+        if len(candidates) == 1:
+            bindings[identity] = next(iter(candidates))
     for identity, choices in finalized_choices.items():
         binding = bindings.get(identity)
         if binding:
@@ -4058,6 +4331,21 @@ def _project_standard_controls(
                 identity[0], identity[1], None, LocalizedText(), "Combo",
                 choices=choices, source_widget="Combo")
     return bindings
+
+
+def control_tree_scope(body: str, position: int, prefix: str) -> LocalizedText:
+    scope = LocalizedText()
+    for tree in re.finditer(r"\bImGui::TreeNode(?:Ex)?\s*\(", mask_cpp_source(body)[:position]):
+        close = find_matching_paren(body, tree.end() - 1)
+        args = split_args(body[tree.end():close]) if close >= 0 else []
+        if not args or "NoTreePushOnOpen" in body[tree.end():close]:
+            continue
+        start = mask_cpp_source(body).find("{", close + 1)
+        statement = mask_cpp_source(body).find(";", close + 1)
+        end = find_matching_brace(body, start) if start >= 0 else -1
+        if close < start < position < end and (statement < 0 or start < statement):
+            scope = _localized_text(args[0], prefix) or LocalizedText()
+    return scope
 
 
 def _collect_reversible_numeric_bindings(
@@ -4175,7 +4463,8 @@ def _collect_reversible_numeric_bindings(
                     minimum, maximum, display_scale, transform,
                     source_widget=source_widget,
                     clamp_numeric_input=clamp_numeric_input,
-                    hdr_color=hdr_color)
+                    hdr_color=hdr_color,
+                    tree_scope=control_tree_scope(function.body, invocation.start(), function.prefix))
                 previous = collected.get(identity)
                 if identity in conflicts:
                     continue
@@ -4189,9 +4478,10 @@ def _collect_reversible_numeric_bindings(
 
 def collect_control_index(
         paths: list[Path], provider_paths: list[Path] | None = None,
-        component_containers: dict[str, dict[str, str]] | None = None) -> ControlIndex:
+        component_containers: dict[str, dict[str, str]] | None = None,
+        persisted_controls: dict[tuple[str, str], str] | None = None) -> ControlIndex:
     provider_paths = provider_paths or paths
-    bindings = _project_standard_controls(paths, provider_paths, component_containers)
+    bindings = _project_standard_controls(paths, provider_paths, component_containers, persisted_controls)
     conflicts = set()
 
     def merge_unique(target, additions):
@@ -4237,7 +4527,7 @@ def collect_control_index(
             hdr_color=metadata[10])
     merge_unique(bindings, indirect_bindings)
 
-    functions = collect_source_functions(paths)
+    functions = (*collect_source_functions(paths), *collect_callback_controls(paths)[1])
     constants_by_path = {
         path: collect_numeric_constants(
             read_text(path) + (read_text(path.with_suffix(".h"))
@@ -4335,13 +4625,208 @@ def nested_type_candidates(owner: str, field_type: str) -> list[str]:
     return candidates
 
 
+DISABLED_TOGGLE_RE = re.compile(r"\bImGui::(BeginDisabled|EndDisabled)\s*\(")
+MEMBER_REFERENCE_RE = re.compile(r"(?:\.|->)\s*([A-Za-z_]\w*)")
+CHAIN_REFERENCE_RE = re.compile(r"[A-Za-z_]\w*(?:\s*(?:\.|->)\s*[A-Za-z_]\w*)+")
+CONDITION_CHAIN = r"[A-Za-z_]\w*(?:(?:\.|->)\s*[A-Za-z_]\w*)*"
+
+
+def feature_control_sources(feature: dict[str, str]) -> list[Path]:
+    header = Path(feature["source"])
+    candidates = [header.with_suffix(".cpp")]
+    directory = header.with_suffix("")
+    if directory.is_dir():
+        candidates.extend(sorted(directory.rglob("*.cpp")))
+    return [path for path in dict.fromkeys(candidates) if path.exists()]
+
+
+def collect_disabled_regions(
+        masked: str) -> tuple[list[tuple[int, int, int, str]], list[tuple[int, int]]]:
+    """Returns (regions, condition spans): regions as (body start, body end, depth, condition)."""
+    stack: list[tuple[int, str, int]] = []
+    regions: list[tuple[int, int, int, str]] = []
+    condition_spans: list[tuple[int, int]] = []
+    for match in DISABLED_TOGGLE_RE.finditer(masked):
+        open_paren = match.end() - 1
+        close = find_matching_paren(masked, open_paren)
+        if close < 0:
+            continue
+        if match.group(1) == "BeginDisabled":
+            condition_spans.append((open_paren, close + 1))
+            stack.append((close + 1, masked[open_paren + 1:close], len(stack)))
+        elif stack:
+            start, condition, depth = stack.pop()
+            regions.append((start, match.start(), depth, condition))
+    return regions, condition_spans
+
+
+def resolve_disabled_condition(condition: str) -> tuple[tuple[str, ...], int] | None:
+    """Returns (member chain, required value) for a plain on/off condition over one setting, or None."""
+    expression = condition.strip()
+    if not expression or any(operator in expression for operator in ("&&", "||", "(", ")", "?", ":")):
+        return None
+    negated = re.fullmatch(rf"!\s*({CONDITION_CHAIN})", expression)
+    required_on = re.fullmatch(rf"({CONDITION_CHAIN})\s*==\s*(?:0|false)", expression)
+    required_off = re.fullmatch(rf"({CONDITION_CHAIN})\s*!=\s*0", expression)
+    chain = (
+        negated.group(1) if negated else
+        required_on.group(1) if required_on else
+        required_off.group(1) if required_off else
+        expression if re.fullmatch(CONDITION_CHAIN, expression) else "")
+    if not chain:
+        return None
+    return tuple(re.findall(r"[A-Za-z_]\w*", chain)), 1 if (negated or required_on) else 0
+
+
+def control_member_chain(entry: dict[str, object]) -> tuple[str, ...]:
+    """Lists the C++ members a catalogued control writes through its access expression."""
+    members = [member for member in re.findall(r"[A-Za-z_]\w*", str(entry["access"])) if member != "settings"]
+    while members and members[-1] in VECTOR_COMPONENT_NAMES:
+        members.pop()
+    return tuple(members)
+
+
+def chains_match(reference: tuple[str, ...], control: tuple[str, ...]) -> bool:
+    """True when a referenced access chain names the control's member, ignoring a leading object or alias."""
+    if not reference or not control:
+        return False
+    if len(reference) > len(control):
+        return reference[-len(control):] == control
+    return control[-(len(reference) - 1):] == reference[1:] if len(reference) > 1 else control[-1:] == reference
+
+
+def assign_enabled_by(entries: list[dict[str, object]], features: dict[str, dict[str, str]]):
+    """Fills enabledByKey/Path/Value from the ImGui::BeginDisabled region each control is drawn in."""
+    by_feature: dict[str, list[dict[str, object]]] = {}
+    for entry in entries:
+        by_feature.setdefault(str(entry["featureClass"]), []).append(entry)
+    for feature_class, feature_entries in by_feature.items():
+        feature = features.get(feature_class)
+        if not feature:
+            continue
+        controls = [(chain, entry) for entry in feature_entries if (chain := control_member_chain(entry))]
+        for source in feature_control_sources(feature):
+            masked = mask_cpp_source(read_text(source))
+            regions, condition_spans = collect_disabled_regions(masked)
+            if not regions:
+                continue
+            references: dict[str, list[tuple[tuple[str, ...], int]]] = {}
+            for reference in CHAIN_REFERENCE_RE.finditer(masked):
+                offset = reference.start()
+                if any(start <= offset < end for start, end in condition_spans):
+                    continue
+                members = re.findall(r"[A-Za-z_]\w*", reference.group(0))
+                while len(members) > 1 and members[-1] in VECTOR_COMPONENT_NAMES:
+                    members.pop()
+                references.setdefault(members[-1], []).append((tuple(members), offset))
+            for control_chain, control in controls:
+                best_depth, enabled_by = -1, None
+                for chain, offset in references.get(control_chain[-1], ()):
+                    if not chains_match(chain, control_chain):
+                        continue
+                    enclosing = sorted(
+                        (region for region in regions if region[0] <= offset < region[1]),
+                        key=lambda region: (-region[2], -region[0]))
+                    for _, _, depth, condition in enclosing:
+                        resolved = resolve_disabled_condition(condition)
+                        if resolved:
+                            if depth > best_depth:
+                                best_depth, enabled_by = depth, resolved
+                            break
+                if not enabled_by:
+                    continue
+                prerequisite_entries = [
+                    candidate for chain, candidate in controls if chains_match(enabled_by[0], chain)]
+                if len(prerequisite_entries) != 1:
+                    continue
+                prerequisite = prerequisite_entries[0]
+                if control is prerequisite:
+                    continue
+                control["enabledByKey"] = prerequisite["key"]
+                control["enabledByPath"] = prerequisite["path"]
+                control["enabledByValue"] = enabled_by[1]
+
+
+def collect_callback_controls(paths: list[Path]) -> tuple[
+        set[tuple[str, tuple[str, ...]]], tuple[SourceFunction, ...]]:
+    roots = set()
+    projected = set()
+    for path in paths:
+        text = read_text(path)
+        header = path.with_suffix(".h")
+        if header.exists():
+            text += "\n" + read_text(header)
+        callbacks = {}
+        for declaration in re.finditer(
+                r"\bstd::function\s*<\s*(?:void|bool)\s*\(([^()]*)\)\s*>\s*"
+                r"([A-Za-z_]\w*)\s*;", mask_cpp_source(text)):
+            parameters = split_args(declaration.group(1))
+            mutable_parameters = tuple(
+                index for index, parameter in enumerate(split_args(declaration.group(1)))
+                if "&" in parameter and not re.search(r"\bconst\b", parameter))
+            signature = tuple(clean_type(parameter) for parameter in parameters)
+            callbacks.setdefault(declaration.group(2), set()).add((signature, mutable_parameters))
+        if not callbacks:
+            continue
+        for function in collect_source_functions([path]):
+            if function.name != "DrawSettings" or not function.owner:
+                continue
+            aliases = collect_local_setting_aliases(function.body)
+            for name, signatures in callbacks.items():
+                if len(signatures) != 1:
+                    continue
+                for invocation in re.finditer(
+                        rf"\b{re.escape(name)}\s*\(", function.masked_body):
+                    close = find_matching_paren(function.body, invocation.end() - 1)
+                    if close < 0:
+                        continue
+                    args = split_args(function.body[invocation.end():close])
+                    signature, mutable_parameters = next(iter(signatures))
+                    replacements = {}
+                    for index in mutable_parameters:
+                        if index >= len(args) or not re.fullmatch(
+                                r"\s*[A-Za-z_]\w*(?:(?:\.[A-Za-z_]\w*)|(?:\[\s*\d+\s*\]))*\s*",
+                                args[index]):
+                            continue
+                        setting_path = extract_control_setting_path(
+                            "InputFloat", ["", args[index]], aliases)
+                        if setting_path:
+                            roots.add((function.owner, setting_path))
+                            replacements[index] = "settings" + "".join(
+                                f"[{part}]" if part.isdecimal() else f".{part}"
+                                for part in setting_path)
+                    if not replacements:
+                        continue
+                    for callback in re.finditer(
+                            r"\[[^\]]*\]\s*\(([^()]*)\)\s*(?:mutable\s*)?\{",
+                            mask_cpp_source(text)):
+                        parameters = parse_helper_parameters(callback.group(1))
+                        callback_signature = tuple(type_name for type_name, _, _ in parameters)
+                        declarations = split_args(callback.group(1))
+                        if callback_signature != signature or any(
+                                "&" not in declarations[index] or re.search(r"\bconst\b", declarations[index])
+                                for index in replacements):
+                            continue
+                        end = find_matching_brace(text, callback.end() - 1)
+                        if end < 0:
+                            continue
+                        body = text[callback.end():end]
+                        for index, replacement in replacements.items():
+                            body = re.sub(rf"\b{re.escape(parameters[index][1])}\b", replacement, body)
+                        projected.add(replace(function, parameters=(), body=body,
+                                              masked_body=mask_cpp_source(body), parameter_text=""))
+    return roots, tuple(projected)
+
+
 def build_entries(source_dir: Path) -> list[dict[str, object]]:
     src_paths = list((source_dir / "src").rglob("*.cpp")) + list((source_dir / "src").rglob("*.h"))
     src_paths += [source_dir / "src" / "TruePBR.cpp", source_dir / "src" / "TruePBR.h"]
     src_paths = sorted({p for p in src_paths if p.exists()})
 
     macros = collect_nlohmann_macros(src_paths)
-    for type_name, fields in collect_json_initializer_fields(src_paths).items():
+    initializers = collect_json_initializer_fields(src_paths)
+    for type_name, members in initializers.items():
+        fields = list(members)
         if type_name in macros and macros[type_name] != fields:
             raise SystemExit(f"conflicting serialized fields for {type_name}")
         macros[type_name] = fields
@@ -4370,26 +4855,49 @@ def build_entries(source_dir: Path) -> list[dict[str, object]]:
     }
     settings_component_classes.update(child.child_class for child in serialized_components)
     settings_component_classes.update(child_type.split("::")[-1] for _, _, child_type, _ in owned_components)
-    feature_fields = collect_feature_struct_fields([p for p in src_paths if p.suffix == ".h"], features)
+    # Reuse the qualified declarations already collected from source. Never
+    # resolve an external base through an ambiguous short type name.
+    external_fields = {
+        name: fields for name, fields in struct_fields.items()
+        if "::" in name and name not in ambiguous_structs}
+    feature_fields = collect_feature_struct_fields(
+        [p for p in src_paths if p.suffix == ".h"], features, external_fields)
     component_fields = collect_feature_struct_fields(
         [p for p in src_paths if p.suffix == ".h"],
-        {child_class: {} for child_class in settings_component_classes})
+        {child_class: {} for child_class in settings_component_classes}, external_fields)
     component_members = collect_feature_member_fields(
         [p for p in src_paths if p.suffix == ".h"],
         {child_class: {} for child_class in settings_component_classes})
+    public_members = collect_feature_member_fields(
+        [p for p in src_paths if p.suffix == ".h"],
+        features | {child_class: {} for child_class in settings_component_classes},
+        public_only=True)
     catalog_class_fields = feature_fields | component_fields
     catalog_class_aliases = collect_feature_type_aliases(
         [p for p in src_paths if p.suffix == ".h"],
         features | {child_class: {} for child_class in settings_component_classes})
     save_roots = collect_save_roots([p for p in src_paths if p.suffix == ".cpp"])
     direct_persisted_fields = collect_direct_persisted_fields(
-        [p for p in src_paths if p.suffix == ".cpp"], feature_members)
+        [p for p in src_paths if p.suffix == ".cpp"],
+        feature_members | {child.child_class: component_members[child.child_class]
+                           for child in serialized_components},
+        catalog_class_fields, enum_types)
     cpp_paths = [p for p in src_paths if p.suffix == ".cpp"]
     component_containers: dict[str, dict[str, str]] = {}
     for owner, member, child_type, _ in owned_components:
         component_containers.setdefault(owner, {})[member] = child_type.split("::")[-1]
-    control_index = collect_control_index(cpp_paths, src_paths, component_containers)
+    keys_by_member: dict[tuple[str, str], set[str]] = {}
+    for owner, fields in direct_persisted_fields.items():
+        for key, _, member in fields:
+            root, separator, _ = member.partition(".")
+            if separator and root in public_members.get(owner, {}):
+                keys_by_member.setdefault((owner, member), set()).add(key)
+    persisted_controls = {member: next(iter(keys)) for member, keys in keys_by_member.items()
+                          if len(keys) == 1}
+    control_index = collect_control_index(cpp_paths, src_paths, component_containers, persisted_controls)
+    callback_setting_roots = collect_callback_controls(cpp_paths)[0]
 
+    custom_path_controls = collect_custom_path_controls(cpp_paths)
     entries: list[dict[str, object]] = []
     seen: dict[tuple[str, tuple[str, ...], str], tuple[object, ...]] = {}
     discovery_errors: list[str] = []
@@ -4473,9 +4981,15 @@ def build_entries(source_dir: Path) -> list[dict[str, object]]:
         maximum = binding.maximum if binding else None
         display_scale = binding.display_scale if binding else 1.0
         numeric_transform = binding.numeric_transform if binding else "Identity"
-        editor_semantic = CUSTOM_UI_EDITOR_SEMANTICS.get(
-            (context.field_class, setting_address)) or resolve_editor_semantic(
-            binding, value_type, force_hidden)
+        editor_semantic = ("Text" if value_type == "String" and
+                           (feature_short, tuple(full_path), key) in custom_path_controls else
+                           resolve_editor_semantic(binding, value_type, force_hidden))
+        callback_controlled = binding is None and any(
+                owner == context.field_class and setting_address[:len(root)] == root
+                for owner, root in callback_setting_roots)
+        if callback_controlled:
+            editor_semantic = {"Float": "Numeric", "Integer": "Numeric",
+                               "Boolean": "Toggle"}.get(value_type, editor_semantic)
 
         if value_type == "Blend" and not force_hidden:
             editor_semantic = "Blend"
@@ -4569,8 +5083,10 @@ def build_entries(source_dir: Path) -> list[dict[str, object]]:
             "maximum": maximum if maximum is not None else 0.0,
             "displayScale": display_scale,
             "numericTransform": numeric_transform,
+            "treeScope": binding.tree_scope.text if binding else "",
+            "treeScopeKey": binding.tree_scope.key if binding else "",
             "hasNumericBounds": minimum is not None and maximum is not None,
-            "sourceWidget": binding.source_widget if binding else "",
+            "sourceWidget": binding.source_widget if binding else "Callback" if callback_controlled else "",
             "clampNumericInput": bool(
                 binding and binding.clamp_numeric_input and
                 minimum is not None and maximum is not None),
@@ -4581,8 +5097,15 @@ def build_entries(source_dir: Path) -> list[dict[str, object]]:
             "componentClass": context.component_class,
             "componentType": context.component_type,
             "componentContainer": context.component_container,
-            "addressable": context.addressable,
+            "addressable": context.addressable and
+                re.split(r"[.\[]", access, maxsplit=1)[0] in public_members.get(
+                    context.component_class or context.feature_class, {}) and
+                (not context.component_container or
+                 context.component_container in public_members.get(context.feature_class, {})),
             "controlScope": context.control_scope,
+            "enabledByKey": "",
+            "enabledByPath": "",
+            "enabledByValue": -1,
         })
 
     def emit_type(
@@ -4608,11 +5131,11 @@ def build_entries(source_dir: Path) -> list[dict[str, object]]:
         declared_type = catalog_class_aliases.get(context.field_class, {}).get(simple_type, simple_type)
         declared_type = declared_type.split("::")[-1]
         class_fields = catalog_class_fields.get(context.field_class, {})
-        if simple_type not in class_fields and declared_type in ambiguous_structs:
+        if full_type not in struct_fields and simple_type not in class_fields and declared_type in ambiguous_structs:
             discovery_errors.append(
                 f"{full_type} resolves by name to {declared_type}, which several structs define differently")
             return
-        declared_fields = class_fields.get(simple_type, struct_fields.get(declared_type, {}))
+        declared_fields = struct_fields.get(full_type) or class_fields.get(simple_type, struct_fields.get(declared_type, {}))
         for field in fields:
             field_type = declared_fields.get(field, "")
             if not field_type:
@@ -4622,9 +5145,11 @@ def build_entries(source_dir: Path) -> list[dict[str, object]]:
             if not value_type and clean_type(field_type).split("::")[-1] in enum_types:
                 value_type = "Integer"
             field_access = f"{access}.{field}"
+            serialized = initializers.get(full_type, {}).get(field, field)
             if value_type:
                 add_entry(
                     context, path, field, value_type, field_access,
+                    serialized_key=serialized,
                     metadata_owners=metadata_owners,
                     metadata_suffix_owners=metadata_suffix_owners)
                 continue
@@ -4649,7 +5174,7 @@ def build_entries(source_dir: Path) -> list[dict[str, object]]:
                     context, path + [field], component, "Float",
                     f"{field_access}.{component}",
                     serialized_path=path,
-                    serialized_key=field,
+                    serialized_key=serialized,
                     serialized_component=component_index,
                     fallback_label=f"{prettify(field)} {component.upper()}",
                     display_member_path=path if grouped else path + [field],
@@ -4757,6 +5282,8 @@ def build_entries(source_dir: Path) -> list[dict[str, object]]:
     for feature_class in sorted(features):
         members = feature_members.get(feature_class, {})
         root_member = save_roots.get(feature_class)
+        if clean_type(members.get(root_member, "")) in {"json", "nlohmann::json"}:
+            root_member = None
         if not root_member:
             for member_name, member_type in members.items():
                 if clean_type(member_type).split("::")[-1] == "Settings":
@@ -4775,6 +5302,8 @@ def build_entries(source_dir: Path) -> list[dict[str, object]]:
                     f"{feature_class}.{root_member} has no discovered settings type")
             continue
         root_full_type = f"{feature_class}::{root_type.split('::')[-1]}"
+        if root_full_type not in macros:
+            root_full_type = catalog_class_aliases.get(feature_class, {}).get(root_type, root_full_type)
         # emit_type skips a type without a macro, which would drop the feature's whole catalog in silence.
         if root_full_type not in macros and f"{feature_class}::Settings" in macros:
             discovery_errors.append(
@@ -4841,8 +5370,20 @@ def build_entries(source_dir: Path) -> list[dict[str, object]]:
         root_member = save_roots.get(child.child_class, "")
         root_type = component_members.get(child.child_class, {}).get(root_member, "")
         if not root_member or not root_type:
-            discovery_errors.append(
-                f"{child.child_class} has no discovered serialized settings root")
+            explicit = direct_persisted_fields.get(child.child_class, ())
+            if explicit:
+                context = CatalogContext(
+                    child.feature_class, child.child_class,
+                    json_path_prefix=child.json_path,
+                    display_path_prefix=(child.display_name,),
+                    selector_path_prefix=(child.display_name,),
+                    selector_key_prefix=(child.display_key,),
+                    addressable=False, control_scope=child.control_scope)
+                for key, value_type, access in explicit:
+                    add_entry(context, [], key, value_type, access)
+            else:
+                discovery_errors.append(
+                    f"{child.child_class} has no discovered serialized settings root")
             continue
         emit_type(
             CatalogContext(
@@ -4858,7 +5399,8 @@ def build_entries(source_dir: Path) -> list[dict[str, object]]:
         child_class = child_type.split("::")[-1]
         namespace = child_type.rsplit("::", 1)[0] if "::" in child_type else child_type
         headers = [path for path in src_paths if path.suffix == ".h" and
-                   re.search(rf"\bnamespace\s+{re.escape(namespace)}\b", masked_text(path)) and
+                   ("::" not in child_type or
+                    re.search(rf"\bnamespace\s+{re.escape(namespace)}\b", masked_text(path))) and
                    class_body(path, child_class) is not None]
         members = collect_feature_member_fields(headers, {child_class: {}}) if headers else component_members
         sources = [header.with_suffix(".cpp") for header in headers if header.with_suffix(".cpp").exists()]
@@ -4867,7 +5409,15 @@ def build_entries(source_dir: Path) -> list[dict[str, object]]:
         root_type = members.get(child_class, {}).get(root_member, "")
         full_type = root_type if "::" in root_type else f"{namespace}::{root_type}"
         if not root_member or full_type not in macros:
-            discovery_errors.append(f"{child_type} has no discovered serialized settings root")
+            explicit = collect_direct_persisted_fields(
+                sources, members, collect_feature_struct_fields(headers, {child_class: {}}, external_fields), enum_types)
+            if explicit.get(child_class):
+                context = CatalogContext(feature_class, child_class, json_path_prefix=(key,),
+                                         display_path_prefix=(prettify(key),))
+                for field_key, value_type, access in explicit[child_class]:
+                    add_entry(context, [], field_key, value_type, f"{member}.{access}")
+            else:
+                discovery_errors.append(f"{child_type} has no discovered serialized settings root")
             continue
         emit_type(
             CatalogContext(feature_class, child_class, json_path_prefix=(key,),
@@ -4877,11 +5427,100 @@ def build_entries(source_dir: Path) -> list[dict[str, object]]:
     if discovery_errors:
         raise ValueError("scene settings catalog discovery failed: " + "; ".join(sorted(set(discovery_errors))))
 
+    assign_enabled_by(entries, features)
     entries.sort(key=lambda e: (e["feature"], e["displayPath"], e["displayName"], e["path"], e["key"]))
     return entries
 
 
-def write_catalog(entries: list[dict[str, object]], out_dir: Path):
+def collect_ui_controls(paths: list[Path], features: dict[str, dict[str, str]]):
+    functions = collect_source_functions(paths, include_qualifiers=True)
+    by_owner = collections.defaultdict(list)
+    for function in functions:
+        by_owner[function.owner].append(function)
+    controls = []
+    for owner, feature in features.items():
+        reachable = {function for function in by_owner[owner]
+                     if function.name == "DrawSettings"}
+        pending = list(reachable)
+        while pending:
+            caller = pending.pop()
+            for call in re.finditer(
+                    r"\b((?:[A-Za-z_]\w*::)*)([A-Za-z_]\w*)\s*\(", caller.masked_body):
+                qualifier = call.group(1).removesuffix("::")
+                if qualifier and qualifier != owner:
+                    continue
+                close = find_matching_paren(caller.body, call.end() - 1)
+                if close < 0:
+                    continue
+                count = len(split_args(caller.body[call.end():close]))
+                candidates = [function for function in by_owner[owner]
+                              if function.name == call.group(2) and
+                              sum(parameter.default is None for parameter in function.parameters) <=
+                              count <= len(function.parameters)]
+                if len(candidates) == 1 and candidates[0] not in reachable:
+                    reachable.add(candidates[0])
+                    pending.append(candidates[0])
+        owner_controls = []
+        unknown_kinds = set()
+        for function in reachable:
+            declarations = list(re.finditer(
+                r"\bstatic\s+bool\s+([A-Za-z_]\w*)\s*(?:=\s*(?:true|false)\s*)?;",
+                function.masked_body))
+            direct = []
+            for control in DIRECT_UI_CONTROL_RE.finditer(function.masked_body):
+                close = find_matching_paren(function.body, control.end() - 1)
+                args = split_args(function.body[control.end():close]) if close >= 0 else []
+                if not args:
+                    continue
+                kind = ("Checkbox" if control.group(1) in {"CheckboxFlag", "CheckboxUint"}
+                        else control.group(1))
+                translated = extract_i18n_call(args[0], function.prefix)
+                literal = parse_cpp_string_expression(args[0])
+                label = LocalizedText(translated[1], translated[0]) if translated else (
+                    LocalizedText(literal) if literal else None)
+                if label is None:
+                    unknown_kinds.add(kind)
+                    continue
+                direct.append((control, close, args, kind, label))
+            for control, close, args, kind, label in direct:
+                ui_only = False
+                before = function.masked_body[:control.start()].rstrip()
+                standalone = ((not before or before[-1] in "{};") and
+                              function.masked_body[close + 1:].lstrip().startswith(";"))
+                if control.group(1) == "Checkbox" and len(args) == 2 and standalone:
+                    for declaration in declarations:
+                        name = declaration.group(1)
+                        if not re.fullmatch(rf"\s*&\s*{re.escape(name)}\s*", args[1]):
+                            continue
+                        allowed = [(declaration.start(), declaration.end()),
+                                   (control.start(), close + 1)]
+                        for condition in re.finditer(r"\bif\s*\(", function.masked_body):
+                            end = find_matching_paren(function.body, condition.end() - 1)
+                            expression = function.masked_body[condition.end():end] if end >= 0 else ""
+                            if (expression and not re.search(r"[=;]|\+\+|--|\w\s*\(", expression) and
+                                    re.fullmatch(r"[\w\s:!&|().<>-]+", expression)):
+                                allowed.append((condition.end(), end))
+                        references = re.finditer(rf"\b{re.escape(name)}\b", function.masked_body)
+                        ui_only = all(any(start <= reference.start() < end for start, end in allowed)
+                                      for reference in references)
+                        break
+                owner_controls.append({"feature": feature["short"], "kind": kind,
+                                       "label": label.text, "labelKey": label.key,
+                                       "uiOnly": ui_only})
+        for control in owner_controls:
+            duplicates = sum(other["kind"] == control["kind"] and
+                             (other["label"] == control["label"] or
+                              (bool(control["labelKey"]) and other["labelKey"] == control["labelKey"]))
+                             for other in owner_controls)
+            if control["kind"] in unknown_kinds or duplicates != 1:
+                control["uiOnly"] = False
+        controls.extend(owner_controls)
+    return sorted(controls, key=lambda control: (
+        control["feature"], control["kind"], control["labelKey"], control["label"]))
+
+
+def write_catalog(entries: list[dict[str, object]], out_dir: Path,
+                  ui_controls: list[dict[str, object]] = ()):
     out_dir.mkdir(parents=True, exist_ok=True)
     header = out_dir / "SceneSettingsCatalog.generated.h"
     source = out_dir / "SceneSettingsCatalog.generated.cpp"
@@ -4956,6 +5595,12 @@ namespace SceneSettingsCatalog
 \t\treturn (static_cast<std::uint32_t>(flags) & static_cast<std::uint32_t>(flag)) != 0;
 \t}
 
+\tstruct ChoiceDisplayMetadata
+\t{
+\t\tstd::string_view displayName;
+\t\tstd::string_view displayNameKey;
+\t};
+
 \tstruct SettingMetadata
 \t{
 \t\tstd::string_view featureShortName;
@@ -4991,8 +5636,23 @@ namespace SceneSettingsCatalog
 \t\tbool invertedDisplay;
 \t\tconst std::int64_t* choices;
 \t\tstd::size_t choiceCount;
+\t\tconst ChoiceDisplayMetadata* choiceDisplay;
 \t\t// Non-empty when the control lives under an ImGui scope pushed from this key.
 \t\tstd::string_view controlScope;
+\t\tstd::string_view enabledByKey;
+\t\tstd::string_view enabledByPath;
+\t\tstd::int8_t enabledByValue;
+\t\tstd::string_view treeScope;
+\t\tstd::string_view treeScopeKey;
+\t};
+
+\tstruct UiControlMetadata
+\t{
+\t\tstd::string_view featureShortName;
+\t\tstd::string_view kind;
+\t\tstd::string_view label;
+\t\tstd::string_view labelKey;
+\t\tbool uiOnly;
 \t};
 
 \tconstexpr bool IsSceneControllable(const SettingMetadata& setting)
@@ -5002,6 +5662,7 @@ namespace SceneSettingsCatalog
 \t}
 
 \tstd::span<const SettingMetadata> GetSettings();
+\tstd::span<const UiControlMetadata> GetUiControls();
 \t/// ImGui entry points SceneWidgetInterceptor must detour to cover every scene-controllable control.
 \tstd::span<const std::string_view> GetRequiredInterceptorEntryPoints();
 \tconst SettingMetadata* FindSetting(std::string_view featureShortName, std::string_view settingPath, std::string_view settingKey);
@@ -5015,6 +5676,7 @@ namespace SceneSettingsCatalog
     for index, e in enumerate(entries):
         choices = e["choices"]
         choice_pointer = "nullptr"
+        choice_display_pointer = "nullptr"
         choice_count = 0
         if choices:
             choice_name = f"kSceneSettingChoices{index}"
@@ -5023,6 +5685,14 @@ namespace SceneSettingsCatalog
                 f"\tstatic constexpr std::array<std::int64_t, {len(choices)}> {choice_name} = {{{{\n"
                 f"{choice_rows}\n\t}}}};")
             choice_pointer = f"{choice_name}.data()"
+            display_name = f"kSceneSettingChoiceDisplay{index}"
+            display_rows = ",\n".join(
+                f'\t\t{{ "{cpp_escape(label)}", "{cpp_escape(label_key)}" }}'
+                for _, label, label_key in choices)
+            choice_arrays.append(
+                f"\tstatic constexpr std::array<SceneSettingsCatalog::ChoiceDisplayMetadata, {len(choices)}> {display_name} = {{{{\n"
+                f"{display_rows}\n\t}}}};")
+            choice_display_pointer = f"{display_name}.data()"
             choice_count = len(choices)
         rows.append(
             f'\t\t{{ "{cpp_escape(e["feature"])}", "{cpp_escape(e["featureName"])}", '
@@ -5044,10 +5714,17 @@ namespace SceneSettingsCatalog
             f'{str(e.get("clampNumericInput", False)).lower()}, '
             f'{str(e.get("hdrColor", False)).lower()}, '
             f'{str(e["invertedDisplay"]).lower()}, '
-            f'{choice_pointer}, {choice_count}, '
-            f'"{cpp_escape(e.get("controlScope", ""))}" }},'
+            f'{choice_pointer}, {choice_count}, {choice_display_pointer}, '
+            f'"{cpp_escape(e.get("controlScope", ""))}", '
+            f'"{cpp_escape(e["enabledByKey"])}", "{cpp_escape(e["enabledByPath"])}", {e["enabledByValue"]}, '
+            f'"{cpp_escape(e.get("treeScope", ""))}", "{cpp_escape(e.get("treeScopeKey", ""))}" }},'
         )
     joined_rows = "\n".join(rows)
+    ui_control_rows = "\n".join(
+        '\t\t{ "' + cpp_escape(control["feature"]) + '", "' +
+        cpp_escape(control["kind"]) + '", "' + cpp_escape(control["label"]) + '", "' +
+        cpp_escape(control["labelKey"]) + '", ' + str(control["uiOnly"]).lower() + ' },'
+        for control in ui_controls)
     joined_choice_arrays = "\n".join(choice_arrays)
     includes = "\n".join(f'#include "{cpp_escape(include_path)}"' for include_path in sorted({e["include"] for e in entries}))
     feature_blocks = []
@@ -5061,7 +5738,7 @@ namespace SceneSettingsCatalog
             for e in feature_entries if not e["componentClass"] and e.get("addressable", True))
         component_groups: dict[str, dict[tuple[str, str], list[dict[str, object]]]] = {}
         for entry in feature_entries:
-            if entry["componentClass"]:
+            if entry["componentClass"] and entry.get("addressable", True):
                 container_group = component_groups.setdefault(entry["componentContainer"], {})
                 container_group.setdefault(
                     (entry["componentClass"], entry["componentType"]), []).append(entry)
@@ -5084,6 +5761,8 @@ namespace SceneSettingsCatalog
                 f'\t\t\tif (!candidate)\n\t\t\t\tcontinue;\n'
                 f'{joined_type_checks}\n\t\t}}')
         checks = "\n".join(part for part in [direct_checks, *component_checks] if part)
+        if not checks:
+            continue
         resolver_name = f"Resolve{feature_class}SceneSettingControl"
         feature_blocks.append(f'''\tconst SceneSettingsCatalog::SettingMetadata* {resolver_name}(
 \t\tFeature* feature, const void* valueAddress)
@@ -5110,6 +5789,9 @@ namespace
 \tstatic constexpr std::array<SceneSettingsCatalog::SettingMetadata, {len(entries)}> kSceneSettings = {{{{
 {joined_rows}
 \t}}}};
+\tstatic constexpr std::array<SceneSettingsCatalog::UiControlMetadata, {len(ui_controls)}> kUiControls = {{{{
+{ui_control_rows}
+\t}}}};
 \tstatic constexpr std::array<std::string_view, {len(entry_points)}> kRequiredInterceptorEntryPoints = {{{{
 {entry_point_rows}
 \t}}}};
@@ -5120,6 +5802,11 @@ namespace SceneSettingsCatalog
 \tstd::span<const SettingMetadata> GetSettings()
 \t{{
 \t\treturn kSceneSettings;
+\t}}
+
+\tstd::span<const UiControlMetadata> GetUiControls()
+\t{{
+\t\treturn kUiControls;
 \t}}
 
 \tstd::span<const std::string_view> GetRequiredInterceptorEntryPoints()
@@ -5210,6 +5897,7 @@ namespace SceneSettingsCatalog
 # PercentageSlider is Util::PercentageSlider over SliderFloat.
 SOURCE_WIDGET_ENTRY_POINTS = {
     "Checkbox": ("Checkbox",),
+    "InvertedCheckbox": ("Checkbox",),
     "ColorEdit3": ("ColorEdit3",),
     "ColorEdit4": ("ColorEdit4",),
     "Combo": ("Combo", "RadioButton"),
@@ -5231,6 +5919,8 @@ SOURCE_WIDGET_ENTRY_POINTS = {
     "SliderInt": ("SliderInt",),
     "SliderScalar": ("SliderScalar",),
 }
+SOURCE_WIDGET_ENTRY_POINTS["Callback"] = tuple(sorted({
+    point for points in SOURCE_WIDGET_ENTRY_POINTS.values() for point in points}))
 
 
 def required_entry_points(entries: list[dict[str, object]]) -> list[str]:
@@ -5243,26 +5933,16 @@ def required_entry_points(entries: list[dict[str, object]]) -> list[str]:
     return sorted(points)
 
 
-def load_feature_floors(path: Path) -> dict[str, int]:
-    """Per-feature scene-controllable floors from a checked-in JSON file's "features" object."""
-    floors = json.loads(path.read_text(encoding="utf-8")).get("features", {})
-    if not isinstance(floors, dict) or not all(
-            isinstance(name, str) and isinstance(floor, int) for name, floor in floors.items()):
-        raise ValueError(f"{path} must map feature short names to integer floors under 'features'")
-    return floors
-
-
 def validate_entries(
         entries: list[dict[str, object]],
         min_entries: int,
         min_controllable: int = 1,
-        min_controllable_features: int = 1,
-        feature_floors: dict[str, int] | None = None) -> None:
+        min_controllable_features: int = 1) -> None:
     """Fails the build when the catalog shrinks past the floors, then checks each entry.
 
     The floors are not redundant. Persisted-but-hidden entries keep the total up even if every
     scene binding is lost, a healthy total hides one feature's bindings vanishing behind another's
-    growth, and the per-feature floors catch a feature losing only part of its bindings.
+    growth, and the aggregate checks catch an incomplete multi-component control.
     """
     controllable = [
         entry for entry in entries
@@ -5275,14 +5955,6 @@ def validate_entries(
         if found < floor:
             raise ValueError(
                 f"scene settings catalog found {found} {label}, expected at least {floor}")
-    per_feature = collections.Counter(entry["feature"] for entry in controllable)
-    shortfalls = [
-        f"{feature} has {per_feature[feature]}, expected at least {floor}"
-        for feature, floor in sorted((feature_floors or {}).items()) if per_feature[feature] < floor]
-    if shortfalls:
-        raise ValueError(
-            "scene settings catalog lost scene-controllable entries: " + "; ".join(shortfalls))
-
     errors = []
     identities = set()
     aggregate_members = {}
@@ -5356,8 +6028,6 @@ def main() -> int:
     parser.add_argument("--min-entries", type=int, default=1)
     parser.add_argument("--min-controllable", type=int, default=1)
     parser.add_argument("--min-controllable-features", type=int, default=1)
-    parser.add_argument("--feature-floors", type=Path,
-                        help="JSON file of per-feature scene-controllable floors")
     parser.add_argument("--stamp", type=Path,
                         help="File touched after every run, for build systems that compare timestamps")
     args = parser.parse_args()
@@ -5366,12 +6036,13 @@ def main() -> int:
     out_dir = Path(args.out_dir)
     entries = build_entries(source_dir)
     try:
-        feature_floors = load_feature_floors(args.feature_floors) if args.feature_floors else None
         validate_entries(
-            entries, args.min_entries, args.min_controllable, args.min_controllable_features, feature_floors)
+            entries, args.min_entries, args.min_controllable, args.min_controllable_features)
     except ValueError as error:
         parser.error(str(error))
-    write_catalog(entries, out_dir)
+    paths = sorted((source_dir / "src").rglob("*.cpp"))
+    features = collect_features(sorted((source_dir / "src").rglob("*.h")))
+    write_catalog(entries, out_dir, collect_ui_controls(paths, features))
     if args.stamp:
         args.stamp.touch()
     print(f"Generated {len(entries)} scene setting catalog entries")

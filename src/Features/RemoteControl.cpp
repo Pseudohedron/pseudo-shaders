@@ -7,7 +7,7 @@
 // panel: it reports whether devbench is present, what was registered, and the port
 // devbench bound, so users can confirm the integration without leaving the game. It also
 // hosts the Nsight Perf capture controls (Features/RemoteControl/NvPerf), which the devbench
-// tool communityshaders.nvperf drives too.
+// tool openshaders.nvperf drives too.
 
 #include "Features/RemoteControl.h"
 
@@ -33,6 +33,8 @@
 #include <fstream>
 #include <sstream>
 
+#define I18N_KEY_PREFIX "feature.remote_control."
+
 using json = nlohmann::json;
 
 #ifdef DEVBENCH_BRIDGE_ENABLED
@@ -45,10 +47,7 @@ namespace
 	// display; the bridge itself talks to devbench in-process via the C-ABI, not the port.
 	constexpr const char* kRuntimeJsonPath = "Data/SKSE/Plugins/devbench/runtime.json";
 
-	/**
-	 * @brief Retrieves the bound port from devbench's runtime configuration.
-	 * @return The port number from runtime.json, or 0 if the file is missing, unreadable, or malformed.
-	 */
+	// Returns the bound port from devbench's runtime.json, or 0 if absent/unreadable.
 	int ReadDevBenchPort()
 	{
 		std::error_code ec;
@@ -89,26 +88,14 @@ namespace
 	}
 }
 
-/**
- * @brief Obtains the singleton instance.
- * @return RemoteControl* The global singleton instance.
- */
 RemoteControl* RemoteControl::GetSingleton()
 {
 	return &globals::features::remoteControl;
 }
 
-/**
- * @brief Registers the plugin's tools into the devbench host.
- *
- * Idempotent and inert when the host is absent or the devbench bridge is disabled.
- */
-void RemoteControl::DataLoaded()
+void RemoteControl::PostPostLoad()
 {
-	// Register the plugin's tools into the devbench host. This component owns the install; it runs at
-	// DataLoaded rather than Load because devbench publishes its cross-plugin interface at
-	// kPostLoad — by DataLoaded it's ready. Inert (logged) when no host is present or the
-	// bridge was built disabled; idempotent on the devbench side (re-registering replaces).
+	// Must precede XSEPlugin.cpp's kDataLoaded boot-wait so openshaders.* tools can skip it.
 	DevBenchBridge::Install();
 }
 
@@ -158,19 +145,18 @@ void RemoteControl::DrawDevBenchPanel()
 {
 	const auto& theme = Menu::GetSingleton()->GetTheme().StatusPalette;
 
-	ImGui::TextWrapped("%s",
-		T("feature.remote_control.devbench.description",
-			"Registers graphics-feature, inspect, capture, shader-cache, and settings tools "
-			"into the external devbench host so AI assistants (Claude Code, Cursor, etc.) can "
-			"toggle features, inspect engine state, trigger captures, and save/load settings "
-			"over MCP and REST. There is no in-game server — install the devbench SKSE plugin "
-			"to enable the integration."));
+	ImGui::TextWrapped("%s", T(TKEY("description"),
+								 "Registers graphics-feature, inspect, capture, shader-cache, and settings tools "
+								 "into the external devbench host so AI assistants (Claude Code, Cursor, etc.) can "
+								 "toggle features, inspect engine state, trigger captures, and save/load settings "
+								 "over MCP and REST. There is no in-game server — install the devbench SKSE plugin "
+								 "to enable the integration."));
 	ImGui::Spacing();
 
 #ifdef DEVBENCH_BRIDGE_ENABLED
 	auto* dvb = DevBenchAPI::GetDevBenchInterface001();
 	if (dvb) {
-		ImGui::TextColored(theme.SuccessColor, T("feature.remote_control.devbench.host_present", "devbench host present (build %u)"), dvb->GetBuildNumber());
+		ImGui::TextColored(theme.SuccessColor, T(TKEY("host_present"), "devbench host present (build %u)"), dvb->GetBuildNumber());
 
 		const int port = GetDevBenchPort();
 		if (port > 0) {
@@ -183,7 +169,7 @@ void RemoteControl::DrawDevBenchPanel()
 			ImGui::TextDisabled("%s", T("feature.remote_control.devbench.mcp_hint", "MCP clients connect through devbench's own bridge executable, which forwards to this endpoint."));
 		} else {
 			ImGui::TextDisabled(
-				T("feature.remote_control.devbench.port_unknown", "Port unknown — devbench writes it to %s once it binds."),
+				T(TKEY("port_unknown"), "Port unknown — devbench writes it to %s once it binds."),
 				kRuntimeJsonPath);
 		}
 		if (const auto request = DevBenchBridge::GetLastRequest())
@@ -192,7 +178,7 @@ void RemoteControl::DrawDevBenchPanel()
 			ImGui::TextDisabled("%s", T("feature.remote_control.devbench.no_requests", "No requests yet this session."));
 	} else {
 		ImGui::TextColored(theme.Warning, "%s",
-			T("feature.remote_control.devbench.host_not_detected",
+			T(TKEY("host_not_detected"),
 				"devbench host not detected. Install the devbench SKSE plugin; "
 				"the tools register automatically once it is present."));
 	}
@@ -202,23 +188,24 @@ void RemoteControl::DrawDevBenchPanel()
 	Util::AddTooltip(AdvancedSettingsRenderer::GetDevelopmentConditionsTooltip());
 
 	ImGui::Separator();
-	ImGui::TextUnformatted(T("feature.remote_control.devbench.tools_header", "Tools exposed through devbench:"));
-	ImGui::BulletText("%s", T("feature.remote_control.devbench.tool_feature", "communityshaders.feature — list / get / set / reset / toggle features"));
-	ImGui::BulletText("%s", T("feature.remote_control.devbench.tool_inspect", "communityshaders.inspect — engine state and shader-cache status"));
-	ImGui::BulletText("%s", T("feature.remote_control.devbench.tool_shadercache", "communityshaders.shadercache — clear / delete the compiled cache"));
-	ImGui::BulletText("%s", T("feature.remote_control.devbench.tool_capture", "communityshaders.capture — RenderDoc / screenshot capture"));
-	ImGui::BulletText("%s", T("feature.remote_control.nvperf.tool_bullet", "communityshaders.nvperf — Nsight Perf GPU counters per render pass"));
-	ImGui::BulletText("%s", T("feature.remote_control.devbench.tool_settings", "communityshaders.settings — save / load / reset the global config"));
+	ImGui::TextUnformatted(T(TKEY("tools_header"), "Tools exposed through devbench:"));
+	ImGui::BulletText("%s", T(TKEY("tool_feature"), "openshaders.feature — list / get / set / reset / toggle features"));
+	ImGui::BulletText("%s", T(TKEY("tool_inspect"), "openshaders.inspect — engine state and shader-cache status"));
+	ImGui::BulletText("%s", T(TKEY("tool_shadercache"), "openshaders.shadercache — clear / delete the compiled cache"));
+	ImGui::BulletText("%s", T(TKEY("tool_capture"), "openshaders.capture — RenderDoc / screenshot capture"));
+	ImGui::BulletText("%s", T(TKEY("tool_nvperf"), "openshaders.nvperf — Nsight Perf GPU counters per render pass"));
+	ImGui::BulletText("%s", T(TKEY("tool_settings"), "openshaders.settings — save / load / reset the global config"));
 	ImGui::TextDisabled("%s",
-		T("feature.remote_control.devbench.console_note", "Note: the console tool is provided by devbench itself, not this plugin."));
+		T(TKEY("console_note"), "Note: the console tool is provided by devbench itself, not this plugin."));
 #else
 	ImGui::TextColored(theme.Warning, "%s",
-		T("feature.remote_control.devbench.bridge_disabled",
+		T(TKEY("bridge_disabled"),
 			"This build was compiled without the devbench bridge "
 			"(DEVBENCH_BRIDGE=OFF). No tools are registered."));
 #endif
 }
 
+#undef I18N_KEY_PREFIX
 #define I18N_KEY_PREFIX "feature.remote_control.nvperf."
 
 bool RemoteControl::RequestNvPerfCapture()
@@ -324,7 +311,7 @@ void RemoteControl::DrawNvPerfPanel()
 	const auto& theme = Menu::GetSingleton()->GetTheme().StatusPalette;
 	auto& panel = nvperfPanel;
 
-	ImGui::TextWrapped("%s", T(TKEY("description"), "Measures NVIDIA GPU hardware counters (time, unit throughput, warp stalls) over the frame's perf events with the Nsight Perf SDK. Each frame is one profiler pass; a sample takes as many frames as its metrics need passes. Also drivable through the devbench tool communityshaders.nvperf."));
+	ImGui::TextWrapped("%s", T(TKEY("description"), "Measures NVIDIA GPU hardware counters (time, unit throughput, warp stalls) over the frame's perf events with the Nsight Perf SDK. Each frame is one profiler pass; a sample takes as many frames as its metrics need passes. Also drivable through the devbench tool openshaders.nvperf."));
 	ImGui::Spacing();
 
 	NvPerf::Probe();

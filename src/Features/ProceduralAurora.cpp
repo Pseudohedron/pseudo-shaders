@@ -179,10 +179,9 @@ bool ProceduralAurora::IsActive() const
 
 void ProceduralAurora::DrawSettings()
 {
-	const bool managedByEffects11 = globals::features::effects11.OwnsFeature(E11Handoff::Feature::ProceduralAurora);
-	const Util::LockedSection enbLock(managedByEffects11,
-		T("common.settings_managed_by_enb", "This setting is managed by Effects 11."));
-	const Util::DefaultsWhileActive<Settings> shownDefaults(settings, managedByEffects11, &worldspaceListMutex);
+	const auto* lockReason = Feature::FindSettingsLockReason(GetShortName());
+	const Util::LockedSection enbLock(lockReason != nullptr, lockReason);
+	const Util::DefaultsWhileActive<Settings> shownDefaults(settings, lockReason != nullptr, &worldspaceListMutex);
 
 	ImGui::Checkbox(T(TKEY("enabled"), "Enabled"), &settings.Enabled);
 	{
@@ -295,10 +294,10 @@ ProceduralAurora::CommonBufferData ProceduralAurora::GetCommonBufferData()
 	lower[2] = RouteHue(middle[2], lower[2]);
 	const auto middleDisplay = LchToDisplay(middle);
 	const auto topDisplay = LchToDisplay(ToAuroraLch(night.crown));
-	data.FringeColor = { lower[0], lower[1], lower[2], night.fringeAmount };
-	data.BodyColor = { middle[0], middle[1], middle[2], night.storm };
-	data.CrownColor = { topDisplay[0], topDisplay[1], topDisplay[2], night.crownStart };
-	data.BodyDisplayColor = { middleDisplay[0], middleDisplay[1], middleDisplay[2] };
+	data.FringeColor = float4{ lower[0], lower[1], lower[2], night.fringeAmount };
+	data.BodyColor = float4{ middle[0], middle[1], middle[2], night.storm };
+	data.CrownColor = float4{ topDisplay[0], topDisplay[1], topDisplay[2], night.crownStart };
+	data.BodyDisplayColor = float3{ middleDisplay[0], middleDisplay[1], middleDisplay[2] };
 	data.Brightness = settings.Brightness;
 
 	// Advance the animation clock by real time, paused while the game is paused; it restarts each in-game night
@@ -335,7 +334,7 @@ ProceduralAurora::CommonBufferData ProceduralAurora::GetCommonBufferData()
 	                       auroraVisibility + std::clamp(vanilla - auroraVisibility, -visibilityStep, visibilityStep);
 	if (auroraVisibility < kMinVisibility)
 		auroraVisibility = 0.0f;
-	data.Atmosphere = { auroraVisibility, settings.Haze, settings.Nebula };
+	data.Atmosphere = float3{ auroraVisibility, settings.Haze, settings.Nebula };
 	data.CurtainSize = std::clamp(settings.CurtainSize, 0.5f, 2.0f);
 	data.CurtainCount = curtainCount;
 	data.FoldStrength = settings.FoldStrength;
@@ -360,7 +359,7 @@ uint32_t ProceduralAurora::GetNightIndex()
 void ProceduralAurora::OnSkyUpdate(RE::Sky* a_sky)
 {
 	ZoneScoped;
-	const auto player = RE::PlayerCharacter::GetSingleton();
+	const auto* player = globals::game::player;
 	const auto worldspace = player ? player->GetWorldspace() : nullptr;
 	if (worldspace != lastWorldspace || realmListChanged.exchange(false)) {
 		lastWorldspace = worldspace;

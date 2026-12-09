@@ -1,14 +1,75 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
+#include <nlohmann/json.hpp>
 #include <string>
 #include <vector>
 
-/** @brief Resolves the active ENBSeries root: the Legacy install, a library preset, or a unified pack's effects11/.
- *  Hotswap only redirects the paths it returns, so the Legacy install is never copied or modified. */
+enum class PresetLocationKind : uint8_t
+{
+	GameRoot,      // <gameroot>\enbseries.ini
+	DataRoot,      // <gameroot>\Data\enbseries.ini
+	Library,       // portable preset library
+	DataSubfolder  // <gameroot>\Data\<mod name>\enbseries.ini
+};
+
+/** @brief One of Effects11's optional .fx-backed effects: an enbseries.ini [EFFECT]
+ *  flag and whether the file it would load actually exists in this preset. */
+struct PresetEffectStatus
+{
+	std::string flagName;
+	bool enabled = false;
+	bool fileExists = false;
+};
+
+/** @brief A pointer/reference into this is invalidated by the next Rescan(). */
+struct PresetLocation
+{
+	PresetLocationKind kind;
+	std::filesystem::path root;  // dir containing enbseries.ini and enbseries folder
+	std::string label;           // display label for the picker
+	bool valid = false;          // exists(root / "enbseries.ini") && is_directory(root / "enbseries")
+
+	std::string headerComment;                     // enbeffect.fx's leading // comment block, reproduced verbatim; empty if none found
+	std::vector<PresetEffectStatus> effectStatus;  // ini flag vs actual file, for the picker tooltip
+
+	PresetLocation(PresetLocationKind a_kind, std::filesystem::path a_root, std::string a_label, bool a_valid) :
+		kind(a_kind), root(std::move(a_root)), label(std::move(a_label)), valid(a_valid) {}
+};
+
 class PresetManager
 {
 public:
+	static PresetManager& GetSingleton();
+
+	/** @brief Re-scans game root, Data root, and Data's immediate child folders for
+	 *  enbseries.ini + enbseries\ pairs. Call at Feature Initialize() and from an
+	 *  explicit UI Rescan action; do not call every frame. */
+	void Rescan();
+
+	const std::vector<PresetLocation>& GetDiscoveredLocations() const;
+
+	/** @brief root must be the .root of one of GetDiscoveredLocations()'s entries
+	 *  (or empty, meaning no active location). Only changes cached state; does NOT
+	 *  reload settings or reapply effects -- the caller does that (see MenuManager). */
+	void SetActiveLocation(const std::filesystem::path& root);
+	/** @brief Currently active location, or nullptr if none is active. */
+	const PresetLocation* GetActiveLocation() const;
+
+	/** @brief Converts a discovered location's (absolute) root to a path relative to
+	 *  the game root, safe to persist -- an absolute path would break if the game
+	 *  folder ever moves (Steam library migration, syncing configs across machines). */
+	std::string ToRelativeKey(const std::filesystem::path& a_root) const;
+	/** @brief Reverse of ToRelativeKey(): the discovered location whose root matches
+	 *  a_relativeKey, or nullptr. */
+	const PresetLocation* FindByRelativeKey(const std::string& a_relativeKey) const;
+
+	// Unchanged signatures, still the only thing ~20 other call sites (WeatherManager,
+	// Effect, SettingManager, Effects11.cpp) need to know about.
+	std::filesystem::path GetENBSeriesPath() const;
+	std::filesystem::path GetENBSeriesIniPath() const;
+
 	/** @brief Empty string identifies the Legacy (root / Data) install. */
 	static constexpr const char* kLegacyPresetId = "";
 
@@ -32,15 +93,8 @@ public:
 		bool isUnifiedPack = false;
 	};
 
-	static PresetManager& GetSingleton();
-
-	/** @brief Active preset's enbseries directory (library or Legacy). */
-	std::filesystem::path GetENBSeriesPath() const;
-	/** @brief Active preset's enbseries.ini path (library or Legacy). */
-	std::filesystem::path GetENBSeriesIniPath() const;
-
-	/** @brief Rescans Legacy, library and unified pack folders and repairs an invalid active selection. */
-	void DiscoverPresets();
+	/** @brief Rescans all preset folders, optionally choosing a fallback for an invalid selection. */
+	void DiscoverPresets(bool selectDefault = true);
 	/**
 	 * @brief Lists Legacy first (invalid when not installed), then library presets and, when includeUnifiedPacks,
 	 *        unified packs' effects11 folders, sorted by name. Leaves the discovered list and the selection alone.
@@ -91,6 +145,9 @@ public:
 	 */
 	bool ExportActivePresetTo(const std::filesystem::path& destRoot, bool saveCurrent = true);
 
+	/** @brief Resolves the feature-owned payload in a portable pack. */
+	static std::filesystem::path ResolvePackRoot(const std::filesystem::path&, const nlohmann::json&);
+
 private:
 	/** @brief Whether the Legacy install lives under Data rather than the game root. */
 	bool UseDataFolder() const;
@@ -107,6 +164,8 @@ private:
 
 	/** @brief The discovered preset with this id, or null. */
 	const PresetInfo* FindPreset(const std::string& id) const;
+	/** @brief Rebuilds the location list while preserving the source of the live settings. */
+	void ScanLocations();
 	/** @brief Keeps a valid selection, else applies SelectDefaultPreset. */
 	void EnsureDefaultSelection();
 	/** @brief Adds each preset folder under a CommunityShaders subfolder, across the VFS and real mod roots. */
@@ -115,4 +174,7 @@ private:
 	std::vector<PresetInfo> presets;
 	std::string activePresetId = kLegacyPresetId;
 	bool discovered = false;
+
+	std::vector<PresetLocation> discoveredLocations;
+	std::filesystem::path activeRoot;  // empty = none active
 };

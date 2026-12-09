@@ -32,6 +32,13 @@ struct PostProcessing : Feature
 		return &singleton;
 	}
 
+	struct alignas(16) PerFrame
+	{
+		uint DisableVanillaTonemapping = 0;
+		uint pad[3]{};
+	};
+	static_assert(sizeof(PerFrame) == 16);
+
 	virtual inline std::string GetName() override { return "Post Processing"; }
 	virtual inline std::string GetDisplayName() override { return T("feature.post_processing.name", "Post Processing"); }
 	virtual inline std::string GetShortName() override { return "PostProcessing"; }
@@ -41,6 +48,7 @@ struct PostProcessing : Feature
 		return t == RE::BSShader::Type::ImageSpace;
 	};
 	virtual std::string_view GetCategory() const override { return FeatureCategories::kPostProcessing; }
+	virtual bool SupportsVR() override { return true; }
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
 	{
 		return {
@@ -63,11 +71,28 @@ struct PostProcessing : Feature
 	void DrawImageSpaceDebug();
 	virtual void LoadSettings(json& o_json) override;
 	virtual void SaveSettings(json& o_json) override;
+	/** @brief Exposes dedicated portable Baseline authoring and legacy migration. */
+	PresetProvider* GetPresetProvider() override;
 	virtual void RestoreDefaultSettings() override;
+	/** @return true while viewing a pipeline subfeature. */
+	virtual bool HasScopedDefaultSettings() const override;
+	bool IsSettingsScopeTab() const override { return false; }
+	/** Restores defaults for the entire feature or selected subfeature. */
+	virtual void RestoreCurrentPageDefaultSettings() override;
+	/** @return true while viewing a pipeline subfeature. */
+	virtual bool HasScopedOverrideSettings() const override;
+	/** Reapplies overrides for the entire feature or selected subfeature. */
+	virtual bool ReapplyCurrentPageOverrideSettings() override;
+	virtual std::vector<std::string> GetCurrentPageSettingKeys() const override;
+
+	/** @brief Reports whether scene exposure is published and its luminance range and compensation. */
+	virtual json GetDiagnostics() override;
 	virtual void ApplyContextualDefaults(json& a_defaults) const override;
 
 	/**
 	 * @brief Whether Post Processing wants to replace the vanilla tonemap this frame.
+	 *
+	 * Queried by State::GetTonemapOwner() to arbitrate against Effects11.
 	 */
 	bool WantsTonemapOwnership() const;
 
@@ -77,6 +102,18 @@ struct PostProcessing : Feature
 	 * Otherwise PreProcess draws no sub-features, so every other entry point must bail out too.
 	 */
 	bool IsPipelineRunning() const;
+
+	/**
+	 * @brief Builds the shared-buffer payload, masking flags the arbiter has revoked.
+	 *
+	 * DisableVanillaTonemapping is forced to 0 unless Post Processing actually owns the
+	 * tonemap, so ISHDR and HDROutputCS do not assume a linear, already-tonemapped scene
+	 * when another feature produced the image.
+	 */
+	PerFrame GetCommonBufferData() const;
+
+	/** @brief Publishes Composite's auto exposure whenever the Post Processing pipeline runs. */
+	virtual bool GetSceneExposure(SceneExposure& a_out) const override;
 
 	/**
 	 * @brief Whether Color Grading wants Pumbo AutoHDR this frame (SDR tonemapper + HDR Display).
@@ -114,21 +151,47 @@ struct PostProcessing : Feature
 		COUNT
 	};
 
+	/** @brief Suppresses vanilla effects only when their Post Processing replacements can render. */
 	void UpdateVanillaEffects(bool active);
 
 	/// shared_ptr, not unique_ptr: see PostProcessFeature's weak_ptr callback contract.
 	std::array<std::shared_ptr<PostProcessFeature>, static_cast<size_t>(FeaturePipelineIndex::COUNT)> pipeline;
 
-	BokehResources bokehResources;
+	/** Identifies the Post Processing page targeted by scoped restoration. */
+	enum class SettingsPage
+	{
+		Pipeline,        ///< Top-level pipeline controls.
+		SubFeature,      ///< Settings for the selected pipeline feature.
+		CinematicCamera  ///< Physical camera controls.
+	};
+	/** The visible page whose settings Restore Defaults changes. */
+	SettingsPage activeSettingsPage = SettingsPage::Pipeline;
+	/** Index of the pipeline feature shown on the subfeature page. */
+	size_t activePipelineFeature = 0;
 
+	BokehResources bokehResources;
 	CinematicCamera::Controller cinematicCamera;
 
-	[[nodiscard]] const CinematicCamera::PhysicalCameraState* GetActivePhysicalCameraState() const
-	{
-		return cinematicCamera.GetState();
-	}
+	/// Current physical camera overrides, or null while inactive.
+	const CinematicCamera::PhysicalCameraState* GetActivePhysicalCameraState() const { return cinematicCamera.GetState(); }
+	/// Controller shared by the linked post processing effects.
+	CinematicCamera::Controller& GetCinematicCamera() { return cinematicCamera; }
+	/// Fullscreen triangle shader used by raster post processing stages.
+	ID3D11VertexShader* GetFullscreenVS() const { return fullscreenVS.get(); }
+	/** @brief Texture description shared by effects at the post-processing input resolution. */
+	D3D11_TEXTURE2D_DESC GetPipelineTextureDesc() const { return pipelineTextureDesc; }
+	/** @brief Whether the pipeline processes a scene published by another feature instead of the engine target. */
+	bool ProcessesProvidedInput() const { return inputProvider != nullptr; }
 
-	[[nodiscard]] CinematicCamera::Controller& GetCinematicCamera() { return cinematicCamera; }
+	using Gamut = PostProcessFeature::Gamut;
+	struct alignas(16) CopyCB
+	{
+		Gamut inputGamut = Gamut::Rec709;
+		Gamut outputGamut = Gamut::Rec709;
+		float gamma = 1.0f;
+		uint resample = 0;
+		float scale = 1.0f;
+	};
 
 	template <typename T>
 	T* GetPipelineFeature(FeaturePipelineIndex idx)
@@ -136,36 +199,32 @@ struct PostProcessing : Feature
 		return static_cast<T*>(pipeline[static_cast<size_t>(idx)].get());
 	}
 
+	template <typename T>
+	const T* GetPipelineFeature(FeaturePipelineIndex idx) const
+	{
+		return static_cast<const T*>(pipeline[static_cast<size_t>(idx)].get());
+	}
+
 	virtual void ClearShaderCache() override;
 
 	virtual void SetupResources() override;
 	virtual void Reset() override;
+	/** @brief Restores the camera-owned FOV when post processing is disabled at runtime. */
+	virtual void OnRuntimeDisabled() override { cinematicCamera.Update(false, 1.0f); }
 
 	virtual void PostPostLoad() override;
 	virtual void Prepass() override;
 
-	/// Returns the untouched scene target when ISHDR must tonemap it directly.
-	std::optional<RE::RENDER_TARGET> PreProcess(RE::RENDER_TARGET a_input);
+	/** @brief Runs the pipeline into a_output; returns the untouched scene target when ISHDR must tonemap it directly. */
+	std::optional<RE::RENDER_TARGET> PreProcess(RE::RENDER_TARGET a_input, RE::RENDER_TARGET a_output);
+	/** @brief Publishes the processed scene until the next pipeline invocation, frame reset, or resource setup. */
+	ID3D11ShaderResourceView* GetPostProcessingOutput() const override { return postProcessingOutput; }
 	void DrawBeforeUpscaling();
 	void DrawFeature(PostProcessFeature& feature, PostProcessFeature::TextureInfo& lastTexColor);
 
-	/// Render-thread scratch for the serial color chain. The returned target
-	/// differs from input, which must be the only chain texture still needed.
+	/// Render-thread scratch for the serial color chain, sized like input. The returned
+	/// target differs from input, which must be the only chain texture still needed.
 	Texture2D* GetColorTarget(ID3D11Texture2D* input, DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN);
-
-	enum class Gamut : uint
-	{
-		Rec709,
-		ACEScg,
-		Rec2020
-	};
-	struct alignas(16) CopyCB
-	{
-		Gamut inputGamut = Gamut::Rec709;
-		Gamut outputGamut = Gamut::Rec709;
-		float gamma = 1.f;
-		float scale = 1.f;
-	};
 
 	/////////////////////////////////////////////////////////////////////////////////
 
@@ -179,26 +238,15 @@ struct PostProcessing : Feature
 
 	std::unique_ptr<ImageSpaceManager> imageSpaceManager = std::make_unique<ImageSpaceManager>();
 
-	/// Format-conversion copy pass (fullscreen triangle PS draw).
-	winrt::com_ptr<ID3D11PixelShader> copyPS = nullptr;
+	std::unique_ptr<Texture2D> texOutput;
 	std::unique_ptr<ConstantBuffer> copyCB;
-
-	/// Shared fullscreen-triangle vertex shader for every raster pass in the
-	/// pipeline (compiled from PostProcessing/fullscreen.hlsli).
-	winrt::com_ptr<ID3D11VertexShader> fullscreenVS = nullptr;
-
-	/**
-	 * @brief Vertex shader every rasterized sub-feature draws with.
-	 * @return The shared fullscreen-triangle VS, or null until SetupResources
-	 *         succeeds; raster passes must skip when null.
-	 */
-	ID3D11VertexShader* GetFullscreenVS() const { return fullscreenVS.get(); }
+	winrt::com_ptr<ID3D11SamplerState> copySampler;
+	winrt::com_ptr<ID3D11VertexShader> fullscreenVS;
+	winrt::com_ptr<ID3D11PixelShader> copyPS;
 
 	/////////////////////////////////////////////////////////////////////////////////
 
-	// Tonemap-time entry is driven by PostProcessingExtensions::Main_HDRTonemapBlendCinematic_Render
-	// (Hooks.cpp), which arbitrates between this feature and Effects11. Only the refraction
-	// hook remains here, and it just flags which buffer the scene currently lives in.
+	// The shared tonemap hook arbitrates between this feature and Effects11.
 
 	struct BSImagespaceShaderRefraction_SetupTechnique
 	{
@@ -211,6 +259,26 @@ struct PostProcessing : Feature
 	};
 
 private:
+	struct PipelineResources
+	{
+		decltype(pipeline) effects;
+		std::unique_ptr<Texture2D> output;
+		D3D11_TEXTURE2D_DESC desc{};
+	} alternatePipeline;
+	void CreatePipelineResources(bool fallback);
+	void SwapPipelineResources();
+	bool SelectPipelineResources(ID3D11Texture2D* texture);
+	bool resourcesReady = false;
+	bool IsPipelineReady() const { return resourcesReady && fullscreenVS && copyPS; }
+	Feature* inputProvider = nullptr;
+	D3D11_TEXTURE2D_DESC pipelineTextureDesc{};
+	ID3D11ShaderResourceView* postProcessingOutput = nullptr;
+	void DrawCopy(Texture2D& target, ID3D11Texture2D* source, ID3D11ShaderResourceView* srv, CopyCB conversion);
+	void SaveActiveSettings(json& o_json);
+	void CompileCopyShaders();
+	bool ApplyPendingSettings();
+	bool HasActivePipelineFeature() const;
+	void RestorePipelineDefaultEnablement();
 	struct RenderTargetCopy
 	{
 		ID3D11Texture2D* target;
@@ -222,11 +290,10 @@ private:
 	std::optional<RenderTargetCopy> PrepareRenderTargetCopy(
 		ID3D11Texture2D* target, PostProcessFeature::TextureInfo source, const CopyCB& conversion);
 	void CopyToRenderTarget(const RenderTargetCopy& copy);
-	bool BeginLinearProcessing(PostProcessFeature::TextureInfo& texture);
+	/** @brief Tags the scene gamut, decoding gamma-space scene color into a scratch target when requested. */
+	bool BeginLinearProcessing(PostProcessFeature::TextureInfo& texture, bool scene = true);
 	Texture2D* GetColorTarget(ID3D11Texture2D* input, UINT width, UINT height, DXGI_FORMAT format);
 
-	D3D11_TEXTURE2D_DESC sceneColorDesc{};
-	D3D11_TEXTURE2D_DESC mainColorDesc{};
 	/** @brief Frees pooled color targets no pass has requested for a while, e.g. after an effect is turned off or the render size changes. */
 	void ReleaseIdleColorTargets();
 

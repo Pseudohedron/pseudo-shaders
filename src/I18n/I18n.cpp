@@ -4,6 +4,7 @@
 #include <regex>
 
 #include "Utils/FileSystem.h"
+#include "Utils/StringUtils.h"
 
 namespace
 {
@@ -15,6 +16,15 @@ namespace
 		static const std::regex pattern(R"(^[a-zA-Z]{2,3}(_[a-zA-Z]{2,4})?$)");
 		return std::regex_match(locale, pattern);
 	}
+}
+
+std::string I18n::ExpandBrand(std::string text)
+{
+	constexpr std::string_view token = "{brand}";
+	for (size_t pos = text.find(token); pos != std::string::npos; pos = text.find(token, pos + Plugin::DISPLAY_NAME.size())) {
+		text.replace(pos, token.size(), Plugin::DISPLAY_NAME);
+	}
+	return text;
 }
 
 void I18n::Init()
@@ -94,7 +104,7 @@ const char* I18n::Get(std::string_view key, const char* defaultText) const
 		}
 
 		// Store string in deque (pointer-stable: deque never invalidates on push_back)
-		defaultStorage_.emplace_back(defaultText ? std::string(defaultText) : keyStr);
+		defaultStorage_.emplace_back(defaultText ? ExpandBrand(defaultText) : keyStr);
 		const char* ptr = defaultStorage_.back().c_str();
 		defaultCache_.emplace(keyStr, ptr);
 		return ptr;
@@ -219,9 +229,7 @@ void I18n::DiscoverLocales()
 	for (const auto& entry : std::filesystem::directory_iterator(translationsPath)) {
 		if (!entry.is_regular_file())
 			continue;
-		auto ext = entry.path().extension().string();
-		// Case-insensitive extension check
-		std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+		auto ext = Util::ToLowerAscii(entry.path().extension().string());
 		if (ext != ".json")
 			continue;
 
@@ -277,7 +285,7 @@ bool I18n::LoadLocaleInto(const std::string& locale,
 			continue;
 
 		if (value.is_string()) {
-			target[key] = value.get<std::string>();
+			target[key] = ExpandBrand(value.get<std::string>());
 			++count;
 		}
 	}

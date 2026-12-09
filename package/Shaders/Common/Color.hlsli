@@ -3,8 +3,29 @@
 
 #include "Common/ColorSpaces.hlsli"
 #include "Common/Math.hlsli"
+#include "Common/PointLightFlags.hlsli"
 #include "Common/SharedData.hlsli"
-#include "Common/TransferFunctions.hlsli"
+
+#ifndef VSHADER
+#	define ENABLE_LL SharedData::linearLightingSettings.enableLinearLighting
+#	define ENABLE_ACEScg SharedData::linearLightingSettings.enableACEScg
+#endif
+
+#if defined(PSHADER) && defined(LIGHTING)
+cbuffer LLPerGeometry : register(b8)
+{
+	float emissiveMult;
+	float3 projectedMaterialColorScale;
+};
+#endif
+
+#if defined(PSHADER) && defined(CS_UTILITY) && !defined(LIGHT_LIMIT_FIX)
+cbuffer CSUtilityPerGeometry : register(b3)
+{
+	uint4 CSUtilityPointLightFlags0;
+	uint4 CSUtilityPointLightFlags1;
+};
+#endif
 
 // Float limits
 #define FLT_MIN asfloat(0x00800000)  // 1.175494351e-38f
@@ -12,6 +33,25 @@
 
 namespace Color
 {
+	static float GammaCorrectionValue = 2.2;
+	static const uint PointLightFlagLinear = POINT_LIGHT_FLAG_LINEAR;
+	static const uint PointLightFlagSpot = POINT_LIGHT_FLAG_SPOT;
+	static const uint PointLightFlagOmnidirectionalBulb = POINT_LIGHT_FLAG_OMNIDIRECTIONAL;
+	static const uint PackedPointLightFlagVectorSize = 4;
+	static const uint MaxVanillaPointLightFlags = 8;
+	static const float MinAdjustedGamma = 0.1;
+	static const float MaxAdjustedGamma = 3.0;
+	static const float GameGamma = 1.6;
+	static const float LegacyTextureGamma = 1.8;
+	static const float AuthoredColorGamma = 2.2;
+	static const float SRGBEncodedThreshold = 0.04045;
+	static const float SRGBLinearThreshold = 0.0031308;
+	static const float SRGBLinearScale = 12.92;
+	static const float SRGBOffset = 0.055;
+	static const float SRGBScale = 1.055;
+	static const float SRGBExponent = 2.4;
+	static const float MinEmissiveDivisor = 1e-5f;
+
 	// Copyright 2019 Google LLC.
 	// SPDX-License-Identifier: Apache-2.0
 	// Polynomial approximation in GLSL for the Turbo colormap
@@ -36,35 +76,48 @@ namespace Color
 			dot(v4, kBlueVec4) + dot(v2, kBlueVec2));
 	}
 
+	float RGBToLuminance(float3 color, float3 luminanceWeights)
+	{
+		return dot(color, luminanceWeights);
+	}
+
+	static const float3 kRec709LuminanceWeights = float3(0.2125, 0.7154, 0.0721);
+	static const float3 kAP1LuminanceWeights = float3(0.2722287168, 0.6740817658, 0.0536895174);
+
+#if defined(PSHADER) || defined(CSHADER) || defined(COMPUTESHADER)
 	float RGBToLuminance(float3 color)
 	{
-#if defined(ENABLE_ACESCG)
 		// AP1 (ACEScg) luminance coefficients from AP1_2_XYZ_MAT Y row
-		return dot(color, float3(0.2722287168, 0.6740817658, 0.0536895174));
-#else
-		return dot(color, float3(0.2125, 0.7154, 0.0721));
-#endif
+		return dot(color, ENABLE_ACEScg ? kAP1LuminanceWeights : kRec709LuminanceWeights);
 	}
 
 	float RGBToLuminanceAlternative(float3 color)
 	{
-#if defined(ENABLE_ACESCG)
 		// For ACEScg, fall back to the accurate AP1 luminance
-		return dot(color, float3(0.2722287168, 0.6740817658, 0.0536895174));
-#else
-		return dot(color, float3(0.3, 0.59, 0.11));
-#endif
+		return dot(color, ENABLE_ACEScg ? kAP1LuminanceWeights : float3(0.3, 0.59, 0.11));
 	}
 
 	float RGBToLuminance2(float3 color)
 	{
-#if defined(ENABLE_ACESCG)
 		// For ACEScg, fall back to the accurate AP1 luminance
-		return dot(color, float3(0.2722287168, 0.6740817658, 0.0536895174));
-#else
-		return dot(color, float3(0.299, 0.587, 0.114));
-#endif
+		return dot(color, ENABLE_ACEScg ? kAP1LuminanceWeights : float3(0.299, 0.587, 0.114));
 	}
+#else
+	float RGBToLuminance(float3 color)
+	{
+		return dot(color, kRec709LuminanceWeights);
+	}
+
+	float RGBToLuminanceAlternative(float3 color)
+	{
+		return dot(color, float3(0.3, 0.59, 0.11));
+	}
+
+	float RGBToLuminance2(float3 color)
+	{
+		return dot(color, float3(0.299, 0.587, 0.114));
+	}
+#endif
 
 	float3 RGBToYCoCg(float3 color)
 	{
@@ -92,6 +145,93 @@ namespace Color
 		color.y = max(lerp(grey, color.y, saturation), 0.0f);
 		color.z = max(lerp(grey, color.z, saturation), 0.0f);
 		return color;
+	}
+
+	float SkyrimGammaToLinear(float color)
+	{
+		return pow(abs(color), GameGamma);
+	}
+
+	float LinearToSkyrimGamma(float color)
+	{
+		return pow(abs(color), 1.0 / GameGamma);
+	}
+
+	float3 SkyrimGammaToLinear(float3 color)
+	{
+		return pow(abs(color), GameGamma);
+	}
+
+	float3 LinearToSkyrimGamma(float3 color)
+	{
+		return pow(abs(color), 1.0 / GameGamma);
+	}
+
+	float3 SrgbToLinear(float3 color)
+	{
+		return pow(abs(color), 2.2);
+	}
+
+	float3 LinearToSrgb(float3 color)
+	{
+		return pow(abs(color), 1.0 / 2.2);
+	}
+
+	float3 SignedPow(float3 color, float exponent)
+	{
+		return sign(color) * pow(abs(color), exponent);
+	}
+
+	float DecodeSRGB(float color)
+	{
+		float magnitude = abs(color);
+		float linearColor = magnitude <= SRGBEncodedThreshold ? magnitude / SRGBLinearScale : pow((magnitude + SRGBOffset) / SRGBScale, SRGBExponent);
+		return linearColor * sign(color);
+	}
+
+	float3 DecodeSRGB(float3 color)
+	{
+		return float3(DecodeSRGB(color.r), DecodeSRGB(color.g), DecodeSRGB(color.b));
+	}
+
+	float EncodeSRGB(float color)
+	{
+		float magnitude = abs(color);
+		float encoded = magnitude <= SRGBLinearThreshold ? magnitude * SRGBLinearScale : SRGBScale * pow(magnitude, 1.0 / SRGBExponent) - SRGBOffset;
+		return encoded * sign(color);
+	}
+
+	float3 EncodeSRGB(float3 color)
+	{
+		return float3(EncodeSRGB(color.r), EncodeSRGB(color.g), EncodeSRGB(color.b));
+	}
+
+	float3 ApplyConversionSaturation(float3 color, float saturation)
+	{
+		if (saturation < 1.0) {
+			float luminance = RGBToLuminance(color, kRec709LuminanceWeights);
+			color = lerp(luminance.xxx, color, saturation);
+		}
+		return color;
+	}
+
+	/** @brief Maps diffuse channels with Jiaye's bounded reflectance curve. */
+	float3 CalibrateDiffuse(float3 color, float gamma, float curve, float whiteReflectance, float saturation = 1.0)
+	{
+		color = pow(saturate(color), gamma);
+		float3 scaledColor = curve * color;
+		color = whiteReflectance * (scaledColor / (1.0 - color + scaledColor));
+		return ApplyConversionSaturation(color, saturation);
+	}
+
+	float3 GammaToLinearSafe(float3 color)
+	{
+		return SignedPow(color, 2.2);
+	}
+
+	float3 LinearToGammaSafe(float3 color)
+	{
+		return SignedPow(color, 1.0 / 2.2);
 	}
 
 	static const float3x3 BT709_2_BT2020 = {
@@ -140,26 +280,487 @@ namespace Color
 
 	}  // namespace pq
 
+#if defined(PSHADER) || defined(CSHADER) || defined(COMPUTESHADER)
 	// Attempt to match vanilla materials that are darker than PBR
-#if defined(ENABLE_LL)
-	const static float PBRLightingScale = 1.0;
-	const static float ReflectionNormalisationScale = 1.0;  // Attempt to normalise reflection brightness against DALC
-	const static float PBRLightingCompensation = 1.0;
-#else
-	const static float PBRLightingScale = 0.65;
-	const static float ReflectionNormalisationScale = 0.65;
-	const static float PBRLightingCompensation = Math::PI;
-#endif
+	const static float PBRLightingScale = ENABLE_LL ? 1.0 : 0.65;
 
+	// Attempt to normalise reflection brightness against DALC
+	const static float ReflectionNormalisationScale = ENABLE_LL ? 1.0 : 0.65;
+
+	const static float PBRLightingCompensation = ENABLE_LL ? 1.0 : Math::PI;
+
+	// Linear Lighting Functions
 	// Gamut transform: converts linear sRGB-gamut color to ACEScg when enabled
-	float3 LinearSRGBToWorking(float3 linearSRGB)
+	float3 GamutTransform(float3 linearColor)
 	{
-#if defined(ENABLE_ACESCG)
-		return sRGBToAP1(linearSRGB);
-#else
-		return linearSRGB;
-#endif
+		return ENABLE_ACEScg ? sRGBToAP1(linearColor) : linearColor;
 	}
+
+	/** @brief Adjusts working-space color independently of brightness multipliers. */
+	float3 AdjustUtilityColor(float3 color, float2 adjustment)
+	{
+		[branch] if (adjustment.x != 1.0 || adjustment.y != 0.0)
+		{
+			const bool useACEScg = ENABLE_LL && ENABLE_ACEScg;
+			float3 inputColor = useACEScg ? AP1TosRGB(color) : color;
+			if (adjustment.y != 0.0) {
+				float baseGamma = ENABLE_LL ? AuthoredColorGamma : 1.0;
+				inputColor = SignedPow(inputColor, clamp(baseGamma + adjustment.y, MinAdjustedGamma, MaxAdjustedGamma) / baseGamma);
+			}
+			if (adjustment.x != 1.0) {
+				float luminance = dot(inputColor, kRec709LuminanceWeights);
+				inputColor = max(lerp(luminance.xxx, inputColor, adjustment.x), 0.0);
+			}
+			color = useACEScg ? sRGBToAP1(inputColor) : inputColor;
+		}
+		return color;
+	}
+
+	float3 ApplyLinearSrgbTint(float3 color, float3 tint)
+	{
+		// Apply tint in linear sRGB so white stays neutral in ACEScg.
+		float3 linearSrgbColor = ENABLE_ACEScg ? AP1TosRGB(color) : color;
+		return GamutTransform(linearSrgbColor * tint);
+	}
+
+	float3 AuthoredGammaToLinear(float3 color, float gammaOffset = 0.0)
+	{
+		color = DecodeSRGB(color);
+		if (gammaOffset != 0.0) {
+			float gamma = clamp(AuthoredColorGamma + gammaOffset, MinAdjustedGamma, MaxAdjustedGamma);
+			color = SignedPow(color, gamma / AuthoredColorGamma);
+		}
+		return color;
+	}
+
+	float3 LinearToAuthoredGamma(float3 color)
+	{
+		return EncodeSRGB(color);
+	}
+
+	float3 DecodeAuthoredColor(float3 color)
+	{
+		return GamutTransform(AuthoredGammaToLinear(color));
+	}
+
+	float3 EncodeAuthoredColor(float3 color)
+	{
+		return LinearToAuthoredGamma(ENABLE_ACEScg ? AP1TosRGB(color) : color);
+	}
+
+	/** @brief Compensates converted input colors in linear sRGB before the working gamut transform. */
+	float3 CompensateConvertedColor(float3 linearColor)
+	{
+		return ENABLE_LL ? ApplyConversionSaturation(linearColor, SharedData::linearLightingSettings.conversionSaturation) : linearColor;
+	}
+
+	/** @brief Compensates authored inputs that must retain their gamma blending domain. */
+	float3 CompensateGammaInput(float3 color, float gamma)
+	{
+		[branch] if (ENABLE_LL && SharedData::linearLightingSettings.conversionSaturation < 1.0)
+			color = SignedPow(CompensateConvertedColor(SignedPow(color, gamma)), 1.0 / gamma);
+		return color;
+	}
+
+	float3 AuthoredColor(float3 color)
+	{
+		return ENABLE_LL ? GamutTransform(CompensateConvertedColor(AuthoredGammaToLinear(color))) : color;
+	}
+
+	float3 AdjustedAuthoredColor(float3 color, float gammaOffset)
+	{
+		if (ENABLE_LL)
+			color = AuthoredGammaToLinear(color, gammaOffset);
+		else if (gammaOffset != 0.0)
+			color = SignedPow(color, clamp(1.0 + gammaOffset, MinAdjustedGamma, MaxAdjustedGamma));
+		return ENABLE_LL ? GamutTransform(CompensateConvertedColor(color)) : color;
+	}
+
+	/** @brief Converts a diffuse texture to the working gamut, calibrating legacy inputs. */
+	float3 DiffuseToWorking(float3 color, bool linearInput = false)
+	{
+		if (!ENABLE_LL)
+			return color;
+		if (!linearInput)
+			color = CalibrateDiffuse(color, SharedData::linearLightingSettings.diffuseGamma, SharedData::linearLightingSettings.diffuseCurve, SharedData::linearLightingSettings.diffuseWhiteReflectance, SharedData::linearLightingSettings.conversionSaturation);
+		return GamutTransform(color);
+	}
+
+	float4 DiffuseToWorking(float4 color, bool linearInput = false)
+	{
+		return float4(DiffuseToWorking(color.rgb, linearInput), color.a);
+	}
+
+	float3 TextureToWorking(float3 color, float3 authoredTint = 1.0)
+	{
+		if (!ENABLE_LL)
+			return color * authoredTint;
+		float3 linearColor = CompensateConvertedColor(pow(abs(color), LegacyTextureGamma));
+		float3 linearTint = CompensateConvertedColor(AuthoredGammaToLinear(authoredTint));
+		return GamutTransform(linearColor * linearTint);
+	}
+
+	float3 EnbColorPow(float3 color)
+	{
+#	if defined(EFFECTS11)
+		if (SharedData::enbSettings.Enable)
+			color = pow(abs(color), SharedData::enbSettings.ColorPow);
+#	endif
+		return color;
+	}
+
+	/** @brief Decodes a PBR material color for linear energy calculations. */
+	float3 PBRMaterialToLinear(float3 color)
+	{
+		[branch] if (!ENABLE_LL)
+			color = SrgbToLinear(color);
+		return color;
+	}
+
+	/** @brief Encodes a linear energy value in the current PBR material domain. */
+	float3 LinearToPBRMaterial(float3 color)
+	{
+		[branch] if (!ENABLE_LL)
+			color = LinearToSrgb(color);
+		return color;
+	}
+
+	float3 Albedo(float3 color)
+	{
+		color = EnbColorPow(color);
+#	if defined(TRUE_PBR)
+		return LinearToPBRMaterial(color);
+#	else
+		return color;
+#	endif
+	}
+
+	float3 Diffuse(float3 color)
+	{
+#	if defined(TRUE_PBR)
+		return Albedo(DiffuseToWorking(color, true));
+#	else
+		return Albedo(DiffuseToWorking(color));
+#	endif
+	}
+
+	float3 ProjectedDiffuse(float3 color, float3 tint, float3 materialColorScale, bool linearInput = false)
+	{
+		if (linearInput)
+			color = LinearToSrgb(color);
+#	if defined(TRUE_PBR)
+		// Preserve the authored projection tint when the texture view already decodes sRGB.
+		float3 projectedColor = max(0, color * tint * materialColorScale);
+		return ENABLE_LL ? GamutTransform(CompensateConvertedColor(SrgbToLinear(projectedColor))) : projectedColor;
+#	else
+		if (!ENABLE_LL)
+			return EnbColorPow(color * tint);
+#		if defined(PSHADER) && defined(LIGHTING) && (defined(LODOBJECTS) || defined(LODOBJECTSHD))
+		if (ENABLE_LL && projectedMaterialColorScale.x >= 0.0)
+			return GamutTransform(CompensateConvertedColor(SrgbToLinear(max(0, color * tint * projectedMaterialColorScale))));
+#		endif
+		float3 linearTint = CompensateConvertedColor(AuthoredGammaToLinear(tint));
+		return ApplyLinearSrgbTint(Albedo(DiffuseToWorking(color)), linearTint);
+#	endif
+	}
+
+	float3 Light(float3 color, bool isLinear = false, float2 adjustment = float2(1.0, 0.0))
+	{
+		[branch] if (ENABLE_LL)
+		{
+			if (!isLinear)
+				color = CompensateConvertedColor(AuthoredGammaToLinear(color));
+			color = GamutTransform(color);
+		}
+		color = AdjustUtilityColor(color, adjustment);
+#	if defined(TRUE_PBR)
+		return color * PBRLightingCompensation;  // Compensate for traditional Lambertian diffuse
+#	else
+		return color;
+#	endif
+	}
+
+	float3 SceneGammaToLinear(float3 color);
+	float3 SceneLinearToGamma(float3 color);
+
+	float3 EffectLight(float3 color, bool isLinear = false)
+	{
+		return ENABLE_LL ? (isLinear ? GamutTransform(color) : SceneGammaToLinear(color)) : color;
+	}
+
+	float3 EffectLightToGamma(float3 color)
+	{
+		return ENABLE_LL ? SceneLinearToGamma(color) : color;
+	}
+
+	float3 SceneGammaToLinear(float3 color)
+	{
+		float3 linearColor = SkyrimGammaToLinear(color);
+		return ENABLE_LL ? GamutTransform(sign(color) * linearColor) : linearColor;
+	}
+
+	float3 SceneLinearToGamma(float3 color)
+	{
+		float3 sourceColor = (ENABLE_LL && ENABLE_ACEScg) ? AP1TosRGB(color) : color;
+		float3 gammaColor = LinearToSkyrimGamma(sourceColor);
+		return ENABLE_LL ? sign(sourceColor) * gammaColor : gammaColor;
+	}
+
+	/** @brief Adjusts effect lighting while retaining the scene blending domain. */
+	float3 AdjustUtilityEffectColor(float3 color, float2 adjustment)
+	{
+		[branch] if (adjustment.x != 1.0 || adjustment.y != 0.0)
+			color = EffectLightToGamma(AdjustUtilityColor(EffectLight(color), adjustment));
+		return color;
+	}
+
+	/** @brief Adjusts the weather or ambient lighting used by effect meshes. */
+	float3 WeatherEffect(float3 color, bool isSkyObject, bool useSceneAdjustment = false)
+	{
+		float2 adjustment = isSkyObject ? SharedData::csUtilitySettings.skyStaticColor : SharedData::csUtilitySettings.effectColor;
+		if (useSceneAdjustment) {
+			adjustment.x *= SharedData::csUtilitySettings.sceneColor.x;
+			adjustment.y += SharedData::csUtilitySettings.sceneColor.y;
+		}
+		return AdjustUtilityColor(color, adjustment);
+	}
+
+	float3 DirectionalLight(float3 color, bool isLinear = false)
+	{
+		return Light(color, isLinear, SharedData::csUtilitySettings.directionalLightColor) *
+		       ((ENABLE_LL && !isLinear) ? Math::PI : 1.0f) *
+		       SharedData::csUtilitySettings.directionalLightMult;
+	}
+
+	float GetPointLightMultiplier(bool isLinear)
+	{
+		return (ENABLE_LL && isLinear) ? SharedData::csUtilitySettings.linearPointLightMult : SharedData::csUtilitySettings.pointLightMult;
+	}
+
+	float GetPointLightTypeMultiplier(bool isLinear, uint lightFlags)
+	{
+		const bool useLinearMultiplier = ENABLE_LL && isLinear;
+		if ((lightFlags & PointLightFlagSpot) != 0)
+			return useLinearMultiplier ? SharedData::csUtilitySettings.linearSpotlightMult : SharedData::csUtilitySettings.spotlightMult;
+		if ((lightFlags & PointLightFlagOmnidirectionalBulb) != 0)
+			return useLinearMultiplier ? SharedData::csUtilitySettings.linearOmnidirectionalBulbMult : SharedData::csUtilitySettings.omnidirectionalBulbMult;
+		return 1.0f;
+	}
+
+	/** @brief Selects global and type-specific adjustments without decoding a light twice. */
+	float2 GetPointLightColorAdjustment(bool isLinear, uint lightFlags)
+	{
+		const bool useLinear = ENABLE_LL && isLinear;
+		float2 adjustment = useLinear ? SharedData::csUtilitySettings.linearPointLightColor : SharedData::csUtilitySettings.pointLightColor;
+		float2 typeAdjustment = float2(1.0, 0.0);
+		if ((lightFlags & PointLightFlagSpot) != 0)
+			typeAdjustment = useLinear ? SharedData::csUtilitySettings.linearSpotlightColor : SharedData::csUtilitySettings.spotlightColor;
+		else if ((lightFlags & PointLightFlagOmnidirectionalBulb) != 0)
+			typeAdjustment = useLinear ? SharedData::csUtilitySettings.linearOmnidirectionalBulbColor : SharedData::csUtilitySettings.omnidirectionalBulbColor;
+		adjustment.x *= typeAdjustment.x;
+		adjustment.y += typeAdjustment.y;
+		return adjustment;
+	}
+
+	float LegacyLightFalloff(float attenuation)
+	{
+		return ENABLE_LL ? SkyrimGammaToLinear(attenuation) : attenuation;
+	}
+
+	float3 PointLight(float3 color, bool isLinear = false, uint lightFlags = 0)
+	{
+		return Light(color, isLinear, GetPointLightColorAdjustment(isLinear, lightFlags)) *
+		       ((ENABLE_LL && !isLinear) ? Math::PI : 1.0f) *
+		       GetPointLightMultiplier(isLinear) *
+		       GetPointLightTypeMultiplier(isLinear, lightFlags);
+	}
+
+	float3 EffectPointLight(float3 color, bool isLinear = false, uint lightFlags = 0)
+	{
+		[branch] if (ENABLE_LL)
+		{
+			if (!isLinear)
+				color = CompensateConvertedColor(AuthoredGammaToLinear(color));
+			color = GamutTransform(color);
+		}
+		return AdjustUtilityColor(color, GetPointLightColorAdjustment(isLinear, lightFlags)) *
+		       GetPointLightMultiplier(isLinear) *
+		       GetPointLightTypeMultiplier(isLinear, lightFlags);
+	}
+
+	uint GetVanillaPointLightFlags(uint lightIndex)
+	{
+#	if defined(PSHADER) && defined(CS_UTILITY) && !defined(LIGHT_LIMIT_FIX)
+		if (lightIndex >= MaxVanillaPointLightFlags)
+			return 0;
+		uint component = lightIndex % PackedPointLightFlagVectorSize;
+		return lightIndex < PackedPointLightFlagVectorSize ? CSUtilityPointLightFlags0[component] : CSUtilityPointLightFlags1[component];
+#	else
+		return 0;
+#	endif
+	}
+#	if defined(LIGHTING)
+	float3 EmitColor(float3 color, float materialMultiplier = 1.0)
+	{
+		if (ENABLE_LL) {
+			const float emissiveSign = emissiveMult < 0.0f ? -1.0f : 1.0f;
+			const float emissiveDivisor = emissiveSign * max(abs(emissiveMult), MinEmissiveDivisor);
+			color = AdjustUtilityColor(GamutTransform(color / emissiveDivisor), SharedData::csUtilitySettings.emitColor) * (emissiveMult * materialMultiplier);
+		} else
+			color = AdjustUtilityColor(color * materialMultiplier, SharedData::csUtilitySettings.emitColor);
+		return color * SharedData::csUtilitySettings.emitColorMult;
+	}
+#	endif
+
+	float3 Glowmap(float3 color)
+	{
+#	if defined(TRUE_PBR)
+		color = ENABLE_LL ? GamutTransform(color) : LinearToSrgb(color);
+#	else
+		if (ENABLE_LL)
+			color = GamutTransform(color);
+#	endif
+		return AdjustUtilityColor(color, SharedData::csUtilitySettings.glowmapColor) * SharedData::csUtilitySettings.glowmapMult;
+	}
+
+	float3 EffectLighting(float3 color)
+	{
+		float multiplier = SharedData::csUtilitySettings.effectLightingMult;
+		return AdjustUtilityEffectColor(color, SharedData::csUtilitySettings.effectLightingColor) *
+		       (ENABLE_LL ? pow(abs(multiplier), 1.0 / GameGamma) : multiplier);
+	}
+
+	float3 Ambient(float3 color)
+	{
+		return AdjustUtilityColor(AuthoredColor(color), SharedData::csUtilitySettings.ambientLightColor) *
+		       SharedData::csUtilitySettings.ambientLightMult *
+		       (ENABLE_LL ? SharedData::linearLightingSettings.ambientMult : 1.0);
+	}
+
+	float3 Fog(float3 color)
+	{
+		float gammaOffset = SharedData::csUtilitySettings.fogGammaOffset;
+		float saturation = SharedData::csUtilitySettings.fogSaturation;
+#	if defined(EXP_HEIGHT_FOG)
+		if (SharedData::exponentialHeightFogSettings.enabled && SharedData::exponentialHeightFogSettings.disableVanillaFog) {
+			gammaOffset = 0.0;
+			saturation = 1.0;
+		}
+#	endif
+		return AdjustUtilityColor(AdjustedAuthoredColor(color, gammaOffset), float2(saturation, 0.0));
+	}
+
+	float FogAlpha(float alpha)
+	{
+		float gammaOffset = SharedData::csUtilitySettings.fogAlphaGammaOffset;
+		alpha = gammaOffset == 0.0 ? alpha : pow(saturate(alpha), clamp(1.0 + gammaOffset, MinAdjustedGamma, MaxAdjustedGamma));
+		return saturate(alpha * SharedData::csUtilitySettings.fogIntensity);
+	}
+
+	float3 BlendFog(float3 color, float3 fogColor, float fogFactor, float colorScale, float fogColorScale)
+	{
+		fogFactor = FogAlpha(fogFactor);
+		if (!ENABLE_LL)
+			return lerp(colorScale * color, fogColorScale * fogColor, fogFactor);
+
+		float3 linearSrgbColor = ENABLE_ACEScg ? AP1TosRGB(color) : color;
+		float3 linearSrgbFogColor = ENABLE_ACEScg ? AP1TosRGB(fogColor) : fogColor;
+		float3 gammaColor = colorScale * LinearToAuthoredGamma(linearSrgbColor);
+		float3 gammaFogColor = fogColorScale * LinearToAuthoredGamma(linearSrgbFogColor);
+		return DecodeAuthoredColor(lerp(gammaColor, gammaFogColor, fogFactor));
+	}
+
+	float3 BlendFog(float3 color, float3 fogColor, float fogFactor)
+	{
+		return BlendFog(color, fogColor, fogFactor, 1.0, 1.0);
+	}
+
+	float3 Sky(float3 color)
+	{
+#	if defined(CLOUDS)
+		return AdjustedAuthoredColor(color, SharedData::csUtilitySettings.cloudGammaOffset);
+#	else
+		return AdjustedAuthoredColor(color, SharedData::csUtilitySettings.skyGammaOffset);
+#	endif
+	}
+
+	float3 Water(float3 color)
+	{
+		return AdjustUtilityColor(AdjustedAuthoredColor(color, SharedData::csUtilitySettings.waterGammaOffset), float2(SharedData::csUtilitySettings.waterSaturation, 0.0));
+	}
+
+	float VolumetricLighting(float intensity)
+	{
+		float gammaOffset = SharedData::csUtilitySettings.vlGammaOffset;
+		if (ENABLE_LL)
+			intensity = AuthoredGammaToLinear(intensity.xxx, gammaOffset).x;
+		else if (gammaOffset != 0.0)
+			intensity = sign(intensity) * pow(abs(intensity), clamp(1.0 + gammaOffset, MinAdjustedGamma, MaxAdjustedGamma));
+		return intensity * SharedData::csUtilitySettings.vlIntensity;
+	}
+
+	float3 RadianceToLinear(float3 color)
+	{
+		[branch] if (!ENABLE_LL)
+			color = SkyrimGammaToLinear(color);
+		return color;
+	}
+
+	float IrradianceToLinear(float color)
+	{
+		[branch] if (!ENABLE_LL)
+			color = SkyrimGammaToLinear(color);
+		return color;
+	}
+
+	float IrradianceToGamma(float color)
+	{
+		[branch] if (!ENABLE_LL)
+			color = LinearToSkyrimGamma(color);
+		return color;
+	}
+
+	float3 IrradianceToLinear(float3 color)
+	{
+		[branch] if (!ENABLE_LL)
+			color = SkyrimGammaToLinear(color);
+		return color;
+	}
+
+	float3 IrradianceToGamma(float3 color)
+	{
+		[branch] if (!ENABLE_LL)
+			color = LinearToSkyrimGamma(color);
+		return color;
+	}
+
+	float VanillaNormalization()
+	{
+		return ENABLE_LL ? 1.0 / Math::PI : 1.0f;
+	}
+#else
+	const static float PBRLightingScale = 1.0;
+	const static float ReflectionNormalisationScale = 1.0;
+	const static float PBRLightingCompensation = Math::PI;
+
+	float3 Diffuse(float3 color)
+	{
+#	if defined(TRUE_PBR)
+		return LinearToSrgb(color);
+#	else
+		return color;
+#	endif
+	}
+
+	float3 Light(float3 color)
+	{
+#	if defined(TRUE_PBR)
+		return color * Math::PI;  // Compensate for traditional Lambertian diffuse
+#	else
+		return color;
+#	endif
+	}
+#endif
 
 	namespace Correct
 	{
@@ -379,3 +980,38 @@ float3 PQ_to_Linear(float3 c, int clampType = GCT_DEFAULT)
 }
 
 #endif  //__COLOR_DEPENDENCY_HLSL__
+
+#if defined(COLOR_HSV) && !defined(COLOR_HSV_INCLUDED)
+#define COLOR_HSV_INCLUDED
+
+namespace Color
+{
+	static const float HSVSectorCount = 6.0;
+	static const float3 HSVHueOffsets = float3(0.0, 2.0 / 3.0, 1.0 / 3.0);
+
+	float3 RGBtoHSV(float3 color)
+	{
+		color = max(color, 0.0);
+		float value = max(color.r, max(color.g, color.b));
+		float chroma = value - min(color.r, min(color.g, color.b));
+		float hue = 0.0;
+		float saturation = 0.0;
+		if (chroma > 0.0) {
+			saturation = chroma / value;
+			float3 delta = (value - color) / chroma;
+			delta.rgb -= delta.brg;
+			delta.rg += HSVSectorCount * float2(1.0 / 3.0, 2.0 / 3.0);
+			hue = color.r >= value ? delta.b : (color.g >= value ? delta.r : delta.g);
+			hue = frac(hue / HSVSectorCount);
+		}
+		return float3(hue, saturation, value);
+	}
+
+	float3 HSVtoRGB(float3 color)
+	{
+		float3 hue = saturate(abs(frac(color.xxx + HSVHueOffsets) * HSVSectorCount - HSVSectorCount * 0.5) - 1.0);
+		return lerp(1.0, hue, color.y) * color.z;
+	}
+}
+
+#endif

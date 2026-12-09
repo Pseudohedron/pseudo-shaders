@@ -1,6 +1,6 @@
 #include "UndoHistory.h"
 
-#include "Utils/UI.h"
+#include <algorithm>
 
 namespace
 {
@@ -10,9 +10,8 @@ namespace
 	}
 }
 
-void UndoHistory::Watch(Target target)
+void UndoHistory::Watch(Target target, int frame)
 {
-	const int frame = ImGui::GetFrameCount();
 	auto& entry = watched[target.key];
 	if (entry.lastFrame < frame - 1 || !entry.committed)
 		entry.committed = target.capture();
@@ -31,11 +30,10 @@ void UndoHistory::Change(const Target& target, const std::function<void()>& chan
 		found->second.committed = after;
 }
 
-void UndoHistory::EndFrame()
+void UndoHistory::EndFrame(int frame, bool interactionEnded)
 {
-	const int frame = ImGui::GetFrameCount();
 	std::erase_if(watched, [frame](const auto& item) { return item.second.lastFrame < frame - 1; });
-	if (!Util::InteractionEndedThisFrame())
+	if (!interactionEnded)
 		return;
 	for (auto& [_, entry] : watched) {
 		if (entry.lastFrame != frame)

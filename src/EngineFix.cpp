@@ -1,5 +1,7 @@
 ﻿#include "EngineFix.h"
 
+#include "EngineFixes/AlphaGeometryGroupCeilingFix.h"
+#include "EngineFixes/CullPoolExhaustionFix.h"
 #include "EngineFixes/EffectShaderNoDecalsFix.h"
 #include "EngineFixes/EmptyOverlayCullFix.h"
 #include "EngineFixes/LODBlendRingFix.h"
@@ -7,6 +9,7 @@
 #include "EngineFixes/LightListSearchFix.h"
 #include "EngineFixes/RegionLightEmittanceFix.h"
 #include "EngineFixes/ShadowCasterFlagFix.h"
+#include "EngineFixes/ShadowParabolicNullAccumulatorFix.h"
 #include "EngineFixes/ShadowmapCascadeCullingFix.h"
 #include "EngineFixes/ShadowmapCascadeRasterizerFix.h"
 #include "EngineFixes/SunOcclusionPollFix.h"
@@ -15,18 +18,23 @@
 
 const std::vector<EngineFix*>& EngineFix::GetOnPostPostLoadFixesList()
 {
+	static AlphaGeometryGroupCeilingFix alphaGeometryGroupCeilingFix;
+	static CullPoolExhaustionFix cullPoolExhaustionFix;
 	static EffectShaderNoDecalsFix effectShaderNoDecalsFix;
-	static EmptyOverlayCullFix emptyOverlayCullFix;
 	static LightListSearchFix lightListSearchFix;
 	static RegionLightEmittanceFix regionLightEmittanceFix;
+	static EmptyOverlayCullFix emptyOverlayCullFix;
 	static ShadowCasterFlagFix shadowCasterFlagFix;
 	static ShadowmapCascadeCullingFix shadowmapCascadeCullingFix;
 	static ShadowmapRasterizerFix shadowmapRasterizerFix;
+	static ShadowParabolicNullAccumulatorFix shadowParabolicNullAccumulatorFix;
 	static SunShadowMaskFix sunShadowMaskFix;
 	static SunOcclusionPollFix sunOcclusionPollFix;
 	static WaterReflectionCubemapFix waterReflectionCubemapFix;
 
 	static std::vector<EngineFix*> fixes = {
+		&alphaGeometryGroupCeilingFix,
+		&cullPoolExhaustionFix,
 		&effectShaderNoDecalsFix,
 		&emptyOverlayCullFix,
 		&LandscapeSeamsFix::GetInstance(),
@@ -36,6 +44,7 @@ const std::vector<EngineFix*>& EngineFix::GetOnPostPostLoadFixesList()
 		&shadowCasterFlagFix,
 		&shadowmapCascadeCullingFix,
 		&shadowmapRasterizerFix,
+		&shadowParabolicNullAccumulatorFix,
 		&sunShadowMaskFix,
 		&sunOcclusionPollFix,
 		&waterReflectionCubemapFix
@@ -53,7 +62,17 @@ const std::vector<EngineFix*>& EngineFix::GetOnDataLoadedFixesList()
 
 void EngineFix::InstallFixes(const std::vector<EngineFix*>& fixes)
 {
+	static const auto isInstalledByEngineFixes = []() {
+		const auto module = GetModuleHandleA("EngineFixes.dll") ? GetModuleHandleA("EngineFixes.dll") : GetModuleHandleA("EngineFixesVR.dll");
+		return module ? reinterpret_cast<bool (*)(const char*)>(GetProcAddress(module, "EngineFixes_IsFixInstalled")) : nullptr;
+	}();
+
 	for (const auto fix : fixes) {
+		const auto engineFixesName = fix->GetEngineFixesName();
+		if (engineFixesName && isInstalledByEngineFixes && isInstalledByEngineFixes(engineFixesName)) {
+			logger::info("[Engine Fixes] Skipped {} (EngineFixes installed it)", fix->GetName());
+			continue;
+		}
 		fix->Install();
 		logger::info("[Engine Fixes] Installed {}", fix->GetName());
 	}

@@ -4,11 +4,11 @@
 
 - **[VSCode Setup](./vscode-setup.md)** - IDE configuration, extensions, and auto-deploy
 - **[Shader Workflow](./shader-workflow.md)** - Fast shader iteration and deployment
-- **[Nsight Perf](./nsight-perf.md)** - GPU hardware counters per render pass (Developer Tools, `NVPERF_SUPPORT`)
-
-## Subsystems
-
-- **[Scene Settings Framework](./scene-settings-framework.md)** - Interior/time-of-day/weather/location setting overrides, the generated catalog, and what the port left out
+- **[Nsight Perf](./nsight-perf.md)** - GPU hardware counters per render pass (Remote Control, `NVPERF_SUPPORT`)
+- **[Upstream Sync](./upstream-sync.md)** - How Open Shaders merges with upstream community-shaders
+- **[Repository Architecture](./architecture.md)** - Codebase layout, global systems, and multi-runtime targeting
+- **[Scene Settings Framework](./scene-settings-framework.md)** - Scene layers, generated catalog, authoring controls, and preset integration
+- **[Release Process](./release-process.md)** - Branch model, semantic version bumps, release stages, and manual packaging
 
 ## Quick Links
 
@@ -16,18 +16,35 @@
 
 - **Fast shader deployment:** `cmake --build build/ALL --target COPY_SHADERS`
 - **Full build with deployment:** `.\BuildRelease.bat ALL-WITH-AUTO-DEPLOYMENT`
-- **Validate shader permutations:** `hlslkit-compile` (see `.claude/CLAUDE.md` "Shader validation")
+- **Run tests:** `cmake --build build/ALL --target run_shader_tests`
 - **Create a worktree with submodules + local preset:** `pwsh ./tools/new-worktree.ps1 -Name my-branch`
 - **Install optional git alias:** `pwsh ./tools/install-worktree-alias.ps1`
 
-### Build Presets
+### Build Presets and Meanings
 
-- `ALL` - Standard build (no auto-deployment)
-- `ALL-WITH-AUTO-DEPLOYMENT` - Build + deploy to game directory
-- `Dev` - Optimized DLL + AIO folder (`BuildDev.bat`)
-- `Dev-Fast` - Fastest iteration: Ninja, /Od, DLL only (`BuildDevFast.bat`)
+- `ALL` - Universal binary supporting SE/AE/VR runtime detection (default, standard build without auto-deployment)
+- `Dev` / `Dev-Fast` - Fast iteration presets (recommended for development)
+- `ALL-VS2022`, `ALL-DEBUG`, `Debug`, `PR`, `Linux-ClangCL`, `Windows-ClangCL`, `PR-ClangCL`, `ALL-ClangCL` - see `CMakePresets.json` for what each configures.
+- `ALL-WITH-AUTO-DEPLOYMENT` - **not tracked** — copy `CMakeUserPresets.json.template` to `CMakeUserPresets.json` (gitignored, per-clone) to define it. Extends `ALL` with `AUTO_PLUGIN_DEPLOYMENT=ON` to deploy built plugins and assets directly to your local SE/VR `Data` directories; the preferred preset for a local test-deploy once configured.
 
-See `CMakePresets.json` for all available presets.
+`CMakePresets.json` lists every tracked preset. A local `CMakeUserPresets.json` can define more (check for one before assuming a preset name doesn't exist — many devs keep deploy-enabled variants there that won't show up in a `git grep`).
+
+### Build and Development Configuration
+
+To customize builds, set these CMake options (cache variables):
+
+- `AUTO_PLUGIN_DEPLOYMENT` (default: `OFF`) - Auto-copy build output to `CommunityShadersOutputDir`.
+- `ZIP_TO_DIST` (default: `ON`) - Creates individual feature packages as 7z files in `/dist`.
+- `AIO_ZIP_TO_DIST` (default: `ON`) - Creates all-in-one distribution package as 7z in `/dist`.
+- `TRACY_SUPPORT` (default: `OFF`) - Enables Tracy profiler integration for performance analysis.
+
+#### Auto-Deployment Configuration
+
+Set the `CommunityShadersOutputDir` environment variable to a semicolon-separated list of target Skyrim Data directories:
+
+```
+CommunityShadersOutputDir=F:/MySkyrimModpack/mods/CommunityShaders;F:/SteamLibrary/steamapps/common/SkyrimVR/Data;F:/SteamLibrary/steamapps/common/Skyrim Special Edition/Data
+```
 
 ## Worktrees
 
@@ -42,7 +59,7 @@ Use `tools/new-worktree.ps1` when creating a new worktree for development. The s
 Examples:
 
 - `pwsh ./tools/new-worktree.ps1 -Name reproj_fixes`
-- `pwsh ./tools/new-worktree.ps1 -Name shader-debug -StartPoint dev`
+- `pwsh ./tools/new-worktree.ps1 -Name vr-debug -StartPoint dev`
 - `pwsh ./tools/new-worktree.ps1 -Name clean-build -NoSubmodules`
 
 If you want a Git-native command, install the optional repo-local alias:
@@ -54,11 +71,12 @@ The alias is installed into local Git config by default, so it does not affect o
 
 ## Build Targets
 
-| Target            | Builds DLL | Copies Shaders | Use Case               |
-| ----------------- | ---------- | -------------- | ---------------------- |
-| `COPY_SHADERS`    | ❌         | ✅             | Fast shader iteration  |
-| `DEPLOY_ALL`      | ✅         | ✅             | Full deployment (auto) |
-| `prepare_shaders` | ❌         | ✅ (AIO only)  | CI shader validation   |
+| Target             | Builds DLL | Runs Tests | Copies Shaders | Use Case               |
+| ------------------ | ---------- | ---------- | -------------- | ---------------------- |
+| `COPY_SHADERS`     | ❌         | ❌         | ✅             | Fast shader iteration  |
+| `DEPLOY_ALL`       | ✅         | ✅         | ✅             | Full deployment (auto) |
+| `prepare_shaders`  | ❌         | ✅         | ✅ (AIO only)  | CI shader validation   |
+| `run_shader_tests` | ❌         | ✅         | ❌             | Test shaders only      |
 
 ## Contributing
 

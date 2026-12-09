@@ -2,8 +2,9 @@
 
 cbuffer UpscalingData : register(b0)
 {
-	float2 TrueSamplingDim;
-	float2 pad0;
+	float2 TrueSamplingDim;  // per-eye render dim in VR, full render dim otherwise
+	uint EyeOffsetX;         // X offset into stereo source buffers; 0 for non-VR / left eye
+	uint pad0;
 };
 
 Texture2D<float2> TAAMask : register(t0);
@@ -29,19 +30,22 @@ groupshared float2 TileMotion[DILATE_TILE * DILATE_TILE];
 	const int2 tileOrigin = int2(groupID.xy) * 8 - 2;
 	[unroll] for (uint t = groupIndex; t < DILATE_TILE * DILATE_TILE; t += 64)
 	{
-		int2 tilePos = tileOrigin + int2(t % DILATE_TILE, t / DILATE_TILE);
+		int2 tilePos = clamp(tileOrigin + int2(t % DILATE_TILE, t / DILATE_TILE), int2(0, 0), int2(TrueSamplingDim) - 1) + int2(EyeOffsetX, 0);
 		TileDepth[t] = DepthMask[tilePos];
 		TileMotion[t] = MotionVectorMask[tilePos];
 	}
 	GroupMemoryBarrierWithGroupSync();
 #endif
 
-	// Bounds check
+	// Bounds check in per-eye space; EyeOffsetX=0 makes this identical to the old path for non-VR
 	if (any(dispatchID.xy >= uint2(TrueSamplingDim)))
 		return;
 
-	float2 taaMask = TAAMask[dispatchID.xy];
-	float transparencyCompositionMask = NormalsWaterMask[dispatchID.xy].z;
+	// All source reads are in full stereo space; outputs are 0-based (per-eye or full-frame)
+	uint2 srcCoord = dispatchID.xy + uint2(EyeOffsetX, 0);
+
+	float2 taaMask = TAAMask[srcCoord];
+	float transparencyCompositionMask = NormalsWaterMask[srcCoord].z;
 
 #if defined(DLSS)
 	const uint centerIndex = (groupThreadID.y + 2) * DILATE_TILE + groupThreadID.x + 2;
@@ -59,7 +63,8 @@ groupshared float2 TileMotion[DILATE_TILE * DILATE_TILE];
 		{
 			int2 samplePos = int2(dispatchID.xy) + int2(x, y);
 
-			// Bounds check
+			// Bounds check stays in per-eye space — prevents cross-eye contamination in VR
+			// and out-of-bounds reads in non-VR (EyeOffsetX=0 makes these equivalent)
 			if (any(samplePos < 0) || any(samplePos >= int2(TrueSamplingDim)))
 				continue;
 
@@ -67,7 +72,7 @@ groupshared float2 TileMotion[DILATE_TILE * DILATE_TILE];
 			float neighborDepth = TileDepth[neighborIndex];
 
 			// Take neighbor if it's longer AND closer
-			if (neighborDepth < depth) {
+			if (FrameBuffer::IsNearerDepth(neighborDepth, depth)) {
 				float2 neighborMotionVector = TileMotion[neighborIndex];
 
 				// Square motion vector for length
@@ -82,12 +87,15 @@ groupshared float2 TileMotion[DILATE_TILE * DILATE_TILE];
 	}
 
 	MotionVectorOutput[dispatchID.xy] = lerp(longestMotionVector, motionVector, nearFactor);
+#else
+	// FSR has no disocclusion-dilation step of its own -- still needs a write here
+	// or callers (e.g. the foveated crop) copy stale/uninitialized UAV contents.
+	MotionVectorOutput[dispatchID.xy] = MotionVectorMask[srcCoord];
 #endif
 
 #if defined(DEPTH_OUTPUT)
-	// Copy depth as R32_FLOAT so FSR DX11 backend receives a typed format.
-	// The raw depth resource is R24G8_TYPELESS which maps to FFX_SURFACE_FORMAT_UNKNOWN.
-	DepthOutput[dispatchID.xy] = DepthMask[dispatchID.xy];
+	// FSR, the D3D11/D3D12 runtime bridge and VR DLSS's eye-1 depth guide require a typed depth format.
+	DepthOutput[dispatchID.xy] = DepthMask[srcCoord];
 #endif
 
 	float reactiveMask = taaMask.x * 0.1 + taaMask.y;

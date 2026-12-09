@@ -4,7 +4,10 @@
 #include "Editor/Effects11Editor.h"
 #include "Features/Effects11.h"
 #include "Features/RainRefraction.h"
+#include "Features/ReverseZ.h"
+#include "Features/Upscaling.h"
 #include "Globals.h"
+#include "GpuPass.h"
 #include "Menu.h"
 #include "Overlays/PresetOverlays.h"
 #include "State.h"
@@ -13,6 +16,7 @@
 #include "PresetManager.h"
 #include "SettingManager.h"
 #include "TextureManager.h"
+#include "Utils/D3D.h"
 #include "Utils/Logging.h"
 #include "WeatherManager.h"
 
@@ -30,20 +34,18 @@ namespace
 	/** @brief The target ImageSpaceEffectHDR::Render last wrote adapted luminance to, replaying its downsample walk. */
 	std::optional<RE::RENDER_TARGET> GetEngineAdaptedLuminanceTarget()
 	{
-		// The render target manager is stored inline at this relocation.
-		static REL::Relocation<RE::BSGraphics::RenderTargetManager*> renderTargetManager{ REL::RelocationID(524970, 411451) };
 		static REL::Relocation<int32_t*> luminanceSwap{ REL::RelocationID(528109, 415054) };
 		static const auto* multipleReferences = RE::GetINISetting("bUseMultipleLuminanceReferences:Display");
 
 		// Render walks down from kHDR_DOWNSAMPLE0 in quarter steps until it reaches finalSize
 		const uint32_t finalSize = multipleReferences && multipleReferences->GetBool() ? 2 : 1;
-#if defined(SKYRIM_CROSS_VR) || defined(ENABLE_SKYRIM_AE)
-		const auto& source = renderTargetManager->GetRenderTargetProperties(RE::RENDER_TARGETS::kHDR_DOWNSAMPLE0);
-#else
-		const auto& source = renderTargetManager->renderTargetData[RE::RENDER_TARGETS::kHDR_DOWNSAMPLE0];
-#endif
-		uint32_t width = source.width;
-		uint32_t height = source.height;
+		// The texture is measured because CommonLib's RenderTargetProperties does not match the VR record size
+		const auto& source = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kHDR_DOWNSAMPLE0];
+		D3D11_TEXTURE2D_DESC sourceDesc;
+		if (!Util::GetTexture2DDesc(Util::AsReal(source.RTV), sourceDesc))
+			return std::nullopt;
+		uint32_t width = sourceDesc.Width;
+		uint32_t height = sourceDesc.Height;
 		int32_t target = RE::RENDER_TARGETS::kHDR_DOWNSAMPLE0;
 		while (finalSize < width || finalSize < height) {
 			width = std::max((width + 3) / 4, finalSize);
@@ -158,8 +160,23 @@ void EffectManager::Apply()
 	// Overlays must be read before compiling, since #define values are taken from them while preprocessing
 	Overlays::Manager::GetSingleton().LoadFiles();
 	Overlays::Manager::GetSingleton().ClearCompiledDefines();
-	if (auto& rainRefraction = globals::features::rainRefraction; rainRefraction.loaded)
+	if (auto& rainRefraction = globals::features::rainRefraction; rainRefraction.loaded) {
 		rainRefraction.LoadPresetRaindrops(PresetManager::GetSingleton().GetENBSeriesPath());
+		rainRefraction.SetPresetResolver([]() -> std::optional<RainRefraction::PerFrame> {
+			auto& effects11 = globals::features::effects11;
+			if (!effects11.loaded)
+				return std::nullopt;
+			effects11.CheckCommonData();
+			if (!effects11.enableEffect)
+				return std::nullopt;
+			auto& settingManager = SettingManager::GetSingleton();
+			return RainRefraction::PerFrame{
+				.Enable = settingManager.GetValue<bool>(EffectManager::GetSingleton().ids.enableRain),
+				.MotionStretch = settingManager.GetInterpolatedTimeOfDayValue("MotionStretch", "RAIN"),
+				.MotionTransparency = settingManager.GetInterpolatedTimeOfDayValue("MotionTransparency", "RAIN")
+			};
+		});
+	}
 
 	enbDepthOfField.Apply();
 	enbBloom.Apply();
@@ -212,8 +229,8 @@ void EffectManager::RegisterSettings()
 	settingManager.RegisterBoolSetting("EnableBloom", "EFFECT", false, false);
 	settingManager.RegisterBoolSetting("EnableLens", "EFFECT", false, false);
 	settingManager.RegisterBoolSetting("EnablePostPassShader", "EFFECT", false, false);
-	settingManager.RegisterBoolSetting("EnableProceduralSun", "EFFECT", false, false);
 	settingManager.RegisterBoolSetting("EnableCloudShadows", "EFFECT", false, false);
+	settingManager.RegisterBoolSetting("EnableProceduralSun", "EFFECT", false, false);
 	settingManager.RegisterBoolSetting("EnableCloudsScattering", "EFFECT", false, false);
 	settingManager.RegisterBoolSetting("EnableImageBasedLighting", "EFFECT", false, false);
 	settingManager.RegisterBoolSetting("EnableVolumetricRays", "EFFECT", false, false);
@@ -282,7 +299,6 @@ void EffectManager::RegisterSettings()
 	settingManager.RegisterTimeOfDaySetting("ColorPow", "ENVIRONMENT", 1.0f, 1.0f, 2.2f, 0.01f, true);
 
 	settingManager.RegisterBoolSetting("DisableWrongSkyMath", "SKY", false, false);
-	settingManager.RegisterBoolSetting("FixBlackCrush", "SKY", false, false);
 	settingManager.RegisterTimeOfDaySetting("GradientIntensity", "SKY", 1.0f, 0.0f, 30000.0f, 0.01f, true);
 	settingManager.RegisterTimeOfDaySetting("GradientDesaturation", "SKY", 0.0f, -1.0f, 1.0f, 0.01f, true);
 	settingManager.RegisterTimeOfDaySetting("GradientTopIntensity", "SKY", 1.0f, 0.0f, 30000.0f, 0.01f, true);
@@ -377,7 +393,7 @@ void EffectManager::RegisterSettings()
 	settingManager.RegisterTimeOfDaySetting("MotionStretch", "RAIN", 0.28f, 0.0f, 1.0f, 0.01f, true);
 	settingManager.RegisterTimeOfDaySetting("MotionTransparency", "RAIN", 0.1f, 0.0f, 1.0f, 0.01f, true);
 
-	settingManager.RegisterTimeOfDaySetting("Amount", "CLOUDSHADOWS", 0.5f, 0.0f, 4.0f, 0.01f, true);
+	settingManager.RegisterTimeOfDaySetting("Amount", "CLOUDSHADOWS", 0.8f, 0.0f, 4.0f, 0.01f, true);
 
 	settingManager.RegisterTimeOfDaySetting("Intensity", "GAMEVOLUMETRICRAYS", 1.0f, 0.0f, 1000.0f, 0.01f, true);
 	settingManager.RegisterTimeOfDaySetting("RangeFactor", "GAMEVOLUMETRICRAYS", 1.0f, 0.0f, 100.0f, 0.01f, true);
@@ -401,7 +417,6 @@ void EffectManager::RegisterSettings()
 	settingManager.SetCategoryDependency("BLOOM", "EnableBloom", "EFFECT");
 	settingManager.SetCategoryDependency("LENS", "EnableLens", "EFFECT");
 	settingManager.SetCategoryDependency("ADAPTATION", "EnableAdaptation", "EFFECT");
-	settingManager.SetCategoryDependency("PROCEDURALSUN", "EnableProceduralSun", "EFFECT");
 	settingManager.SetCategoryDependency("CLOUDSHADOWS", "EnableCloudShadows", "EFFECT");
 	settingManager.SetCategoryDependency("SKYSCATTERING", "EnableCloudsScattering", "EFFECT");
 	settingManager.SetCategoryDependency("IMAGEBASEDLIGHTING", "EnableImageBasedLighting", "EFFECT");
@@ -421,7 +436,6 @@ void EffectManager::RegisterSettings()
 	settingManager.SetCategoryExteriorOnly("VOLUMETRICRAYS", true);
 	settingManager.SetCategoryExteriorOnly("RAYS", true);
 	settingManager.SetCategoryExteriorOnly("SKYSCATTERING", true);
-	settingManager.SetCategoryExteriorOnly("GAMEVOLUMETRICRAYS", true);
 
 	// Cache IDs for performance
 	ids.useBloom = settingManager.GetSettingID("EnableBloom", "EFFECT");
@@ -451,17 +465,16 @@ void EffectManager::ExecuteEffect(EffectBase& a_effect, uint32_t enableSettingID
 	if (!WillEffectRun(a_effect, enableSettingID))
 		return;
 
-	a_effect.profiler = globals::profiler;
+	CS_GPU_PASS_DYNAMIC("Effects11::" + a_effect.GetName());
+
 #ifdef ENABLE_ENB_EXTENDER
 	const float weatherBlend = Effects11Editor::GetSingleton().IsOpen() ? (commonData.weather[2] > 0.5f ? 1.0f : 0.0f) : commonData.weather[2];
 	a_effect.ApplyWeatherBlending(weatherBlend, currentWeatherID, previousWeatherID);
 	a_effect.ApplyTimeOfDayInterpolation();
 #endif
 	UpdateCommonVariablesForEffect(a_effect);
-	a_effect.UpdateExternBindings();
 	a_effect.UpdateEffectVariables();
 	a_effect.Execute();
-	a_effect.profiler = nullptr;
 }
 
 bool EffectManager::ExecuteEffects(RE::BSGraphics::RenderTargetData& a_input, RE::BSGraphics::RenderTargetData& a_output)
@@ -472,8 +485,6 @@ bool EffectManager::ExecuteEffects(RE::BSGraphics::RenderTargetData& a_input, RE
 	auto context = globals::d3d::context;
 	auto renderer = globals::game::renderer;
 
-	// Without the copy shaders the result cannot reach a_output (e.g. a failed ReloadShaders),
-	// so leave the frame to the stock pass before touching kMAIN
 	if (!rasterizerState || !blendState || !quadVertexBuffer || !inputLayout || !renderer || !copyVertexShader || !copyPixelShader)
 		return false;
 
@@ -482,69 +493,115 @@ bool EffectManager::ExecuteEffects(RE::BSGraphics::RenderTargetData& a_input, RE
 	if (!IsPresetLoaded())
 		return false;
 
+	CS_GPU_PASS("Effects11::ExecuteEffects");
+
 	D3D11FullStateBackup stateBackup;
 	stateBackup.Save(context);
 
-	// Effects sample kMAIN as TextureOriginal, so mirror any other input into it
-	auto& textureOriginal = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
-	if (&a_input != &textureOriginal && a_input.SRV && textureOriginal.RTV)
-		CopyToTarget(REX::W32::AsReal(a_input.texture), REX::W32::AsReal(a_input.SRV), REX::W32::AsReal(textureOriginal.texture), REX::W32::AsReal(textureOriginal.RTV));
-
-	// Set our render state
-	context->RSSetState(rasterizerState.get());
-	context->OMSetBlendState(blendState.get(), nullptr, 0xFFFFFFFF);
-	context->OMSetDepthStencilState(nullptr, 0);
-
-	UINT stride = sizeof(float) * 5;
-	UINT offset = 0;
-	ID3D11Buffer* vertexBuffers[] = { quadVertexBuffer.get() };
-	context->IASetVertexBuffers(0, 1, vertexBuffers, &stride, &offset);
-	context->IASetInputLayout(inputLayout.get());
-	context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-
-	globals::profiler->BeginPass("Effects11::ColorCorrection");
-	ApplyColorCorrection(REX::W32::AsReal(textureOriginal.UAV));
-	globals::profiler->EndPass();
+	// Mirror into kMAIN once; skip under PerfMode or it discards the DLSS/FSR+RCAS output.
+	const bool perfModeDrivingThisFrame = globals::features::upscaling.perfMode.IsHookActive();
+	auto& kMain = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+	if (!perfModeDrivingThisFrame && &a_input != &kMain && a_input.texture != kMain.texture && a_input.SRV && kMain.RTV) {
+		D3D11_TEXTURE2D_DESC srcDesc{}, dstDesc{};
+		if (a_input.texture && kMain.texture) {
+			a_input.texture->GetDesc(Util::AsW32(&srcDesc));
+			kMain.texture->GetDesc(Util::AsW32(&dstDesc));
+		}
+		if (a_input.texture && kMain.texture && srcDesc.Format == dstDesc.Format && srcDesc.Width == dstDesc.Width && srcDesc.Height == dstDesc.Height && srcDesc.SampleDesc.Count == dstDesc.SampleDesc.Count && srcDesc.SampleDesc.Quality == dstDesc.SampleDesc.Quality && srcDesc.MipLevels == dstDesc.MipLevels && srcDesc.ArraySize == dstDesc.ArraySize) {
+			context->CopyResource(Util::AsReal(kMain.texture), Util::AsReal(a_input.texture));
+		} else {
+			CopyTexture(Util::AsReal(a_input.SRV), Util::AsReal(kMain.RTV), false);
+			ID3D11RenderTargetView* nullRTV = nullptr;
+			context->OMSetRenderTargets(1, &nullRTV, nullptr);
+		}
+	}
 
 	auto& textureManager = TextureManager::GetSingleton();
 
-	ExecuteEffect(enbDepthOfField, ids.useDepthOfField);
+	// Guards against an exception unwinding out of this scope and leaving currentEyeIndex
+	// stuck >= 0 for every later call this session.
+	struct EyeIndexResetGuard
+	{
+		int& index;
+		~EyeIndexResetGuard() { index = -1; }
+	} eyeIndexResetGuard{ currentEyeIndex };
 
-	if (WillEffectRun(enbBloom, ids.useBloom) || WillEffectRun(enbLens, ids.useLens) || WillEffectRun(enbAdaptation, ids.useAdaptation))
-		textureManager.UpdateDownsampledTexture(REX::W32::AsReal(textureOriginal.SRV));
+	// Returns false on a missing source texture so the caller aborts instead of compositing
+	// a partially-populated output.
+	auto runEffectsPass = [&]() -> bool {
+		auto& textureOriginal = GetTextureOriginal();
+		if (currentEyeIndex >= 0) {
+			if (!RefreshEyeSourceTexture(currentEyeIndex))
+				return false;
+			// No-op unless the source resolution actually changed (e.g. PerfMode's DisplayRes
+			// testTexture vs. kMAIN's renderRes, or a quality-mode change mid-session).
+			textureManager.EnsureSize(currentMainWidth, currentMainHeight);
+			if (currentMainWidth != inputCropTargetsWidth || currentMainHeight != inputCropTargetsHeight) {
+				inputCropTargets.clear();
+				inputCropTargetsWidth = currentMainWidth;
+				inputCropTargetsHeight = currentMainHeight;
+			}
+		}
 
-	ExecuteEffect(enbBloom, ids.useBloom);
-	ExecuteEffect(enbLens, ids.useLens);
+		// Set our render state
+		context->RSSetState(rasterizerState.get());
+		context->OMSetBlendState(blendState.get(), nullptr, 0xFFFFFFFF);
+		context->OMSetDepthStencilState(nullptr, 0);
+
+		UINT stride = sizeof(float) * 5;
+		UINT offset = 0;
+		ID3D11Buffer* vertexBuffers[] = { quadVertexBuffer.get() };
+		context->IASetVertexBuffers(0, 1, vertexBuffers, &stride, &offset);
+		context->IASetInputLayout(inputLayout.get());
+		context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+
+		{
+			CS_GPU_PASS("Effects11::ColorCorrection");
+			ApplyColorCorrection(Util::AsReal(textureOriginal.UAV));
+		}
+
+		UpdateLightParameters();
+		ExecuteEffect(enbDepthOfField, ids.useDepthOfField);
+		if (WillEffectRun(enbBloom, ids.useBloom) || WillEffectRun(enbLens, ids.useLens) || WillEffectRun(enbAdaptation, ids.useAdaptation))
+			textureManager.UpdateDownsampledTexture(Util::AsReal(textureOriginal.SRV));
+
+		ExecuteEffect(enbBloom, ids.useBloom);
+		ExecuteEffect(enbLens, ids.useLens);
+		ExecuteEffect(enbEffect);
+		ExecuteEffect(enbEffectPostPass, ids.usePostPass);
+
+		auto* output = textureManager.GetCommonTexture("TextureSDRTemp");
+		CS_GPU_PASS("Effects11::CopyToOutput");
+		return output && CopyTexture(GetEyeCroppedSRV(*output), Util::AsReal(a_output.RTV), true, currentEyeIndex);
+	};
+
+	const int eyeCount = Util::EyeCount();
+	bool allEyesSucceeded = true;
+	for (int eye = 0; eye < eyeCount && allEyesSucceeded; ++eye) {
+		currentEyeIndex = globals::game::isVR ? eye : -1;
+		allEyesSucceeded = runEffectsPass();
+	}
+
+	if (!allEyesSucceeded) {
+		stateBackup.Restore(context);
+		stateBackup.Release();
+		return false;
+	}
+
+	// Once per frame, not per eye: doubling this per eye corrupts the temporal filter (eye 1
+	// would read eye 0's just-written output as "previous").
 	ExecuteEffect(enbAdaptation, ids.useAdaptation);
-	ExecuteEffect(enbEffect);
-	ExecuteEffect(enbEffectPostPass, ids.usePostPass);
 
 	PublishAdaptedLuminance(WillEffectRun(enbAdaptation, ids.useAdaptation) ? enbAdaptation.GetOutputSRV() : nullptr);
 
 	textureManager.IncrementTextureSwap();
 
-	auto* textureSDRTemp = textureManager.GetCommonTexture("TextureSDRTemp");
-	bool wroteOutput = false;
-	if (textureSDRTemp && a_output.RTV) {
-		globals::profiler->BeginPass("Effects11::CopyToOutput");
-		wroteOutput = CopyTexture(textureSDRTemp->srv.get(), REX::W32::AsReal(a_output.RTV));
-		globals::profiler->EndPass();
-	}
+	currentEyeIndex = -1;
 
 	stateBackup.Restore(context);
 	stateBackup.Release();
 
-	return wroteOutput;
-}
-
-std::string EffectManager::LoadShaderFile(const char* path)
-{
-	std::ifstream ifs(path, std::ios::binary);
-	if (!ifs.is_open()) {
-		logger::error("[EFFECTS11] Failed to open shader file: {}", path);
-		return {};
-	}
-	return { std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>() };
+	return true;
 }
 
 void EffectManager::CreateCommonResources()
@@ -553,6 +610,79 @@ void EffectManager::CreateCommonResources()
 	CreateRenderStates();
 	CreateCopyShaders();
 	CreateColorCorrectionShader();
+	CreateStandardDepthShader();
+}
+
+void EffectManager::CreateStandardDepthShader()
+{
+	standardDepthComputeShader.attach(static_cast<ID3D11ComputeShader*>(
+		Util::CompileShader(L"Data\\Shaders\\Effects11\\StandardDepthCS.hlsl", {}, "cs_5_0")));
+	if (!standardDepthComputeShader)
+		logger::error("[EFFECTS11] Failed to compile standard depth compute shader");
+}
+
+ID3D11ShaderResourceView* EffectManager::GetEffectDepthSRV()
+{
+	auto renderer = globals::game::renderer;
+	auto* sceneDepthSRV = Util::AsReal(renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].depthSRV);
+	if (!globals::features::reverseZ.IsActive() || !standardDepthComputeShader || !sceneDepthSRV)
+		return sceneDepthSRV;
+
+	winrt::com_ptr<ID3D11Resource> resource;
+	sceneDepthSRV->GetResource(resource.put());
+	winrt::com_ptr<ID3D11Texture2D> sourceTexture;
+	if (!resource || !resource.try_as(sourceTexture) || !sourceTexture)
+		return sceneDepthSRV;
+
+	D3D11_TEXTURE2D_DESC sourceDesc{};
+	sourceTexture->GetDesc(&sourceDesc);
+
+	if (!standardDepthTexture || standardDepthTexture->desc.Width != sourceDesc.Width || standardDepthTexture->desc.Height != sourceDesc.Height) {
+		D3D11_TEXTURE2D_DESC desc{};
+		desc.Width = sourceDesc.Width;
+		desc.Height = sourceDesc.Height;
+		desc.MipLevels = 1;
+		desc.ArraySize = 1;
+		desc.Format = DXGI_FORMAT_R32_FLOAT;
+		desc.SampleDesc = { 1, 0 };
+		desc.Usage = D3D11_USAGE_DEFAULT;
+		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+		standardDepthTexture = std::make_unique<Texture2D>(desc, "Effects11::StandardDepth");
+
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+		srvDesc.Format = desc.Format;
+		srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+		srvDesc.Texture2D.MipLevels = 1;
+		standardDepthTexture->CreateSRV(srvDesc);
+
+		D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+		uavDesc.Format = desc.Format;
+		uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+		standardDepthTexture->CreateUAV(uavDesc);
+
+		standardDepthFrame = 0xFFFFFFFF;
+	}
+
+	if (standardDepthFrame != globals::state->frameCount) {
+		standardDepthFrame = globals::state->frameCount;
+		CS_GPU_PASS("Effects11::StandardDepth");
+
+		auto context = globals::d3d::context;
+		context->CSSetShader(standardDepthComputeShader.get(), nullptr, 0);
+		ID3D11ShaderResourceView* srvs[] = { sceneDepthSRV };
+		context->CSSetShaderResources(0, 1, srvs);
+		ID3D11UnorderedAccessView* uavs[] = { standardDepthTexture->uav.get() };
+		context->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+		context->Dispatch((sourceDesc.Width + 7) / 8, (sourceDesc.Height + 7) / 8, 1);
+
+		ID3D11ShaderResourceView* nullSRV = nullptr;
+		ID3D11UnorderedAccessView* nullUAV = nullptr;
+		context->CSSetShader(nullptr, nullptr, 0);
+		context->CSSetShaderResources(0, 1, &nullSRV);
+		context->CSSetUnorderedAccessViews(0, 1, &nullUAV, nullptr);
+	}
+
+	return standardDepthTexture->srv.get();
 }
 
 void EffectManager::CreateQuadGeometry()
@@ -589,23 +719,13 @@ void EffectManager::CreateQuadGeometry()
 		{ "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 }
 	};
 
-	auto vertexShaderSource = LoadShaderFile("Data\\Shaders\\Effects11\\QuadVS.hlsl");
-	if (vertexShaderSource.empty())
-		return;
-
-	winrt::com_ptr<ID3DBlob> vertexShaderBlob;
-	winrt::com_ptr<ID3DBlob> errorBlob;
-	HRESULT hr = D3DCompile(vertexShaderSource.data(), vertexShaderSource.size(), "QuadVS.hlsl", nullptr, nullptr,
-		"main", "vs_4_0", 0, 0, vertexShaderBlob.put(), errorBlob.put());
-
-	if (FAILED(hr)) {
-		if (errorBlob) {
-			logger::error("[EFFECTS11] Failed to compile input layout vertex shader: {}", static_cast<char*>(errorBlob->GetBufferPointer()));
-		}
+	auto vertexShaderBlob = Util::CompileShaderBlob(L"Data\\Shaders\\Effects11\\QuadVS.hlsl", {}, "vs_4_0");
+	if (!vertexShaderBlob) {
+		logger::error("[EFFECTS11] Failed to compile input layout vertex shader");
 		return;
 	}
 
-	hr = globals::d3d::device->CreateInputLayout(inputElementDescs, ARRAYSIZE(inputElementDescs),
+	HRESULT hr = globals::d3d::device->CreateInputLayout(inputElementDescs, ARRAYSIZE(inputElementDescs),
 		vertexShaderBlob->GetBufferPointer(),
 		vertexShaderBlob->GetBufferSize(),
 		inputLayout.put());
@@ -646,57 +766,27 @@ void EffectManager::CreateRenderStates()
 
 void EffectManager::CreateCopyShaders()
 {
-	auto vertexShaderSource = LoadShaderFile("Data\\Shaders\\Effects11\\QuadVS.hlsl");
-	if (vertexShaderSource.empty())
-		return;
-
-	winrt::com_ptr<ID3DBlob> vsBlob, errorBlob;
-	HRESULT hr = D3DCompile(vertexShaderSource.data(), vertexShaderSource.size(), "QuadVS.hlsl", nullptr, nullptr,
-		"main", "vs_4_0", 0, 0, vsBlob.put(), errorBlob.put());
-
-	if (FAILED(hr)) {
-		if (errorBlob) {
-			logger::error("[EFFECTS11] Failed to compile copy vertex shader: {}", static_cast<char*>(errorBlob->GetBufferPointer()));
-		}
+	copyVertexShader.attach(static_cast<ID3D11VertexShader*>(
+		Util::CompileShader(L"Data\\Shaders\\Effects11\\QuadVS.hlsl", {}, "vs_5_0")));
+	if (!copyVertexShader) {
+		logger::error("[EFFECTS11] Failed to compile copy vertex shader");
 		return;
 	}
 
-	hr = globals::d3d::device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, copyVertexShader.put());
-	if (FAILED(hr)) {
-		logger::error("[EFFECTS11] Failed to create copy vertex shader");
-		return;
-	}
 	Util::SetResourceName(copyVertexShader.get(), "EffectManager::CopyVS");
 
-	auto pixelShaderSource = LoadShaderFile("Data\\Shaders\\Effects11\\CopyPS.hlsl");
-	if (pixelShaderSource.empty())
-		return;
-
-	winrt::com_ptr<ID3DBlob> psBlob;
-	errorBlob = nullptr;  // Holds any vertex shader warnings, and put() requires an empty pointer
-	hr = D3DCompile(pixelShaderSource.data(), pixelShaderSource.size(), "CopyPS.hlsl", nullptr, nullptr,
-		"main", "ps_5_0", 0, 0, psBlob.put(), errorBlob.put());
-
-	if (FAILED(hr)) {
-		if (errorBlob) {
-			logger::error("[EFFECTS11] Failed to compile copy pixel shader: {}", static_cast<char*>(errorBlob->GetBufferPointer()));
-		}
-		return;
-	}
-
-	hr = globals::d3d::device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, copyPixelShader.put());
-	if (FAILED(hr)) {
-		logger::error("[EFFECTS11] Failed to create copy pixel shader");
+	copyPixelShader.attach(static_cast<ID3D11PixelShader*>(
+		Util::CompileShader(L"Data\\Shaders\\Effects11\\CopyPS.hlsl", {}, "ps_5_0")));
+	if (!copyPixelShader) {
+		logger::error("[EFFECTS11] Failed to compile copy pixel shader");
 		return;
 	}
 	Util::SetResourceName(copyPixelShader.get(), "EffectManager::CopyPS");
 
 	// Optional: without it PublishAdaptedLuminance falls back to a neutral value
-	const D3D_SHADER_MACRO broadcastDefines[] = { { "BROADCAST_FIRST_TEXEL", "" }, { nullptr, nullptr } };
-	winrt::com_ptr<ID3DBlob> broadcastBlob;
-	if (SUCCEEDED(D3DCompile(pixelShaderSource.data(), pixelShaderSource.size(), "CopyPS.hlsl", broadcastDefines, nullptr,
-			"main", "ps_5_0", 0, 0, broadcastBlob.put(), nullptr)) &&
-		SUCCEEDED(globals::d3d::device->CreatePixelShader(broadcastBlob->GetBufferPointer(), broadcastBlob->GetBufferSize(), nullptr, broadcastPixelShader.put())))
+	broadcastPixelShader.attach(static_cast<ID3D11PixelShader*>(
+		Util::CompileShader(L"Data\\Shaders\\Effects11\\CopyPS.hlsl", { { "BROADCAST_FIRST_TEXEL", "" } }, "ps_5_0")));
+	if (broadcastPixelShader)
 		Util::SetResourceName(broadcastPixelShader.get(), "EffectManager::BroadcastPS");
 	else
 		logger::warn("[EFFECTS11] Failed to create broadcast pixel shader; the engine luminance gets a neutral value");
@@ -714,24 +804,10 @@ void EffectManager::CreateCopyShaders()
 
 void EffectManager::CreateColorCorrectionShader()
 {
-	auto computeShaderSource = LoadShaderFile("Data\\Shaders\\Effects11\\ColorCorrectionCS.hlsl");
-	if (computeShaderSource.empty())
-		return;
-
-	winrt::com_ptr<ID3DBlob> csBlob, errorBlob;
-	HRESULT hr = D3DCompile(computeShaderSource.data(), computeShaderSource.size(), "ColorCorrectionCS.hlsl", nullptr, nullptr,
-		"main", "cs_5_0", 0, 0, csBlob.put(), errorBlob.put());
-
-	if (FAILED(hr)) {
-		if (errorBlob) {
-			logger::error("[EFFECTS11] Failed to compile color correction compute shader: {}", static_cast<char*>(errorBlob->GetBufferPointer()));
-		}
-		return;
-	}
-
-	hr = globals::d3d::device->CreateComputeShader(csBlob->GetBufferPointer(), csBlob->GetBufferSize(), nullptr, colorCorrectionComputeShader.put());
-	if (FAILED(hr)) {
-		logger::error("[EFFECTS11] Failed to create color correction compute shader");
+	colorCorrectionComputeShader.attach(static_cast<ID3D11ComputeShader*>(
+		Util::CompileShader(L"Data\\Shaders\\Effects11\\ColorCorrectionCS.hlsl", {}, "cs_5_0")));
+	if (!colorCorrectionComputeShader) {
+		logger::error("[EFFECTS11] Failed to compile color correction compute shader");
 		return;
 	}
 	Util::SetResourceName(colorCorrectionComputeShader.get(), "EffectManager::ColorCorrectionCS");
@@ -743,7 +819,7 @@ void EffectManager::CreateColorCorrectionShader()
 	cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
 	cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
 
-	hr = globals::d3d::device->CreateBuffer(&cbDesc, nullptr, colorCorrectionConstantBuffer.put());
+	HRESULT hr = globals::d3d::device->CreateBuffer(&cbDesc, nullptr, colorCorrectionConstantBuffer.put());
 	if (FAILED(hr)) {
 		logger::error("[EFFECTS11] Failed to create color correction constant buffer");
 		return;
@@ -767,7 +843,6 @@ void EffectManager::UpdateCommonData()
 		static double timer = 0.0;
 		timer += delta;
 
-		// Wrap in double: as a float, milliseconds lose sub-frame precision after a few hours of play
 		auto modifiedTimer = static_cast<float>(std::fmod(timer * 1000.0, 16777216.0) / 16777216.0);
 
 		// Exponential smoothing with a ~0.5s time constant so Timer.y doesn't jitter per frame
@@ -938,8 +1013,8 @@ void EffectManager::UpdateCommonData()
 		commonData.timeOfDay2[static_cast<int>(TimeOfDay2Index::InteriorNight)] = commonData.eInteriorFactor * (1.0f - commonData.eNightDayFactor);
 	}
 
-	if (auto camera = RE::PlayerCamera::GetSingleton())
-		commonData.fieldOfView = camera->GetRuntimeData2().worldFOV;
+	if (const auto* worldFOV = Util::GetWorldFOV())
+		commonData.fieldOfView = *worldFOV;
 
 	UpdateCursorData();
 	UpdateLightParameters();
@@ -984,6 +1059,7 @@ void EffectManager::UpdateCursorData()
 
 void EffectManager::UpdateLightParameters()
 {
+	std::fill(std::begin(commonData.lightParameters), std::end(commonData.lightParameters), 0.0f);
 	auto sky = globals::game::sky;
 	if (!sky || !sky->sun || !sky->sun->root || !sky->root)
 		return;
@@ -992,9 +1068,8 @@ void EffectManager::UpdateLightParameters()
 	if (visibility <= 0.0f)
 		return;
 
-	// Sky Sync repositions the sun node, so its offset from the sky root is the synced sun direction
-	const auto sunDirection = sky->sun->root->world.translate - sky->root->world.translate;
-	const auto viewProj = globals::game::frameBufferCached.GetCameraViewProjUnjittered().Transpose();
+	const auto sunDirection = Util::GetSunDirection();
+	const auto viewProj = globals::game::frameBufferCached.GetCameraViewProjUnjittered(std::max(0, currentEyeIndex)).Transpose();
 	const auto clip = DirectX::SimpleMath::Vector4::Transform(DirectX::SimpleMath::Vector4(sunDirection.x, sunDirection.y, sunDirection.z, 0.0f), viewProj);
 	if (clip.w <= 0.0f)
 		return;
@@ -1021,8 +1096,8 @@ void EffectManager::PublishAdaptedLuminance(ID3D11ShaderResourceView* a_adaptati
 	if (!luminance.RTV)
 		return;
 
-	if (!a_adaptation || !broadcastPixelShader || !CopyTexture(a_adaptation, REX::W32::AsReal(luminance.RTV), false, broadcastPixelShader.get()))
-		globals::d3d::context->ClearRenderTargetView(REX::W32::AsReal(luminance.RTV), kNeutralLuminance);
+	if (!a_adaptation || !broadcastPixelShader || !CopyTexture(a_adaptation, Util::AsReal(luminance.RTV), false, -1, broadcastPixelShader.get()))
+		globals::d3d::context->ClearRenderTargetView(Util::AsReal(luminance.RTV), kNeutralLuminance);
 
 	// Same fields the engine sets when it acquires a render target into an ImageSpaceTexture
 	if (luminanceHistory->renderTarget != target) {
@@ -1034,13 +1109,20 @@ void EffectManager::PublishAdaptedLuminance(ID3D11ShaderResourceView* a_adaptati
 
 void EffectManager::UpdateCommonVariablesForEffect(Effect& effect)
 {
+	effect.UpdateExternBindings();
 	if (!effect.GetEffect())
 		return;
 
-	auto renderer = globals::game::renderer;
+	auto shaderResource = [&effect](const std::string& name) {
+		auto* variable = effect.GetCachedVariable(name);
+		auto* resource = variable ? variable->AsShaderResource() : nullptr;
+		return resource && resource->IsValid() ? resource : nullptr;
+	};
 
-	effect.SetShaderResourceVariable("TextureDepth",
-		REX::W32::AsReal(renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].depthSRV));
+	if (auto* variable = shaderResource("TextureDepth")) {
+		auto& depthData = globals::game::renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
+		variable->SetResource(GetEyeCroppedDepthSRV(Util::AsReal(depthData.texture), GetEffectDepthSRV()));
+	}
 
 	static const std::string renderTargets[] = {
 		"RenderTargetRGBA32", "RenderTargetRGBA64", "RenderTargetRGBA64F",
@@ -1051,8 +1133,10 @@ void EffectManager::UpdateCommonVariablesForEffect(Effect& effect)
 
 	auto& textureManager = TextureManager::GetSingleton();
 	for (const auto& targetName : renderTargets) {
-		if (auto* texture = textureManager.FindCommonTexture(targetName))
-			effect.SetShaderResourceVariable(targetName, texture->srv.get());
+		if (auto* variable = shaderResource(targetName)) {
+			if (auto* texture = textureManager.FindCommonTexture(targetName))
+				variable->SetResource(GetEyeCroppedSRV(*texture));
+		}
 	}
 
 	effect.SetVectorVariable("Timer", commonData.timer, sizeof(commonData.timer));
@@ -1082,29 +1166,7 @@ void EffectManager::UpdateCommonVariablesForEffect(Effect& effect)
 		effect.SetShaderResourceVariable("TextureAperture", enbDepthOfField.GetApertureSRV());
 }
 
-void EffectManager::CopyToTarget(ID3D11Texture2D* a_source, ID3D11ShaderResourceView* a_sourceSRV, ID3D11Texture2D* a_dest, ID3D11RenderTargetView* a_destRTV)
-{
-	auto context = globals::d3d::context;
-
-	const bool distinct = a_source && a_dest && a_source != a_dest;
-	D3D11_TEXTURE2D_DESC srcDesc{}, dstDesc{};
-	if (distinct) {
-		a_source->GetDesc(&srcDesc);
-		a_dest->GetDesc(&dstDesc);
-	}
-	const bool layoutsMatch = srcDesc.Format == dstDesc.Format && srcDesc.Width == dstDesc.Width && srcDesc.Height == dstDesc.Height &&
-	                          srcDesc.MipLevels == dstDesc.MipLevels && srcDesc.ArraySize == dstDesc.ArraySize &&
-	                          srcDesc.SampleDesc.Count == dstDesc.SampleDesc.Count && srcDesc.SampleDesc.Quality == dstDesc.SampleDesc.Quality;
-	if (distinct && layoutsMatch)
-		context->CopyResource(a_dest, a_source);
-	else
-		CopyTexture(a_sourceSRV, a_destRTV, false);
-
-	ID3D11RenderTargetView* nullRTV = nullptr;
-	context->OMSetRenderTargets(1, &nullRTV, nullptr);
-}
-
-bool EffectManager::CopyTexture(ID3D11ShaderResourceView* a_source, ID3D11RenderTargetView* a_dest, bool a_dither, ID3D11PixelShader* a_pixelShader)
+bool EffectManager::CopyTexture(ID3D11ShaderResourceView* a_source, ID3D11RenderTargetView* a_dest, bool a_dither, int a_eyeIndex, ID3D11PixelShader* a_pixelShader)
 {
 	if (!a_source || !a_dest || !copyPixelShader || !copyVertexShader) {
 		static Util::OnceFlag logged;
@@ -1116,20 +1178,16 @@ bool EffectManager::CopyTexture(ID3D11ShaderResourceView* a_source, ID3D11Render
 	auto context = globals::d3d::context;
 
 	// Set viewport based on destination render target
-	winrt::com_ptr<ID3D11Resource> resource;
-	a_dest->GetResource(resource.put());
-	winrt::com_ptr<ID3D11Texture2D> texture;
-	if (!resource || !resource.try_as(texture) || !texture) {
+	D3D11_TEXTURE2D_DESC texDesc;
+	if (!Util::GetTexture2DDesc(a_dest, texDesc)) {
 		logger::error("[EFFECTS11] Failed to get Texture2D from destination render target");
 		return false;
 	}
-	D3D11_TEXTURE2D_DESC texDesc;
-	texture->GetDesc(&texDesc);
 
 	D3D11_VIEWPORT viewport = {};
-	viewport.TopLeftX = 0.0f;
+	viewport.TopLeftX = a_eyeIndex >= 0 ? static_cast<float>(a_eyeIndex * (texDesc.Width / 2)) : 0.0f;
 	viewport.TopLeftY = 0.0f;
-	viewport.Width = static_cast<float>(texDesc.Width);
+	viewport.Width = static_cast<float>(a_eyeIndex >= 0 ? texDesc.Width / 2 : texDesc.Width);
 	viewport.Height = static_cast<float>(texDesc.Height);
 	viewport.MinDepth = 0.0f;
 	viewport.MaxDepth = 1.0f;
@@ -1174,6 +1232,8 @@ bool EffectManager::CopyTexture(ID3D11ShaderResourceView* a_source, ID3D11Render
 
 	// Set source texture
 	context->PSSetShaderResources(0, 1, &a_source);
+	ID3D11SamplerState* samplers[] = { TextureManager::GetSingleton().GetLinearSampler() };
+	context->PSSetSamplers(0, 1, samplers);
 
 	// Draw fullscreen quad
 	context->Draw(4, 0);
@@ -1181,6 +1241,205 @@ bool EffectManager::CopyTexture(ID3D11ShaderResourceView* a_source, ID3D11Render
 	// Clean up SRV binding
 	ID3D11ShaderResourceView* nullSRV = nullptr;
 	context->PSSetShaderResources(0, 1, &nullSRV);
+	return true;
+}
+
+RE::BSGraphics::RenderTargetData& EffectManager::GetTextureOriginal()
+{
+	if (currentEyeIndex < 0)
+		return globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+	return eyeSourceData;
+}
+
+// (Re)creates a half-width crop target matching a_srcDesc/a_overrideFormat when missing/stale.
+// @return false on creation failure -- caller must fall back to the uncropped source.
+bool EffectManager::EnsureCropTarget(winrt::com_ptr<ID3D11Texture2D>& a_texture, winrt::com_ptr<ID3D11RenderTargetView>& a_rtv, winrt::com_ptr<ID3D11ShaderResourceView>& a_srv, winrt::com_ptr<ID3D11UnorderedAccessView>* a_uav, const D3D11_TEXTURE2D_DESC& a_srcDesc, const char* a_debugName, DXGI_FORMAT a_overrideFormat)
+{
+	auto device = globals::d3d::device;
+	const uint32_t halfWidth = a_srcDesc.Width / 2;
+	const DXGI_FORMAT format = a_overrideFormat != DXGI_FORMAT_UNKNOWN ? a_overrideFormat : a_srcDesc.Format;
+
+	if (a_texture) {
+		D3D11_TEXTURE2D_DESC existingDesc{};
+		a_texture->GetDesc(&existingDesc);
+		if (existingDesc.Width == halfWidth && existingDesc.Height == a_srcDesc.Height && existingDesc.Format == format)
+			return true;
+		a_texture = nullptr;
+		a_rtv = nullptr;
+		a_srv = nullptr;
+		if (a_uav)
+			*a_uav = nullptr;
+	}
+
+	D3D11_TEXTURE2D_DESC desc = a_srcDesc;
+	desc.Width = halfWidth;
+	desc.Format = format;
+	desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | (a_uav ? D3D11_BIND_UNORDERED_ACCESS : 0);
+	desc.MiscFlags = 0;
+	if (FAILED(device->CreateTexture2D(&desc, nullptr, a_texture.put())) ||
+		FAILED(device->CreateRenderTargetView(a_texture.get(), nullptr, a_rtv.put())) ||
+		FAILED(device->CreateShaderResourceView(a_texture.get(), nullptr, a_srv.put())) ||
+		(a_uav && FAILED(device->CreateUnorderedAccessView(a_texture.get(), nullptr, a_uav->put())))) {
+		logger::error("[EFFECTS11] Failed to create crop target '{}'", a_debugName);
+		a_texture = nullptr;
+		a_rtv = nullptr;
+		a_srv = nullptr;
+		if (a_uav)
+			*a_uav = nullptr;
+		return false;
+	}
+	Util::SetResourceName(a_texture.get(), a_debugName);
+	Util::SetResourceName(a_rtv.get(), "%s::RTV", a_debugName);
+	Util::SetResourceName(a_srv.get(), "%s::SRV", a_debugName);
+	if (a_uav)
+		Util::SetResourceName(a_uav->get(), "%s::UAV", a_debugName);
+	return true;
+}
+
+bool EffectManager::RefreshEyeSourceTexture(int a_eyeIndex)
+{
+	// PerfMode's real DLSS/FSR+RCAS output lives only in its testTexture, not kMAIN.
+	auto& perfMode = globals::features::upscaling.perfMode;
+	const bool usePerfModeSource = perfMode.IsPresentingTestTexture() && perfMode.GetTestTextureSRV();
+
+	ID3D11Texture2D* sourceTexture;
+	ID3D11ShaderResourceView* sourceSRV;
+	if (usePerfModeSource) {
+		sourceTexture = perfMode.GetTestTexture();
+		sourceSRV = perfMode.GetTestTextureSRV();
+	} else {
+		auto& kMain = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+		if (!kMain.texture || !kMain.SRV)
+			return false;
+		sourceTexture = Util::AsReal(kMain.texture);
+		sourceSRV = Util::AsReal(kMain.SRV);
+	}
+
+	D3D11_TEXTURE2D_DESC mainDesc{};
+	sourceTexture->GetDesc(&mainDesc);
+	currentMainWidth = mainDesc.Width;
+	currentMainHeight = mainDesc.Height;
+
+	if (!EnsureCropTarget(eyeSourceTexture, eyeSourceRTV, eyeSourceSRV, &eyeSourceUAV, mainDesc, "Effects11::EyeSource"))
+		return false;
+	eyeSourceData.texture = Util::AsW32(eyeSourceTexture.get());
+	eyeSourceData.textureCopy = nullptr;
+	eyeSourceData.RTV = Util::AsW32(eyeSourceRTV.get());
+	eyeSourceData.SRV = Util::AsW32(eyeSourceSRV.get());
+	eyeSourceData.SRVCopy = nullptr;
+	eyeSourceData.UAV = Util::AsW32(eyeSourceUAV.get());
+
+	return CropCopyEyeHalf(sourceSRV, mainDesc.Width, mainDesc.Height, eyeSourceRTV.get(), a_eyeIndex, eyeCropCopyPS, eyeCropCopyPSCompileAttempted, L"Data\\Shaders\\Effects11\\EyeCropCopyPS.hlsl");
+}
+
+ID3D11ShaderResourceView* EffectManager::GetEyeCroppedSRV(TextureManager::Texture& a_source)
+{
+	if (currentEyeIndex < 0 || !a_source.texture || !a_source.srv)
+		return a_source.srv.get();
+
+	D3D11_TEXTURE2D_DESC srcDesc{};
+	a_source.texture->GetDesc(&srcDesc);
+	if (srcDesc.Width != currentMainWidth)
+		return a_source.srv.get();  // not full-width -- self-contained canvas, not subject to the crop mismatch
+
+	auto& target = inputCropTargets[a_source.texture.get()];
+	if (!EnsureCropTarget(target.texture, target.rtv, target.srv, nullptr, srcDesc, "Effects11::InputCrop"))
+		return a_source.srv.get();
+	if (!CropCopyEyeHalf(a_source.srv.get(), srcDesc.Width, srcDesc.Height, target.rtv.get(), currentEyeIndex, eyeCropCopyPS, eyeCropCopyPSCompileAttempted, L"Data\\Shaders\\Effects11\\EyeCropCopyPS.hlsl"))
+		return a_source.srv.get();
+	return target.srv.get();
+}
+
+ID3D11ShaderResourceView* EffectManager::GetEyeCroppedDepthSRV(ID3D11Texture2D* a_sourceTexture, ID3D11ShaderResourceView* a_sourceSRV)
+{
+	if (currentEyeIndex < 0 || !a_sourceTexture || !a_sourceSRV)
+		return a_sourceSRV;
+
+	D3D11_TEXTURE2D_DESC srcDesc{};
+	a_sourceTexture->GetDesc(&srcDesc);
+
+	// No currentMainWidth check here (unlike GetEyeCroppedSRV): under PerfMode it tracks a
+	// different, display-res canvas, so it would always mismatch kMAIN's render-res depth
+	// and silently skip the crop, splitting one eye's depth buffer across both.
+
+	// R32_FLOAT scratch: the source's own depth-stencil format can't be bound as a color RTV.
+	if (!EnsureCropTarget(depthCropTexture, depthCropRTV, depthCropSRV, nullptr, srcDesc, "Effects11::DepthCrop", DXGI_FORMAT_R32_FLOAT))
+		return a_sourceSRV;
+	if (!CropCopyEyeHalf(a_sourceSRV, srcDesc.Width, srcDesc.Height, depthCropRTV.get(), currentEyeIndex, eyeCropCopyDepthPS, eyeCropCopyDepthPSCompileAttempted, L"Data\\Shaders\\Effects11\\EyeCropCopyDepthPS.hlsl"))
+		return a_sourceSRV;
+	return depthCropSRV.get();
+}
+
+bool EffectManager::CropCopyEyeHalf(ID3D11ShaderResourceView* a_source, uint32_t a_srcWidth, uint32_t a_srcHeight, ID3D11RenderTargetView* a_destRTV, int a_eyeIndex, winrt::com_ptr<ID3D11PixelShader>& a_pixelShader, bool& a_pixelShaderCompileAttempted, const wchar_t* a_shaderPath)
+{
+	auto device = globals::d3d::device;
+	auto context = globals::d3d::context;
+	const uint32_t halfWidth = a_srcWidth / 2;
+
+	if (!a_pixelShader) {
+		if (a_pixelShaderCompileAttempted)
+			return false;
+		a_pixelShaderCompileAttempted = true;
+		a_pixelShader.attach(static_cast<ID3D11PixelShader*>(
+			Util::CompileShader(a_shaderPath, {}, "ps_5_0")));
+		if (!a_pixelShader)
+			return false;
+	}
+	if (!eyeCropCB) {
+		D3D11_BUFFER_DESC cbDesc{};
+		cbDesc.ByteWidth = 16;
+		cbDesc.Usage = D3D11_USAGE_DYNAMIC;
+		cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		if (FAILED(device->CreateBuffer(&cbDesc, nullptr, eyeCropCB.put()))) {
+			logger::error("[EFFECTS11] Failed to create eyeCropCB");
+			return false;
+		}
+		Util::SetResourceName(eyeCropCB.get(), "Effects11::EyeCropCB");
+	}
+
+	D3D11_MAPPED_SUBRESOURCE mapped;
+	if (FAILED(context->Map(eyeCropCB.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+		logger::error("[EFFECTS11] Failed to map eyeCropCB for eye index {}", a_eyeIndex);
+		return false;
+	}
+	*static_cast<uint32_t*>(mapped.pData) = static_cast<uint32_t>(a_eyeIndex) * halfWidth;
+	context->Unmap(eyeCropCB.get(), 0);
+
+	// Nothing re-establishes state after a mid-sequence GetEyeCroppedSRV() call, so this needs
+	// its own full save/restore.
+	D3D11FullStateBackup stateBackup;
+	stateBackup.Save(context);
+
+	D3D11_VIEWPORT viewport{ 0, 0, static_cast<float>(halfWidth), static_cast<float>(a_srcHeight), 0, 1 };
+	context->RSSetViewports(1, &viewport);
+	context->OMSetRenderTargets(1, &a_destRTV, nullptr);
+	context->OMSetDepthStencilState(nullptr, 0);
+	context->RSSetState(rasterizerState.get());
+	context->OMSetBlendState(blendState.get(), nullptr, 0xFFFFFFFF);
+
+	UINT stride = sizeof(float) * 5;
+	UINT offset = 0;
+	ID3D11Buffer* vbs[] = { quadVertexBuffer.get() };
+	context->IASetVertexBuffers(0, 1, vbs, &stride, &offset);
+	context->IASetInputLayout(inputLayout.get());
+	context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+
+	context->VSSetShader(copyVertexShader.get(), nullptr, 0);
+	context->PSSetShader(a_pixelShader.get(), nullptr, 0);
+	ID3D11Buffer* cb = eyeCropCB.get();
+	context->PSSetConstantBuffers(0, 1, &cb);
+	context->PSSetShaderResources(0, 1, &a_source);
+
+	context->Draw(4, 0);
+
+	ID3D11ShaderResourceView* nullSourceSRV = nullptr;
+	context->PSSetShaderResources(0, 1, &nullSourceSRV);
+	ID3D11RenderTargetView* nullRTV = nullptr;
+	context->OMSetRenderTargets(1, &nullRTV, nullptr);
+
+	stateBackup.Restore(context);
+	stateBackup.Release();
 	return true;
 }
 
@@ -1227,15 +1486,10 @@ void EffectManager::ApplyColorCorrection(ID3D11UnorderedAccessView* textureUAV)
 	context->CSSetUnorderedAccessViews(0, 1, &textureUAV, nullptr);
 
 	// Get texture dimensions for dispatch
-	winrt::com_ptr<ID3D11Resource> resource;
-	textureUAV->GetResource(resource.put());
-	winrt::com_ptr<ID3D11Texture2D> texture;
-	if (!resource || !resource.try_as(texture) || !texture) {
+	D3D11_TEXTURE2D_DESC texDesc;
+	if (!Util::GetTexture2DDesc(textureUAV, texDesc)) {
 		logger::error("[EFFECTS11] Failed to get Texture2D from UAV in ApplyColorCorrection");
 	} else {
-		D3D11_TEXTURE2D_DESC texDesc;
-		texture->GetDesc(&texDesc);
-
 		// Dispatch compute shader (8x8 thread groups)
 		UINT dispatchX = (texDesc.Width + 7) / 8;
 		UINT dispatchY = (texDesc.Height + 7) / 8;
@@ -1259,6 +1513,8 @@ void EffectManager::ReloadShaders()
 	ditherConstantBuffer = nullptr;
 	colorCorrectionComputeShader = nullptr;
 	colorCorrectionConstantBuffer = nullptr;
+	standardDepthComputeShader = nullptr;
 	CreateCopyShaders();
 	CreateColorCorrectionShader();
+	CreateStandardDepthShader();
 }

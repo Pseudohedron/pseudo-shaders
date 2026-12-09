@@ -13,6 +13,7 @@
 
 #include "../../Buffer.h"
 #include "PostProcessFeature.h"
+#include "Utils/LastUpload.h"
 #include <EASTL/unique_ptr.h>
 
 struct MotionBlur : public PostProcessFeature
@@ -25,6 +26,7 @@ struct MotionBlur : public PostProcessFeature
 		return T("feature.post_processing.motion_blur.description", "Creates cinematic motion blur based on camera and object movement.");
 	}
 	virtual inline bool DisableInMainLoadingMenu() const override { return true; }
+	virtual bool DrawBeforeUpscaling() const override;
 
 	// Constants
 	static constexpr float MaxBlurRadius = 40.0f;
@@ -115,8 +117,8 @@ struct MotionBlur : public PostProcessFeature
 	ReductionPassConstantBuffer reductionPassCB;
 
 	// Cache for optimization
-	MotionBlurConstantBuffer lastMotionBlurCB = {};
-	ReductionPassConstantBuffer lastReductionPassCB = {};
+	Util::LastUpload<MotionBlurConstantBuffer> lastMotionBlurCB;
+	Util::LastUpload<ReductionPassConstantBuffer> lastReductionPassCB;
 
 	// Interface methods
 	void SetupResources() override;

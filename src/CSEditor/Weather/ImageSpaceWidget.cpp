@@ -165,7 +165,6 @@ void ImageSpaceWidget::LoadSettings()
 void ImageSpaceWidget::SaveSettings()
 {
 	js["Settings"] = settings;
-	originalSettings = settings;
 }
 
 void ImageSpaceWidget::SetImageSpaceValues()

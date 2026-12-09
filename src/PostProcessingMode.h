@@ -1,8 +1,5 @@
 #pragma once
 
-#include <functional>
-#include <span>
-
 /** @brief Picks the one post-processing pipeline that drives the frame, keeping Post Processing and Effects 11 exclusive. */
 namespace PostProcessingMode
 {
@@ -16,18 +13,24 @@ namespace PostProcessingMode
 	/** @brief Effects 11 when UseEffect is on with a loaded preset, else Post Processing unless bypassed, else the game's own. */
 	Mode Get();
 
+	/** @brief Whether the Effects 11 shader settings are active for scene rendering. */
+	bool IsEffects11Rendering();
+
 	/** @brief Enables the chosen pipeline and disables the other.
 	 *  @return False, changing nothing, when the mode's pipeline cannot run (not loaded, or Effects 11 without a preset). */
 	bool Set(Mode mode);
 
-	/** @brief Reads the saved mode from the "General" section, defaulting to what is installed (Effects 11 with a preset, else Post Processing, else Vanilla);
+	/** @brief Reads the saved mode from "General", defaulting to Vanilla unless a preset supplies a pipeline.
 	 *  a preset pack applied after the last save overrides it with the pipeline the pack chose. Applied fully by ApplyPending(). */
 	void Load(const json& a_general);
 
 	/** @brief Writes the chosen mode into the user settings "General" section once it is known, even while its pipeline cannot run. */
 	void Save(json& a_general);
 
-	/** @brief Whether the mode read by Load() will apply as Vanilla; known before Effects 11 is ready, since only an explicit Vanilla choice resolves to it. */
+	/** @brief Settings paths committed by a preset's pipeline choice. */
+	json PresetSelectionFields();
+
+	/** @brief Whether Load() selected Vanilla before Effects 11 preset detection. */
 	bool IsVanillaPending();
 
 	/** @brief Applies a mode read by Load() once Effects 11 is ready, running the installed default while its pipeline cannot. */
@@ -36,20 +39,6 @@ namespace PostProcessingMode
 	/** @brief Applies a mode re-read after startup right away, since nothing else would without Effects 11 loaded. */
 	void ApplyReloaded();
 
-	/** @brief A button anchored to the right of the selector, as tall as it. */
-	struct SelectorAction
-	{
-		const char* label = nullptr;
-		const char* tooltip = nullptr;
-		/** @brief Tabler glyph (ICON_TI_*) before the label, or null for a text-only button. */
-		const char* icon = nullptr;
-		std::function<void()> onClick;
-	};
-
-	/**
-	 * @brief Draws the Vanilla / Post Processing / Effects 11 selector shared by both feature menus.
-	 * @param actions Buttons for the page (open its editor, its presets), drawn right-aligned on the selector's row
-	 *        in the given order. Actions without a label are skipped.
-	 */
-	void DrawSelector(std::span<const SelectorAction> actions = {});
+	/** @brief Draws the shared rendering pipeline selector. */
+	void DrawSelector();
 }

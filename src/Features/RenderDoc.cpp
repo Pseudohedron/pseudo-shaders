@@ -1,6 +1,7 @@
 // RenderDoc component of the Developer Tools feature providing in-application graphics debugging capabilities
 #include "Features/RenderDoc.h"
 
+#include "BuildInfo.h"
 #include "CSEditor/Browser/BrowserWidgets.h"
 #include "Globals.h"
 #include "Utils/FileSystem.h"
@@ -36,6 +37,32 @@ namespace
 	{
 		return a_entry.is_regular_file() && _wcsicmp(a_entry.path().extension().c_str(), L".rdc") == 0;
 	}
+
+	constexpr uint32_t kNvidiaVendorId = 0x10DE;
+
+	/** @brief Lets NvAPI (and NGX, which depends on it) work under RenderDoc, which otherwise returns NULL from nvapi_QueryInterface. */
+	void EnableNvApiPassthrough(pRENDERDOC_SetCaptureOptionU32 a_setCaptureOption)
+	{
+		const int result = a_setCaptureOption(eRENDERDOC_Option_AllowUnsupportedVendorExtensions, kNvidiaVendorId);
+		if (result != 1) {
+			logger::warn("[RenderDoc] Failed to enable NvAPI passthrough (renderdoc.dll rejected vendor extensions, result {})", result);
+		}
+	}
+
+	/** @brief Enables NvAPI passthrough on a renderdoc.dll injected from outside, using the oldest API version that defines the option. */
+	void EnableInjectedNvApiPassthrough()
+	{
+		const auto injected = GetModuleHandleW(L"renderdoc.dll");
+		if (!injected)
+			return;
+		const auto getApi = reinterpret_cast<pRENDERDOC_GetAPI>(reinterpret_cast<void*>(GetProcAddress(injected, "RENDERDOC_GetAPI")));
+		RENDERDOC_API_1_3_0* api = nullptr;
+		if (!getApi || getApi(eRENDERDOC_API_Version_1_3_0, reinterpret_cast<void**>(&api)) != 1 || !api) {
+			logger::warn("[RenderDoc] Injected renderdoc.dll did not return an API; NvAPI passthrough not enabled");
+			return;
+		}
+		EnableNvApiPassthrough(api->SetCaptureOptionU32);
+	}
 }
 
 // Global feature instance implementation
@@ -53,9 +80,16 @@ bool RenderDoc::IsLoaded()
 
 void RenderDoc::Load()
 {
+	// Latch the boot-time value of restart-gated fields so the menu can
+	// surface pending diffs even though the renderdoc.dll injection itself
+	// only runs once per launch.
+	bootSnapshot.LatchIfNeeded(settings);
+
 	// Only load RenderDoc if the user has enabled capture
-	if (!enableRenderDocCapture) {
+	if (!settings.enableCapture) {
 		logger::debug("[RenderDoc] RenderDoc capture disabled, skipping initialization");
+		// An externally injected RenderDoc still needs NvAPI passthrough or NGX init fails with PlatformError.
+		EnableInjectedNvApiPassthrough();
 		return;
 	}
 
@@ -63,6 +97,7 @@ void RenderDoc::Load()
 	std::filesystem::path renderdocPath = GetRenderDocDllPath();
 	if (renderdocPath.empty() || !std::filesystem::exists(renderdocPath)) {
 		logger::debug("[RenderDoc] renderdoc.dll not found at expected path: {}", renderdocPath.string());
+		EnableInjectedNvApiPassthrough();
 		return;
 	}
 
@@ -104,7 +139,7 @@ void RenderDoc::Load()
 	}
 
 	// Get the API function pointer
-	auto RENDERDOC_GetAPI = (pRENDERDOC_GetAPI)GetProcAddress((HMODULE)renderDocModule, "RENDERDOC_GetAPI");
+	auto RENDERDOC_GetAPI = reinterpret_cast<pRENDERDOC_GetAPI>(reinterpret_cast<void*>(GetProcAddress((HMODULE)renderDocModule, "RENDERDOC_GetAPI")));
 	if (!RENDERDOC_GetAPI) {
 		logger::warn("[RenderDoc] Failed to get RENDERDOC_GetAPI function");
 		FreeLibrary((HMODULE)renderDocModule);
@@ -151,12 +186,8 @@ void RenderDoc::Load()
 	// NULL for unsupported NvAPI interfaces (known or whitelisted ones still pass through).
 	// Skyrim relies on NvAPI for D3D11, and on hybrid graphics systems this makes the
 	// driver remove the device at the first Present, crashing the game shortly after
-	// startup. 0x10DE is the NVIDIA vendor id, enabling NvAPI passthrough.
-	// Available since RenderDoc 1.3.0.
-	const int result = renderDocApi->SetCaptureOptionU32(eRENDERDOC_Option_AllowUnsupportedVendorExtensions, 0x10DE);
-	if (result != 1) {
-		logger::warn("[RenderDoc] Failed to enable NvAPI passthrough (renderdoc.dll rejected vendor extensions, result {})", result);
-	}
+	// startup.
+	EnableNvApiPassthrough(renderDocApi->SetCaptureOptionU32);
 
 	// Initialize capture count tracking
 	lastCaptureCount = renderDocApi->GetNumCaptures();
@@ -167,27 +198,27 @@ void RenderDoc::Load()
 void RenderDoc::DrawSettings()
 {
 	// Include enable toggle and annotation forcing logic here
-	bool prevRenderDocCapture = enableRenderDocCapture;
-	if (ImGui::Checkbox(T(TKEY("enable_capture"), "Enable RenderDoc Capture"), &enableRenderDocCapture)) {
-		const bool enabled = enableRenderDocCapture;
-		enableRenderDocCapture = prevRenderDocCapture;
+	bool prevRenderDocCapture = settings.enableCapture;
+	if (ImGui::Checkbox(T(TKEY("enable_capture"), "Enable RenderDoc Capture"), &settings.enableCapture)) {
+		const bool enabled = settings.enableCapture;
+		settings.enableCapture = prevRenderDocCapture;
 		SetCaptureEnabled(enabled);
 	}
+	// enableCapture is restart-gated (renderdoc.dll only injects at boot). The
+	// helper renders the tooltip first so it attaches to the checkbox, then the
+	// pending banner below it -- the previous ordering drew the banner between
+	// the checkbox and the tooltip, so a pending banner would steal the hover.
+	Util::UI::RestartGatedAnnotate(bootSnapshot, settings, &Settings::enableCapture, [] {
+		ImGui::TextUnformatted(T(TKEY("enable_capture_tooltip"), "Enable RenderDoc frame capture for providing debug captures to the {brand} team."));
+		ImGui::TextUnformatted(T(TKEY("enable_capture_tooltip2"), "Enabling capture will force-enable frame annotations for easier debugging and will restore the previous setting when disabled."));
+	});
 
-	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("enable_capture_tooltip"), "Enable RenderDoc frame capture for providing debug captures to the Community Shaders team."));
-		ImGui::Text("%s", T(TKEY("enable_capture_tooltip2"), "Enabling capture will force-enable frame annotations for easier debugging and will restore the previous setting when disabled."));
-	}
-
-	bool renderDocCaptureEnabled = enableRenderDocCapture;
-	bool renderDocActive = IsAvailable();
+	const bool renderDocActive = IsAvailable();
 
 	const auto& themeSettings = Menu::GetSingleton()->GetTheme();
 
-	if (renderDocCaptureEnabled && !renderDocActive) {
-		ImGui::TextColored(themeSettings.StatusPalette.RestartNeeded, "%s", T(TKEY("restart_to_enable"), "Requires restart to enable RenderDoc capture."));
-	} else if (!renderDocCaptureEnabled && renderDocActive) {
-		ImGui::TextColored(themeSettings.StatusPalette.Warning, "%s", T(TKEY("restart_to_disable"), "Requires restart to disable RenderDoc capture, performance will be severely impacted."));
+	if (!settings.enableCapture && renderDocActive) {
+		ImGui::TextColored(themeSettings.StatusPalette.Warning, "%s", T(TKEY("restart_to_disable"), "Performance will be severely impacted until the game is restarted."));
 	}
 
 	if (renderDocActive) {
@@ -198,7 +229,7 @@ void RenderDoc::DrawSettings()
 		}
 	}
 
-	const bool captureActive = renderDocCaptureEnabled && renderDocActive;
+	const bool captureActive = settings.enableCapture && renderDocActive;
 	const auto& captureFiles = GetCachedCaptureFiles();
 
 	if (captureActive || !captureFiles.empty()) {
@@ -218,7 +249,7 @@ void RenderDoc::DrawSettings()
 					std::string ver = feat->version.empty() ? std::string("<unknown>") : feat->version;
 					if (!enabledFeaturesPreview.empty())
 						enabledFeaturesPreview += '\n';
-					enabledFeaturesPreview += std::format("- {} ({})", feat->GetShortName(), ver);
+					enabledFeaturesPreview += std::format("- {} ({})", feat->GetDisplayName(), ver);
 				}
 
 				// Comments input for next capture
@@ -357,14 +388,12 @@ void RenderDoc::DrawSettings()
 						// Create a sorted copy of the capture files for display
 						static std::vector<CaptureFileInfo> sortedCaptureFiles;
 						static std::chrono::steady_clock::time_point sortedCacheLastUpdate = std::chrono::steady_clock::time_point::min();
-						static ImGuiTableSortSpecs* sortSpecs = nullptr;
 
 						// Update sorted copy if cache has been refreshed or sorting specs changed
 						bool needsSortUpdate = (cacheLastUpdate != sortedCacheLastUpdate) || (sortedCaptureFiles.size() != cachedCaptureFiles.size());
 
 						// Handle sorting
 						if (ImGuiTableSortSpecs* specs = ImGui::TableGetSortSpecs()) {
-							sortSpecs = specs;
 							if (specs->SpecsDirty || needsSortUpdate) {
 								// Copy the current cache and sort it
 								sortedCaptureFiles = cachedCaptureFiles;
@@ -437,11 +466,21 @@ void RenderDoc::DrawSettings()
 								// Calculate time ago dynamically for tooltip
 								std::string currentTimeAgo = Util::FormatTimeAgo(file.lastWriteTime);
 								std::string tooltip = std::format("File: {}\nSize: {}\nCreated: {}",
-									file.fullPath.string(), file.sizeStr, currentTimeAgo);
+									std::format("{} Captures/{}", Plugin::DISPLAY_NAME, file.filename), file.sizeStr, currentTimeAgo);
 
 								// Add deletion error message if applicable
 								if (file.deletionFailed && !file.deletionErrorMessage.empty()) {
-									tooltip += std::format("\n\nDeletion Failed: {}", file.deletionErrorMessage);
+									std::string displayError = file.deletionErrorMessage;
+									auto replaceAll = [&displayError](std::string_view from, std::string_view to) {
+										for (auto position = displayError.find(from); position != std::string::npos; position = displayError.find(from, position + to.size())) {
+											displayError.replace(position, from.size(), to);
+										}
+									};
+									replaceAll(file.fullPath.string(), std::format("{} Captures/{}", Plugin::DISPLAY_NAME, file.filename));
+									replaceAll(file.fullPath.parent_path().string(), std::format("{} Captures", Plugin::DISPLAY_NAME));
+									replaceAll("Community Shaders", Plugin::DISPLAY_NAME);
+									replaceAll("CommunityShaders", std::format("{} data", Plugin::DISPLAY_NAME));
+									tooltip += std::format("\n\nDeletion Failed: {}", displayError);
 								}
 
 								ImGui::SetTooltip("%s", tooltip.c_str());
@@ -558,39 +597,59 @@ std::filesystem::path RenderDoc::GetRenderDocDllPath() const
 	return Util::PathHelpers::GetDataPath() / "Renderdoc" / "renderdoc.dll";
 }
 
+namespace
+{
+	/** @brief Nulls the output buffer on failure like the native runtime; RenderDoc leaves it untouched and the game uses it unchecked (e.g. zero-triangle skin partitions). */
+	struct ID3D11Device_CreateBuffer
+	{
+		static HRESULT STDMETHODCALLTYPE thunk(ID3D11Device* This, const D3D11_BUFFER_DESC* pDesc, const D3D11_SUBRESOURCE_DATA* pInitialData, ID3D11Buffer** ppBuffer)
+		{
+			const HRESULT hr = func(This, pDesc, pInitialData, ppBuffer);
+			if (FAILED(hr) && ppBuffer)
+				*ppBuffer = nullptr;
+			return hr;
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+}
+
+void RenderDoc::SetupResources()
+{
+	if (IsLoaded())
+		stl::detour_vfunc<3, ID3D11Device_CreateBuffer>(globals::d3d::device);
+}
+
 void RenderDoc::SaveSettings(json& o_json)
 {
-	o_json["Enable RenderDoc Capture"] = enableRenderDocCapture;
+	o_json["Enable RenderDoc Capture"] = settings.enableCapture;
 	o_json["Capture Frame Count"] = GetCaptureFrameCount();
 }
 
 void RenderDoc::LoadSettings(json& o_json)
 {
 	if (o_json.contains("Enable RenderDoc Capture") && o_json["Enable RenderDoc Capture"].is_boolean()) {
-		enableRenderDocCapture = o_json["Enable RenderDoc Capture"];
+		settings.enableCapture = o_json["Enable RenderDoc Capture"];
 	}
-	if (!o_json.contains("Capture Frame Count")) {
-		return;
+	if (o_json.contains("Capture Frame Count")) {
+		const auto& frameCountJson = o_json["Capture Frame Count"];
+		if (frameCountJson.is_number_unsigned()) {
+			const auto frameCount = std::min(frameCountJson.get<uint64_t>(), static_cast<uint64_t>(kMaxCaptureFrameCount));
+			SetCaptureFrameCount(static_cast<uint32_t>(frameCount));
+		} else if (frameCountJson.is_number_integer()) {
+			const auto frameCount = std::clamp(
+				frameCountJson.get<int64_t>(),
+				static_cast<int64_t>(kMinCaptureFrameCount),
+				static_cast<int64_t>(kMaxCaptureFrameCount));
+			SetCaptureFrameCount(static_cast<uint32_t>(frameCount));
+		}
 	}
-
-	const auto& frameCountJson = o_json["Capture Frame Count"];
-	if (frameCountJson.is_number_unsigned()) {
-		const auto frameCount = std::min(frameCountJson.get<uint64_t>(), static_cast<uint64_t>(kMaxCaptureFrameCount));
-		SetCaptureFrameCount(static_cast<uint32_t>(frameCount));
-	} else if (frameCountJson.is_number_integer()) {
-		const auto frameCount = std::clamp(
-			frameCountJson.get<int64_t>(),
-			static_cast<int64_t>(kMinCaptureFrameCount),
-			static_cast<int64_t>(kMaxCaptureFrameCount));
-		SetCaptureFrameCount(static_cast<uint32_t>(frameCount));
-	}
+	bootSnapshot.LatchIfNeeded(settings);
 }
 
 void RenderDoc::RestoreDefaultSettings()
 {
-	enableRenderDocCapture = false;
+	settings = {};
 	hideOverlay = false;
-	SetCaptureFrameCount(1);
 }
 
 void RenderDoc::RefreshCaptureFileCache()
@@ -719,9 +778,9 @@ bool RenderDoc::TriggerConfiguredCapture(bool a_checkDiskSpace)
 
 void RenderDoc::SetCaptureEnabled(bool a_enabled)
 {
-	if (a_enabled == enableRenderDocCapture)
+	if (a_enabled == settings.enableCapture)
 		return;
-	enableRenderDocCapture = a_enabled;
+	settings.enableCapture = a_enabled;
 	if (a_enabled) {
 		globals::state->useFrameAnnotations = globals::state->frameAnnotations;
 		globals::state->frameAnnotations = true;
@@ -756,12 +815,12 @@ bool RenderDoc::HandleCaptureHotkey(uint32_t a_vkKey)
 
 uint32_t RenderDoc::GetCaptureFrameCount() const
 {
-	return std::clamp(captureFrameCount, kMinCaptureFrameCount, kMaxCaptureFrameCount);
+	return std::clamp(settings.captureFrameCount, kMinCaptureFrameCount, kMaxCaptureFrameCount);
 }
 
 void RenderDoc::SetCaptureFrameCount(uint32_t a_frameCount)
 {
-	captureFrameCount = std::clamp(a_frameCount, kMinCaptureFrameCount, kMaxCaptureFrameCount);
+	settings.captureFrameCount = std::clamp(a_frameCount, kMinCaptureFrameCount, kMaxCaptureFrameCount);
 }
 
 uint64_t RenderDoc::GetRequiredCaptureSpaceBytes() const
@@ -896,7 +955,7 @@ std::string RenderDoc::BuildAutomaticCaptureComments(const std::string& userComm
 	auto pluginVersion = Util::GetFormattedVersion(Plugin::VERSION);
 	if (Plugin::BUILD_DESCRIBE != std::format("v{}", pluginVersion))
 		pluginVersion += " " + Util::GetBuildLabel();
-	comments += std::format("Community Shaders {}\n", pluginVersion);
+	comments += std::format("{} {}\n", Plugin::DISPLAY_NAME, pluginVersion);
 
 	// Enabled features
 	const auto& features = Feature::GetFeatureList();
@@ -904,7 +963,10 @@ std::string RenderDoc::BuildAutomaticCaptureComments(const std::string& userComm
 	for (auto* feature : features) {
 		if (feature->loaded) {
 			std::string featVersion = feature->version.empty() ? "unknown" : feature->version;
-			enabledFeatures.push_back(std::format("{} ({})", feature->GetShortName(), featVersion));
+			const auto shortName = feature->GetShortName();
+			const auto featureName = shortName == "CSEditor" ? "OS Editor" : shortName == "CSUtility" ? "OS Utility" :
+			                                                                                            shortName;
+			enabledFeatures.push_back(std::format("{} ({})", featureName, featVersion));
 		}
 	}
 
@@ -959,10 +1021,11 @@ void RenderDoc::ApplyAutomaticCommentsToNewCaptures()
 
 std::string RenderDoc::GetOverlayWarningMessage() const
 {
-	return "WARNING: RenderDoc capture is active, performance will be severely impacted.\n"
-		   "Upscaling and Framegeneration may be incompatible.\n"
-		   "Press F12, Print Screen or press the Capture button in the RenderDoc feature settings.\n"
-		   "Disable RenderDoc capture in the RenderDoc feature settings.";
+	return T(TKEY("overlay_warning"),
+		"WARNING: RenderDoc capture is active, performance will be severely impacted.\n"
+		"Upscaling and Framegeneration may be incompatible.\n"
+		"Press F12, Print Screen or press the Capture button in the RenderDoc feature settings.\n"
+		"Disable RenderDoc capture in the RenderDoc feature settings.");
 }
 
 void RenderDoc::ClearFailedDeletions()

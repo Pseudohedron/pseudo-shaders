@@ -85,4 +85,3 @@ inline constexpr unsigned short ICON_FA_GLYPH_RANGES[] = {
 	0xf84c, 0xf84c,
 	0
 };
-

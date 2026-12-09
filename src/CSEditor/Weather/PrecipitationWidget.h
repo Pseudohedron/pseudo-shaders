@@ -68,6 +68,8 @@ public:
 
 	/** @brief Reverts settings to vanilla values, clears texture caches, and re-applies. */
 	void RevertChanges() override;
+	/** @brief Restores typed edits and synchronizes the texture input. */
+	void RestoreEdits(const UndoHistory::Snapshot& snapshot) override;
 
 	/** @brief Collects all searchable precipitation settings for the search dropdown. */
 	std::vector<SearchResult> CollectSearchableSettings() const override;

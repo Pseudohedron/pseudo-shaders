@@ -2,7 +2,6 @@
 #define __PBR_MATH_HLSL__
 
 #include "Common/BRDF.hlsli"
-#include "Common/ColorManagement.hlsli"
 #include "Common/LightDisk.hlsli"
 #include "Common/Math.hlsli"
 
@@ -143,6 +142,23 @@ namespace PBR
 		return D * G * F;
 	}
 
+	/// @brief Evaluate Charlie microflake specular BRDF for sheen/fabric (D * Vis * F)
+	/// @param roughness Perceptual roughness [0,1]
+	/// @param F0 Reflectance at normal incidence
+	/// @param NdotL Dot product of normal and light direction
+	/// @param NdotV Dot product of normal and view direction
+	/// @param NdotH Dot product of normal and half vector
+	/// @param VdotH Dot product of view and half vector
+	/// @return Specular BRDF value (D * Vis * F)
+	float3 SpecularMicroflakes(float roughness, float3 F0, float NdotL, float NdotV, float NdotH, float VdotH)
+	{
+		float D = BRDF::D_Charlie(roughness, NdotH);
+		float G = BRDF::Vis_Neubelt(NdotV, NdotL);
+		float3 F = BRDF::F_Schlick(F0, VdotH);
+
+		return D * G * F;
+	}
+
 	/// @brief Directional albedo of a GGX specular lobe from the split-sum environment BRDF
 	/// @param F0 Reflectance at normal incidence
 	/// @param roughness Perceptual roughness [0,1]
@@ -197,7 +213,7 @@ namespace PBR
 		// Light scattered inside the sheet is no longer available for surface reflection.
 		float3 weights = float3(subsurfaceShare * (1.0f - backShare), subsurfaceShare * backShare, 1.0f - subsurfaceShare);
 		float3 litFaceAlbedo = weights.z * baseColor + weights.x * scatteringColor;
-#if defined(TRUE_PBR) && (defined(TREE_ANIM) || defined(LIGHTING) || defined(GRASS_LIGHTING))
+#if defined(TRUE_PBR) && !defined(VSHADER) && (defined(TREE_ANIM) || defined(LIGHTING) || defined(GRASS_LIGHTING))
 		// Subsurface share and balance are linear energy shares, not gamma-encoded material colors.
 #	if !defined(GRASS_LIGHTING)
 		if (IsThinSurfaceMaterial(PBRFlags))
@@ -241,7 +257,7 @@ namespace PBR
 		out float3 reflection, out float3 transmission, float2 lightDisk = float2(0.0, 1.0))
 	{
 		float3 transmittance = (1.0f - saturate(opacity)).xxx;
-#if defined(TRUE_PBR) && (defined(TREE_ANIM) || defined(LIGHTING) || defined(GRASS_LIGHTING))
+#if defined(TRUE_PBR) && !defined(VSHADER) && (defined(TREE_ANIM) || defined(LIGHTING) || defined(GRASS_LIGHTING))
 #	if !defined(GRASS_LIGHTING)
 		if (IsThinSurfaceMaterial(PBRFlags))
 #	endif

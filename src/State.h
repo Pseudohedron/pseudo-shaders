@@ -8,6 +8,9 @@
 #include <array>
 #include <atomic>
 #include <d3d11_1.h>
+#include <format>
+#include <iterator>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -16,19 +19,31 @@
 
 using json = nlohmann::json;
 
-#include "SharedData.h"
+#include "GpuPass.h"
 #include <FeatureBuffer.h>
 
+#include "Features/Wind/TransientWindImpulse.h"
+#include "Features/Wind/WindField.h"
 #include <Hooks.h>
 #include <mutex>
-#include <unordered_map>
-#include <unordered_set>
-
-struct Feature;
 
 class State
 {
 public:
+	/** @brief Scopes access to persistent settings beneath transient runtime layers. */
+	class SettingsLayerGuard
+	{
+	public:
+		SettingsLayerGuard();
+		~SettingsLayerGuard();
+		SettingsLayerGuard(const SettingsLayerGuard&) = delete;
+		SettingsLayerGuard& operator=(const SettingsLayerGuard&) = delete;
+
+	private:
+		struct Impl;
+		std::unique_ptr<Impl> impl;
+	};
+
 	State()
 	{
 		std::lock_guard<std::mutex> lock(statsMutex);
@@ -71,6 +86,7 @@ public:
 	std::string shaderDefinesString = "";
 	std::shared_ptr<const std::vector<std::pair<std::string, std::string>>> shaderDefines = std::make_shared<const std::vector<std::pair<std::string, std::string>>>();  // data structure to parse string into; needed to avoid dangling pointers
 	std::mutex shaderDefinesMutex;
+	std::atomic<uint32_t> shaderDefinesVersion{ 0 };
 
 	float timer = 0;
 	double smoothDrawCalls[RE::BSShader::Type::Total + 1];
@@ -85,9 +101,21 @@ public:
 	LARGE_INTEGER frameTimingFrequency;
 	LARGE_INTEGER frameStartTime;
 	bool frameTimingActive = false;
+	// Member-variable lifetime: must open with GpuPassSpan::Spanning, not Scoped.
+	std::optional<ScopedGpuPass> grassGpuPass;
+
+	enum ConfigMode
+	{
+		DEFAULT,
+		USER,
+		TEST,
+		THEME
+	};
 
 	/** @brief Per-draw-call hook: updates feature state, constant buffers, and overlay. */
 	void Draw();
+	/** @brief Keeps one GPU timer open across each contiguous batch of Grass draw calls. */
+	void UpdateGrassGpuPass();
 	/** @brief Accumulates per-shader-type draw call counts and frame timing for the performance overlay. */
 	void Debug();
 	/** @brief Per-frame reset: advances timer, caches menu state, resets descriptors and frame counters. */
@@ -98,14 +126,8 @@ public:
 	/** @brief One-time post-D3D setup: creates resources, probes GPU caps, initializes features. */
 	void Setup();
 
-	/**
-	 * @brief Which feature owns the HDR tonemap pass this frame.
-	 *
-	 * Effects11 and Post Processing both replace the vanilla ISHDR tonemap and cannot
-	 * coexist: Effects11 skips the whole pass, while Post Processing relies on it running
-	 * so ISHDR can take its passthrough branch. Exactly one owner is resolved per frame.
-	 */
-	enum class TonemapOwner : uint
+	/** Identifies the feature that owns the HDR tonemap pass for the current frame. */
+	enum class TonemapOwner
 	{
 		kVanilla = 0,                ///< Vanilla ISHDR tonemap runs unmodified.
 		kPostProcessing = 1,         ///< Post Processing pipeline drives tonemapping.
@@ -113,116 +135,134 @@ public:
 		kPostProcessingFallback = 3  ///< ISHDR receives raw scene color after a failed Post Processing pass.
 	};
 
-	/**
-	 * @brief Resolves the tonemap owner for the current frame (cached once per frame).
-	 *
-	 * Effects11 wins when both features want the pass, because it applies a whole-preset
-	 * look that degrades badly when partially applied. The choice is surfaced in both
-	 * feature UIs so the loser is not silently disabled.
-	 *
-	 * @return The feature owning tonemapping this frame.
-	 */
+	/** Resolves and caches the tonemap owner for the current frame. */
 	TonemapOwner GetTonemapOwner();
+	/** Whether a feature replaces the vanilla tonemap that writes a_output this frame. */
+	bool ReplacesTonemap(RE::RENDER_TARGET a_output);
 
 	/// Publishes the tone pass result to ISHDR and HDR Display without changing frame ownership.
 	void SetPostProcessingFallback(bool fallback);
 	bool IsPostProcessingFallback() const { return postProcessingFallback; }
-
-	/**
-	 * @brief Dispatches the HDR tonemap pass to the resolved owner.
-	 * @param a_input Render target holding the scene color to tonemap.
-	 * @param a_output Render target receiving the tonemapped result.
-	 * @return True if the vanilla pass was fully replaced and must not be invoked.
-	 */
+	/// True during the scene's post-processing; false for the engine's 3D menu pass.
+	bool inScenePostProcessing = false;
+	/** Dispatches the HDR tonemap pass when a feature replaces vanilla rendering. */
 	bool HandlePostProcessing(RE::RENDER_TARGET a_input, RE::RENDER_TARGET a_output);
+	/** Binds a_output as the sole render target (no depth-stencil) and syncs shadowState's
+	    cached bookkeeping to match, so the engine's lazy DIRTY_RENDERTARGET rebind agrees. */
+	void SetOutputRenderTarget(RE::RENDER_TARGET a_output);
 
 	/**
-	 * @brief Loads settings: the code's defaults, then enabled Baseline packs, then the user's edits
-	 *        from SettingsUser.json.
+	 * @brief Loads settings from disk (default, then user, then overrides).
+	 * @param a_configMode Which config file to load.
 	 * @param a_allowReload If true, retries once after a parse error.
 	 */
-	void Load(bool a_allowReload = true);
-	/** @brief Writes the user's edits and the core settings to SettingsUser.json. */
-	void Save();
+	void Load(ConfigMode a_configMode = ConfigMode::USER, bool a_allowReload = true);
+	/** @brief Reloads personal settings with the upstream retry control. */
+	void Load(bool allowReload) { Load(ConfigMode::USER, allowReload); }
 	/**
-	 * @brief Writes every feature's code defaults to FeatureDefaults.json, for reference.
-	 * @return The written file, or an empty path if the write failed.
+	 * @brief Persists current settings to the config file for the given mode.
+	 * @param a_configMode Which config file to write.
+	 * @param a_isExplicitUserSave False for Load()'s own internal migration/recovery
+	 *  re-saves, which must not also persist Effects11's separate ENB-side state.
 	 */
+	void Save(ConfigMode a_configMode = ConfigMode::USER, bool a_isExplicitUserSave = true);
+	/** @brief Writes the running build's immutable feature defaults and returns the output path. */
 	std::filesystem::path DumpFeatureDefaults() const;
+	/** @brief Compares working settings after accepting only the supplied independently persisted fields. */
+	void CheckSettingsChanged(const json& persistedFields = json::object());
+	/** @brief Marks the personal configuration changed after a non-widget action. */
+	void MarkSettingsChanged()
+	{
+		settingsChanged = true;
+		userEditsCache = nullptr;
+	}
+	/** @brief Checks changed feature values after a settings interaction. */
+	void CheckFeatureSettingsChanged(Feature*) { CheckSettingsChanged(); }
+	/** @brief Checks core settings after an interaction. */
+	void CheckCoreSettingsChanged() { CheckSettingsChanged(); }
+	/** @brief Returns whether the user configuration has unsaved changes. */
+	bool HasUnsavedChanges() const { return settingsChanged; }
+	/** @brief Returns the current differences from the saved personal-settings snapshot for diagnostics. */
+	json GetUnsavedSettingsChanges();
+
+	/** @brief Saves a feature's boot preference immediately; returns false on failure. */
+	bool SetFeatureBootEnabled(const std::string& featureName, bool enabled);
+	/** @brief Saves a loaded feature's favorite status immediately; returns false on failure. */
+	bool SetFeatureFavorite(const std::string& featureName, bool favorite);
+	/** @brief Saves category or alphabetical feature sorting immediately; returns false on failure. */
+	bool SetFeatureListSort(bool alphabetical);
+	/** @brief Saves setting-message visibility immediately without saving working feature edits. */
+	bool SetSettingInformationVisible(bool visible);
+	/** @brief Refreshes personal edits once after a settings change. */
+	void PrimeUserEdits();
+	/** @brief Personal edits for one feature, including pending file overrides. */
+	json GetUserEdits(Feature* feature);
+	/** @brief Whether a feature differs from its preset and default layers. */
+	bool HasUserEdits(Feature* feature);
+	/** @brief Returns the saved favorite status, including for unloaded features. */
+	bool IsFeatureFavorite(const std::string& featureName) const;
 
 	/**
 	 * @brief Serializes all settings to a JSON object (in-memory, no disk I/O).
 	 * @param o_json Output JSON object to populate.
 	 */
 	void SaveToJson(nlohmann::json& o_json);
+	/** @brief Returns a feature's generated startup defaults without exposing mutable baseline state. */
+	const json* GetFeatureDefaults(std::string_view featureName) const;
+	/** @brief Returns the merged code defaults and enabled preset Baselines for a settings root. */
+	const json* GetFeatureBase(std::string_view featureName) const;
+	/** @brief Rebuilds preset Baselines while retaining live personal edits and installed overwrites. */
+	bool ReapplyPresetLayers();
+	/** @brief Deletes invalidated Base Settings customizations from a saved document. */
+	void PreparePresetSettingsSave(json& settings) const;
+	/** @brief Acknowledges saved cleanup without saving unrelated live edits. */
+	void MarkPresetSettingsSaved(const json& settings);
+	/** @brief Reapplies the enabled preset layers through the existing transaction. */
+	void ReapplySettingsLayers();
+	/** @brief Invalidates cached personal edits beneath enabled Baseline packs. */
+	void InvalidateEditsUnderBaselines(Feature* feature = nullptr);
+	/** @brief Restores one feature's code defaults as personal values above enabled Base Settings. */
+	void RestoreFeatureLayers(Feature* feature, bool currentPage = false);
+	/** @brief Saved feature values and their underlying personal-edit layers. */
+	struct SavedFeatureSettings
+	{
+		json values;
+		json underlying;
+		json personalEdits;
+	};
+	/** @brief Reads effective saved values without modifying the live feature; throws for invalid files. */
+	SavedFeatureSettings ReadSavedFeatureSettings(Feature& feature) const;
+	/** @brief Reloads one feature's saved personal settings over its current Base Settings and overwrite layers. */
+	bool RestoreSavedFeatureSettings(Feature* feature, bool currentPage = false);
+	/** @brief Whether saved user values exist for the whole configuration or a feature's requested scope. */
+	bool HasSavedSettings(Feature* feature = nullptr, bool currentPage = false) const;
+	struct SettingsStatus
+	{
+		bool user = false;
+		bool preset = false;
+		bool restoreDefaults = false;
+		bool applyPreset = false;
+		bool restoreSaved = false;
+	};
+	/** @brief Effective edit sources and available actions for a tab, feature or the entire menu. */
+	SettingsStatus GetSettingsStatus(Feature* feature = nullptr, bool currentPage = false);
+	/** @brief Uses all enabled Base Settings values without saving unrelated personal edits. */
+	bool ReapplyBaseSettings();
+	/** @brief Copies selected Base Settings into saved personal settings without saving unrelated edits. */
+	bool CopyFeatureSettingsToUser(Feature* feature, const json& settings);
+	/** @brief Returns loaded features whose personal edits overlap one pack, or all enabled Baselines. */
+	std::vector<Feature*> FindEditsUnderPack(const std::string& packId);
+	/** @brief Returns the cached overlap status for a feature, refreshed after settings interactions. */
+	bool HasEditsUnderBaselines(Feature* feature);
+	/** @brief Drops only personal edits masked by this pack, retaining installed overwrite layers. */
+	bool ClearEditsUnderPack(const std::string& packId);
+	/** @brief Drops only this feature's personal edits masked by enabled Baselines. */
+	bool ClearFeatureEditsUnderBaselines(Feature* feature, std::span<const std::string_view> keys = {});
 	/**
 	 * @brief Restores settings from a JSON object (in-memory, no disk I/O).
 	 * @param i_json Input JSON object to read from.
 	 */
 	void LoadFromJson(nlohmann::json& i_json);
-
-	/**
-	 * @brief Recombines defaults and the enabled Baseline packs under every loaded feature, keeping the
-	 *        user's edits on top. Call after the set of Baseline packs, or their files, changes.
-	 */
-	void ReapplySettingsLayers();
-
-	/**
-	 * @brief Clears the user's edits to one feature, so it shows what defaults and Baseline packs give it.
-	 * @param feature A loaded feature.
-	 */
-	void RestoreFeatureLayers(Feature* feature);
-
-	/** @brief Loaded features whose user edits change settings a Baseline pack also sets. */
-	std::vector<Feature*> FindEditsUnderPack(const std::string& packId);
-
-	/** @brief Drops the user's edits to every setting a Baseline pack sets, so the pack shows as authored. */
-	void ClearEditsUnderPack(const std::string& packId);
-
-	/**
-	 * @brief Whether the user's edits to a feature override settings an enabled Baseline pack sets.
-	 * @details Cached per feature; InvalidateEditsUnderBaselines marks the answer stale after an edit.
-	 */
-	bool HasEditsUnderBaselines(Feature* feature);
-
-	/**
-	 * @brief Forgets the cached HasEditsUnderBaselines and HasUserEdits answers for one feature, or every
-	 *        feature when null. Call after anything rewrites a feature's settings or its base.
-	 */
-	void InvalidateEditsUnderBaselines(Feature* feature = nullptr);
-
-	/**
-	 * @brief Whether a feature's settings differ from defaults with the enabled Baseline packs applied: the
-	 *        edits Restore Defaults clears. Saving does not change the answer.
-	 * @details Cached per feature; InvalidateEditsUnderBaselines marks the answer stale.
-	 */
-	bool HasUserEdits(Feature* feature);
-
-	/**
-	 * @brief The edits HasUserEdits answers for: the parts of a feature's settings that differ from GetFeatureBase.
-	 * @details Not cached; meant for an on-demand listing rather than every frame.
-	 * @return An empty object when the feature has none.
-	 */
-	nlohmann::json GetUserEdits(Feature* feature);
-
-	/** @brief Fills the HasUserEdits cache for every loaded feature under one scene layer suspension. */
-	void PrimeUserEdits();
-
-	/** @brief Bumped whenever a cached HasUserEdits answer may have changed, so callers can tell when to recount. */
-	std::uint64_t GetUserEditsRevision() const { return userEditsRevision; }
-
-	/** @brief Drops the user's edits to every setting an enabled Baseline pack sets on one feature. */
-	void ClearFeatureEditsUnderBaselines(Feature* feature);
-
-	/** @brief Notes that a feature's settings were edited, without diffing them; for edits still in progress. */
-	void MarkSettingsChanged(Feature* feature);
-
-	/** @brief Marks a feature unsaved when its settings differ from what was last saved or loaded, and clears it otherwise. */
-	void CheckFeatureSettingsChanged(Feature* feature);
-
-	/** @brief Re-checks the sections that are not feature settings (Menu, General, ...) against the last save or
-	 *  load. Cheap enough to call on any frame the main menu edited something. */
-	void CheckCoreSettingsChanged();
 
 	/** @brief Core settings, as JSON pointers into the user config, that save themselves when the menu closes and
 	 *  never count as unsaved. */
@@ -238,35 +278,11 @@ public:
 	 */
 	bool SaveCoreSettings(std::span<const std::string_view> paths);
 
-	/**
-	 * @brief A feature's settings in the layers beneath the user's edits: defaults with the enabled Baseline packs applied.
-	 * @param featureName The feature's GetName().
-	 * @return Null when the feature has no settings layers.
-	 */
-	const nlohmann::json* GetFeatureBase(const std::string& featureName) const
-	{
-		const auto found = featureBases.find(featureName);
-		return found != featureBases.end() ? &found->second : nullptr;
-	}
-
-	/**
-	 * @brief A feature's code defaults, captured on the first load before any settings layer applies.
-	 * @param featureName The feature's GetName().
-	 * @return Null before the first load or when the feature has no settings.
-	 */
-	const nlohmann::json* GetFeatureDefaults(const std::string& featureName) const
-	{
-		const auto found = defaultSettings.find(featureName);
-		return found != defaultSettings.end() && found->is_object() ? &*found : nullptr;
-	}
-
-	/** @brief True when the user config has changes not yet saved. */
-	bool HasUnsavedChanges() const { return !changedFeatures.empty() || coreSettingsChanged; }
+	/** @brief Revision of cached personal edits for menu result counts. */
+	std::uint64_t GetUserEditsRevision() const { return userEditsRevision; }
 
 	/** @brief Loads the active theme preset from the menu settings. */
 	void LoadTheme();
-	/** @brief No-op kept for backward compatibility; theme is now saved with user settings. */
-	void SaveTheme();
 
 	/**
 	 * @brief Validates the disk shader cache against all loaded features.
@@ -293,8 +309,10 @@ public:
 	 */
 	void SetDefines(std::string defines);
 	std::shared_ptr<const std::vector<std::pair<std::string, std::string>>> GetDefines();
-	/** @brief Returns a copy of the normalized define string; safe to call from any thread. */
+	/** @brief Returns a copy of the normalized define string; safe from any thread. */
 	std::string GetDefinesString();
+	/** @brief Changes whenever SetDefines publishes new defines; lets hot paths skip re-reading the string. */
+	uint32_t GetDefinesVersion() const noexcept { return shaderDefinesVersion.load(std::memory_order_acquire); }
 
 	/**
 	 * @brief Checks whether the given shader type is enabled.
@@ -338,6 +356,10 @@ public:
 	 * warn line per unsupported format with the feature that needs it.
 	 */
 	void CheckTypedUAVLoadSupport();
+	/// @brief Returns true if the current device supports typed UAV loads (RWTexture<T>
+	///        subscript reads) for @p a_format. Use to gate features that need it.
+	static bool SupportsTypedUAVLoad(DXGI_FORMAT a_format);
+
 	/**
 	 * @brief Strips and rewrites shader descriptor bits for Community Shaders' pipeline.
 	 * @param a_shader The shader being compiled.
@@ -355,19 +377,69 @@ public:
 
 	/** @brief Whether perf events reach a consumer: an attached capture tool, a connected Tracy client, or an Nsight Perf pass. */
 	[[nodiscard]] bool PerfEventsConsumed() const;
-	/** @brief Whether Frame Annotations' per-draw events are worth building: the setting is on and consumed. */
+	/** @brief Whether optional frame event names reach an active consumer. */
 	[[nodiscard]] bool AnnotateDraws() const { return frameAnnotations && PerfEventsConsumed(); }
 	/** @brief Opens a named GPU performance event (D3D annotation + Tracy zone). */
 	void BeginPerfEvent(std::string_view title);
+	/** @brief Formats the title into a reused buffer (no per-call heap allocation)
+	 *  and opens the event. Prefer over BeginPerfEvent(std::format(...)) so annotation
+	 *  string-building does not contend the heap lock with shader-compile workers. */
+	template <class... Args>
+	void BeginPerfEvent(std::format_string<Args...> fmt, Args&&... args)
+	{
+		thread_local std::string s_perfTitle;
+		s_perfTitle.clear();
+		std::format_to(std::back_inserter(s_perfTitle), fmt, std::forward<Args>(args)...);
+		BeginPerfEvent(std::string_view{ s_perfTitle });
+	}
 	/** @brief Closes the most recent GPU performance event. */
 	void EndPerfEvent();
+	/** @brief Per-draw GPU-capture marker only (RenderDoc/PIX), no Tracy zone --
+	 *  safe at the thousands-per-frame volume that would OOM Tracy. */
+	void BeginDrawEvent(std::string_view title);
+	/** @brief Formats the title into a reused buffer (no per-call heap allocation)
+	 *  and opens a per-draw GPU-capture marker (no Tracy zone). */
+	template <class... Args>
+	void BeginDrawEvent(std::format_string<Args...> fmt, Args&&... args)
+	{
+		thread_local std::string s_drawTitle;
+		s_drawTitle.clear();
+		std::format_to(std::back_inserter(s_drawTitle), fmt, std::forward<Args>(args)...);
+		BeginDrawEvent(std::string_view{ s_drawTitle });
+	}
+	/** @brief Closes a BeginDrawEvent marker (RenderDoc/PIX only). */
+	void EndDrawEvent();
 	/** @brief Inserts a single-point GPU performance marker. */
 	void SetPerfMarker(std::string_view title);
+	/** @brief Formats the marker text into a reused buffer (no per-call heap
+	 *  allocation) before inserting it. */
+	template <class... Args>
+	void SetPerfMarker(std::format_string<Args...> fmt, Args&&... args)
+	{
+		thread_local std::string s_markerText;
+		s_markerText.clear();
+		std::format_to(std::back_inserter(s_markerText), fmt, std::forward<Args>(args)...);
+		SetPerfMarker(std::string_view{ s_markerText });
+	}
+
+	/// RenderDoc/PIX annotation and Nsight Perf range - no Tracy CPU zone.
+	/// Used by ScopedGpuPass which manages its own Tracy CPU zone unconditionally.
+	void BeginAnnotation(std::string_view title);
+	void EndAnnotation();
 
 	/** @brief Converts and stores the GPU adapter description from wide string. */
 	void SetAdapterDescription(const std::wstring& description);
 
 	bool frameAnnotations = false;
+
+	/// frameAnnotations while a capture tool is attached; refreshed once per frame
+	/// so per-draw Begin/End events stay paired.
+	bool drawAnnotationsActive = false;
+	void RefreshDrawAnnotations();
+
+	// Multiplies ISRefraction.hlsl's heat-shimmer strength. 1.0 preserves current/vanilla
+	// behavior; lower values reduce warping, 0 disables it.
+	float refractionScale = 1.0f;
 
 	// Pass D3DCOMPILE_PARTIAL_PRECISION to fxc. With explicit min16float types this is
 	// mostly belt-and-braces in SM5, but it lets the compiler downgrade unmarked float
@@ -375,6 +447,11 @@ public:
 	// shaders or chasing a precision bug.
 	// Atomic: written from the UI thread, read from compilation pool workers.
 	std::atomic_bool enablePartialPrecision{ false };
+	std::atomic_bool enableContentStore{ true };
+	/// Size limit of the persistent shader store in MB; least recently used shaders beyond it are evicted.
+	std::atomic<uint32_t> contentStoreMaxMB{ 1024 };
+	static constexpr uint32_t kContentStoreMinMB = 512;
+	static constexpr uint32_t kContentStoreMaxMB = 32768;
 
 	// Pass D3DCOMPILE_AVOID_FLOW_CONTROL to fxc. Forces the compiler to flatten branches
 	// into predicated ops instead of using dynamic flow control. Can win on uniform-branch
@@ -383,15 +460,6 @@ public:
 	// right setting depends on the current scene/work, not the user.
 	// Atomic: written from the UI thread, read from compilation pool workers.
 	std::atomic_bool enableAvoidFlowControl{ false };
-
-	// Keep compiled shaders in Data/ShaderCache/ContentStore, keyed by their preprocessed source and
-	// compile inputs, so a cache wipe or plugin update restores unchanged shaders instead of recompiling.
-	// Atomic: written from the UI thread, read from compilation pool workers.
-	std::atomic_bool enableContentStore{ true };
-	/// Size limit of the persistent shader store in MB; least recently used shaders beyond it are evicted.
-	std::atomic<uint32_t> contentStoreMaxMB{ 1024 };
-	static constexpr uint32_t kContentStoreMinMB = 512;
-	static constexpr uint32_t kContentStoreMaxMB = 32768;
 
 	uint lastVertexDescriptor = 0;
 	uint lastPixelDescriptor = 0;
@@ -408,7 +476,13 @@ public:
 	 */
 	void UpdateLightingShaderPermutation(RE::BSRenderPass* a_pass);
 
-	/** @brief Bitflags describing extra shader-specific properties. */
+	/**
+	 * @brief Bitflags describing extra shader-specific properties.
+	 * Upstream sequentially claims low bits for its own flags; keep every
+	 * upstream-derived flag at upstream's own bit position so future syncs
+	 * land without a collision. Fork-only flags go in the reserved high end
+	 * (top bit down) instead, so they never compete with upstream's next one.
+	 */
 	enum class ExtraShaderDescriptors : uint32_t
 	{
 		InWorld = 1 << 0,
@@ -418,14 +492,26 @@ public:
 		IsSun = 1 << 4,
 		SuppressExternalEmittance = 1 << 5,
 		AdditiveLighting = 1 << 6,
-		IsEye = 1 << 7,
-		SourceAlphaBlend = 1 << 8,
-		NoSkyScattering = 1 << 9,  ///< Cloud layer drawn without Effects11 cloud scattering
 		IsAurora = 1 << 10,
 		IsMoon = 1 << 11,
 		ProjectedTextureIsSRGB = 1 << 12,
 		GrassPBR = 1 << 13,
+		NoSkyScattering = 1 << 9,  ///< Cloud layer drawn without Effects11 cloud scattering
 		IsSecunda = 1 << 14,
+		// --- Open Shaders fork-only flags below: reserved high end, not upstream's sequence. ---
+		IsEye = 1u << 31,
+		IsCharacterRainSurface = 1u << 30,
+		IsHeldWeapon = 1u << 29,
+		TreeBend = 1u << 28,
+		GammaRenderTarget = 1u << 27,
+		CaptureReflectionRadiance = 1u << 26,
+		NoSnow = 1u << 25,
+		NoFoliageTint = 1u << 24,
+		SnowRooftop = 1u << 23,
+		SnowLODTree = 1u << 22,
+		SnowInactive = 1u << 21,
+		MenuItem = 1u << 20,
+		CarriedShadowLight = 1u << 19
 	};
 
 	/** @brief Bitflags describing extra feature-specific properties related to terrain displacement and material models. */
@@ -445,32 +531,35 @@ public:
 	bool inWorld = false;
 	bool activeReflections = false;
 
+	// Latched by Main_RenderWorld through frame end, so Post-time code can tell
+	// a real scene rendered this frame even under a menu (e.g. VR Playroom).
+	bool worldRenderedThisFrame = false;
+	// Set after all DataLoaded work that can block startup rendering completes.
+	std::atomic_bool startupMenuInitializationComplete{ false };
+	// Set after the first complete Present following startup initialization.
+	bool startupMenuBlurSourceReady = false;
+
 	// Cached menu open states, updated once per frame in Reset().
 	// Avoids repeated IsMenuOpen calls (each constructs a BSFixedString).
 	bool isMainMenuOpen = false;
 	bool isLoadingMenuOpen = false;
 	bool isMapMenuOpen = false;
 	bool isStatsMenuOpen = false;
-	bool flatWorldMapLoaded = false;  ///< FlatMapMarkersSSE is loaded, which flat world map mods (e.g. FWMF) rely on
-	/** @brief The map menu is open while a flat world map mod is installed. */
+	bool flatWorldMapLoaded = false;
+	/** @brief The map menu is open with a flat map mod using FlatMapMarkersSSE. */
 	bool IsFlatWorldMapOpen() const { return isMapMenuOpen && flatWorldMapLoaded; }
-	/**
-	 * @brief Checks whether the main menu or loading menu is cached as open.
-	 * @returns true if either the main menu or loading menu is open, false otherwise.
-	 */
+	/** @brief Returns true if the cached main-menu or loading-menu state is open. */
 	bool IsMainOrLoadingMenuOpen() const { return isMainMenuOpen || isLoadingMenuOpen; }
-	/**
-	 * @brief Checks whether the main menu or loading menu is open, querying the UI if provided.
-	 * @param ui Pointer to the UI manager; if non-null, performs live menu checks as a fallback.
-	 * @returns true if the main menu or loading menu is open, false otherwise.
-	 */
+	/** @brief Returns true if main/loading menu is open, with a live fallback query via the UI pointer. */
 	bool IsMainOrLoadingMenuOpen(RE::UI* ui) const
 	{
 		return IsMainOrLoadingMenuOpen() ||
 		       (ui && (ui->IsMenuOpen(RE::MainMenu::MENU_NAME) || ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME)));
 	}
-	/** @brief Full-screen menus drawing their own art, which must not be graded by post-process effects. */
+	/** @brief Full-screen menus replacing the gameplay view with a separate scene or artwork. */
 	bool IsFullScreenMenuOpen() const { return IsMainOrLoadingMenuOpen() || isMapMenuOpen || isStatsMenuOpen; }
+	/** @brief Menu artwork that should bypass scene post-processing. */
+	bool IsMenuArtOpen() const { return IsMainOrLoadingMenuOpen() || isStatsMenuOpen || IsFlatWorldMapOpen(); }
 	/** @brief The main menu, a loading screen or the flat world map is open. */
 	bool IsMainLoadingOrFlatMapOpen() const { return IsMainOrLoadingMenuOpen() || IsFlatWorldMapOpen(); }
 	/** @brief Gameplay is paused or suspended behind a menu. Cached menus are kept explicit in case a mod clears kPausesGame. */
@@ -481,20 +570,30 @@ public:
 
 	/**
 	 * @brief Updates the shared constant buffer data based on world state and rendering pass.
+	 * @note Every call re-uploads the whole buffer from a zeroed struct, so a field only set when a_inWorld is true
+	 * reads as zero after an out-of-world call. WaterData is carried over from the last in-world call.
 	 * @param a_inWorld Whether the camera is in world space.
 	 * @param a_prepass Whether this is a prepass rendering phase.
 	 */
 	void UpdateSharedData(bool a_inWorld, bool a_prepass);
+	/** @brief Publishes feature constants after render-thread resource or readiness changes. */
+	void UpdateFeatureData(bool a_inWorld);
 	/**
 	 * @brief Updates sky shader permutation based on the current render pass.
 	 * @param a_pass The render pass to inspect.
 	 */
 	void UpdateSkyShaderPermutation(RE::BSRenderPass* a_pass);
-	/**
-	 * @brief Flags effect shader passes that draw the aurora (sky objects under the sky's aurora root).
-	 * @param a_pass The render pass to inspect.
-	 */
+	/** @brief Classifies engine sky effects for shared shader permutations. */
 	void UpdateEffectShaderPermutation(RE::BSRenderPass* a_pass);
+	void UpdatePermutationBuffer();
+	/**
+	 * @brief Binds permutationCB/sharedDataCB/featureDataCB at the vertex stage, since vertex
+	 * shaders (grass/tree bend) now read permutation fields in addition to pixel shaders.
+	 * @param a_shader Shader to bind for; defaults to the currently bound shader.
+	 */
+	void BindVertexPermutationData(const RE::BSShader* a_shader = nullptr);
+	/** @brief Binds sharedDataCB to the compute stage, plus featureDataCB when a_withFeatureData. */
+	void BindSharedDataCS(ID3D11DeviceContext* a_context, bool a_withFeatureData = true) const;
 	/**
 	 * @brief Checks whether directional shadows are available for the current scene.
 	 * @returns true if directional shadows are present, false otherwise.
@@ -509,26 +608,171 @@ public:
 		uint ExtraFeatureDescriptor;
 
 		float EffectRadius;
-		uint BaseTextureIsWorking;
-		uint RenderToUI;
-		// Model-space height of the grass mesh being drawn, for root-to-tip canopy occlusion.
+		float WindIntensityOverride;
+		uint OverrideWindIntensity;
+		uint EnableGrassWindSpringBend;
+
+		float TreeWindUpperBendRange;
+		float TreeWindMaximumDisplacementPercent;
+		float TreeBendModelSensitivity;
+		float TreeLeafModelSensitivity;
+
+		float TreeTransientWindInfluence;
+		float TrunkWindBendSensitivity;
+		float TreeLeafBaseWindFlutterGain;
+		uint EnableAmbientGrassWind;
+
+		float MaterialEmissiveMultiplier = 1.0f;
+		float GrassWindFlutterStrength;
+		float GrassWindFlutterFrequency;
+		float GrassWindSensitivity;
+
+		float TreeWindBoundsBase;
+		float TreeWindBoundsHeight;
+		float TreeWindTrunkGustInfluence;
+		float TreeLeafGustInfluence;
+
+		float TreeTransientMaximumBendMultiplier;
+		float TreeLeafTransientWindInfluence;
+		float TreeLeafTransientFlutterMaximum;
+		float GrassWindCompressionToBend;
+
+		float4 TreeWindProbeBase;
+		float4 TreeWindProbeTop;
 		float GrassCanopyHeight;
+		float3 canopyPadding;
+
+		float4 PerDrawFeatureData[2];
 
 		bool operator==(const PermutationCB& other) const
 		{
-			return VertexShaderDescriptor == other.VertexShaderDescriptor &&
-			       PixelShaderDescriptor == other.PixelShaderDescriptor &&
+			return VertexShaderDescriptor == other.VertexShaderDescriptor && PixelShaderDescriptor == other.PixelShaderDescriptor &&
 			       ExtraShaderDescriptor == other.ExtraShaderDescriptor &&
-			       ExtraFeatureDescriptor == other.ExtraFeatureDescriptor &&
-			       EffectRadius == other.EffectRadius && BaseTextureIsWorking == other.BaseTextureIsWorking && RenderToUI == other.RenderToUI &&
-			       GrassCanopyHeight == other.GrassCanopyHeight;
+			       ExtraFeatureDescriptor == other.ExtraFeatureDescriptor && EffectRadius == other.EffectRadius &&
+			       MaterialEmissiveMultiplier == other.MaterialEmissiveMultiplier &&
+			       WindIntensityOverride == other.WindIntensityOverride &&
+			       OverrideWindIntensity == other.OverrideWindIntensity &&
+			       EnableGrassWindSpringBend == other.EnableGrassWindSpringBend &&
+			       TreeWindUpperBendRange == other.TreeWindUpperBendRange &&
+			       TreeWindMaximumDisplacementPercent == other.TreeWindMaximumDisplacementPercent &&
+			       TreeBendModelSensitivity == other.TreeBendModelSensitivity &&
+			       TreeLeafModelSensitivity == other.TreeLeafModelSensitivity &&
+			       TreeTransientWindInfluence == other.TreeTransientWindInfluence &&
+			       TreeLeafTransientWindInfluence == other.TreeLeafTransientWindInfluence &&
+			       TreeLeafTransientFlutterMaximum == other.TreeLeafTransientFlutterMaximum &&
+			       TreeTransientMaximumBendMultiplier == other.TreeTransientMaximumBendMultiplier &&
+			       TrunkWindBendSensitivity == other.TrunkWindBendSensitivity &&
+			       TreeLeafBaseWindFlutterGain == other.TreeLeafBaseWindFlutterGain &&
+			       EnableAmbientGrassWind == other.EnableAmbientGrassWind &&
+			       GrassWindSensitivity == other.GrassWindSensitivity &&
+			       GrassWindCompressionToBend == other.GrassWindCompressionToBend &&
+			       GrassWindFlutterStrength == other.GrassWindFlutterStrength &&
+			       GrassWindFlutterFrequency == other.GrassWindFlutterFrequency &&
+			       TreeWindBoundsBase == other.TreeWindBoundsBase &&
+			       TreeWindBoundsHeight == other.TreeWindBoundsHeight &&
+			       TreeWindTrunkGustInfluence == other.TreeWindTrunkGustInfluence &&
+			       TreeLeafGustInfluence == other.TreeLeafGustInfluence &&
+			       TreeWindProbeBase.x == other.TreeWindProbeBase.x &&
+			       TreeWindProbeBase.y == other.TreeWindProbeBase.y &&
+			       TreeWindProbeBase.z == other.TreeWindProbeBase.z &&
+			       TreeWindProbeTop.x == other.TreeWindProbeTop.x &&
+			       TreeWindProbeTop.y == other.TreeWindProbeTop.y &&
+			       TreeWindProbeTop.z == other.TreeWindProbeTop.z &&
+			       GrassCanopyHeight == other.GrassCanopyHeight &&
+			       PerDrawFeatureData[0].x == other.PerDrawFeatureData[0].x &&
+			       PerDrawFeatureData[0].y == other.PerDrawFeatureData[0].y &&
+			       PerDrawFeatureData[0].z == other.PerDrawFeatureData[0].z &&
+			       PerDrawFeatureData[0].w == other.PerDrawFeatureData[0].w &&
+			       PerDrawFeatureData[1].x == other.PerDrawFeatureData[1].x &&
+			       PerDrawFeatureData[1].y == other.PerDrawFeatureData[1].y &&
+			       PerDrawFeatureData[1].z == other.PerDrawFeatureData[1].z &&
+			       PerDrawFeatureData[1].w == other.PerDrawFeatureData[1].w;
 		}
 	};
+	static_assert(offsetof(PermutationCB, EnableAmbientGrassWind) == 60);
+	static_assert(offsetof(PermutationCB, GrassWindFlutterStrength) == 68);
+	static_assert(offsetof(PermutationCB, TreeTransientMaximumBendMultiplier) == 96);
+	static_assert(offsetof(PermutationCB, TreeLeafTransientWindInfluence) == 100);
+	static_assert(offsetof(PermutationCB, TreeLeafTransientFlutterMaximum) == 104);
+	static_assert(offsetof(PermutationCB, TreeWindProbeBase) == 112);
+	static_assert(offsetof(PermutationCB, TreeWindProbeTop) == 128);
+	static_assert(offsetof(PermutationCB, GrassCanopyHeight) == 144);
+	static_assert(offsetof(PermutationCB, PerDrawFeatureData) == 160);
+	static_assert(sizeof(PermutationCB) == 192);
+	static_assert(sizeof(PermutationCB) % 16 == 0);
 	STATIC_ASSERT_ALIGNAS_16(PermutationCB);
 
 	std::unique_ptr<ConstantBuffer> permutationCB;
 
-	using SharedDataCB = ::SharedDataCB;
+	struct alignas(16) SharedDataCB
+	{
+		float4 WaterData[25];
+		float4 DirLightDirection;
+		float4 DirLightColor;
+		float4 SunDirection;
+		float4 SunColor;
+		float4 MasserDirection;
+		float4 MasserColor;
+		float4 SecundaDirection;
+		float4 SecundaColor;
+		float4 CameraData;
+		float4 BufferDim;
+		float Timer;
+		uint FrameCount;
+		uint FrameCountAlwaysActive;
+		uint InInterior;
+		uint HasDirectionalShadows;
+		uint InMapMenu;
+		uint HideSky;
+		float MipBias;
+		float WaterSystemHeight;  // TES::GetWaterHeight at eye-0 in camera-relative Z; -NI_INFINITY when no water body found (VR only)
+		uint PostWaterComposite;
+		uint ResetHistory;
+		uint TonemapOwner;
+		float4 AmbientSHR;
+		float4 AmbientSHG;
+		float4 AmbientSHB;
+		float4 VRFoveationData0;          // x=center coverage scale, y=feather, z=horizontal scale, w=SSR raymarch mode (0 off, 1 feathered, 2 hard cutoff)
+		float4 VRFoveationCenterOffsets;  // xy=left eye center offset, zw=right eye center offset
+		float4 HDRData;                   // xyz + menu scene encoding in w — see HDRDisplay::GetSharedDataHDR
+		float PreExposure = 1.0f;
+		float RcpPreExposure = 1.0f;
+		float PreviousPreExposure = 1.0f;
+		float PreExposureHistoryRatio = 1.0f;
+		float RefractionScale;  // ISRefraction.hlsl heat-shimmer multiplier; 1.0 = unmodified vanilla strength
+		float3 pad1;
+		WindField::WindTuning WindFieldTuning;
+		float4 WindFieldAmbient;  // xyz: selected mean weather velocity, w: accumulated gust travel
+		float4 WindFieldPreviousAmbient;
+		WindField::Field WindFieldCurrent;
+		WindField::Field WindFieldPrevious;
+		WindField::Field WindFieldTransition;
+		WindField::Field WindFieldPreviousTransition;
+		float4 WindFieldTransitionData;  // x/y: current/previous blend, z: gust advection speed in units/s, w: reserved
+		float4 WindFieldSpringDebug;     // xy: field minimum, z: field size, w: maximum tilt radians
+		std::array<uint32_t, 4> WindFieldActiveCounts;
+		std::array<WindField::TransientWindSource, WindField::kTransientImpulseCapacity> WindFieldTransientImpulses;
+		std::array<WindField::TransientWindSource, WindField::kTransientImpulseCapacity> WindFieldPreviousTransientImpulses;
+	};
+	STATIC_ASSERT_ALIGNAS_16(SharedDataCB);
+	// Each float4 cbuffer field must start on a 16-byte boundary to match the HLSL SharedData
+	// layout — a stray scalar inserted above would silently shift these and corrupt shader reads.
+	static_assert(offsetof(SharedDataCB, VRFoveationData0) % 16 == 0);
+	static_assert(offsetof(SharedDataCB, VRFoveationCenterOffsets) % 16 == 0);
+	static_assert(offsetof(SharedDataCB, HDRData) % 16 == 0);
+	static_assert(offsetof(SharedDataCB, WindFieldTuning) % 16 == 0);
+	static_assert(offsetof(SharedDataCB, WindFieldAmbient) % 16 == 0);
+	static_assert(offsetof(SharedDataCB, WindFieldPreviousAmbient) % 16 == 0);
+	static_assert(offsetof(SharedDataCB, WindFieldCurrent) % 16 == 0);
+	static_assert(offsetof(SharedDataCB, WindFieldPrevious) % 16 == 0);
+	static_assert(offsetof(SharedDataCB, WindFieldTransition) % 16 == 0);
+	static_assert(offsetof(SharedDataCB, WindFieldPreviousTransition) % 16 == 0);
+	static_assert(offsetof(SharedDataCB, WindFieldTransitionData) % 16 == 0);
+	static_assert(offsetof(SharedDataCB, WindFieldSpringDebug) % 16 == 0);
+	static_assert(offsetof(SharedDataCB, WindFieldActiveCounts) % 16 == 0);
+	static_assert(offsetof(SharedDataCB, WindFieldTransientImpulses) % 16 == 0);
+	static_assert(offsetof(SharedDataCB, WindFieldPreviousTransientImpulses) % 16 == 0);
+	static_assert(sizeof(SharedDataCB) <= D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16);
 
 	std::unique_ptr<ConstantBuffer> sharedDataCB;
 	std::unique_ptr<ConstantBuffer> featureDataCB;
@@ -537,32 +781,31 @@ public:
 	PermutationCB permutationDataPrevious{};
 
 	Util::FrameChecker frameChecker;
-	/// Resets the Active Shaders counts once per frame; separate from frameChecker, which only ticks while the performance overlay shows.
 	Util::FrameChecker shaderTrackingFrameChecker;
+	uint frameCount = 0;
+	uint historyResetFrame = UINT_MAX;
 	void RequestHistoryReset() { historyResetFrame = frameCount + 1u; }
 	bool ShouldResetHistory() const { return frameCount == historyResetFrame; }
-
-	uint frameCount = 0;
 	// Frozen for all views/passes in a frame, including reflection rendering.
 	float preExposure = 1.0f;
 	float previousPreExposure = 1.0f;
-	uint preExposureFrame = UINT_MAX;
 	// Thread-safe mirror of frameCount maintained by the render thread.
 	// Off-thread readers (MCP listener, future telemetry) must read this
 	// instead of touching frameCount directly to avoid a data race.
 	std::atomic<uint32_t> frameCountAtomic{ 0 };
 
 	// Skyrim constants
+	float2 screenSize = {};
 	D3D_FEATURE_LEVEL featureLevel;
 
 	TracyD3D11Ctx tracyCtx = nullptr;  // Tracy context
 
 	void ClearDisabledFeatures();
 	bool SetFeatureDisabled(const std::string& featureName, bool isDisabled);
+	/** @brief Clears a saved personal boot choice and uses the resolved preset or default value. */
+	bool ResetFeatureBootPreference(const std::string& featureName);
 	bool IsFeatureDisabled(const std::string& featureName);
 	std::unordered_map<std::string, bool>& GetDisabledFeatures();
-	void SetFeatureFavorite(const std::string& featureName, bool isFavorite);
-	bool IsFeatureFavorite(const std::string& featureName);
 
 	bool useFrameAnnotations = false;
 
@@ -620,7 +863,6 @@ public:
 	}
 
 	std::unordered_map<std::string, bool> disabledFeatures;
-	std::unordered_map<std::string, bool> favoriteFeatures;
 	std::mutex m_mutex;
 
 	inline ~State()
@@ -632,48 +874,35 @@ public:
 	}
 
 private:
-	/// The code's defaults, captured on the first load; the bottom settings layer.
-	nlohmann::json defaultSettings;
-	/// Per feature (keyed by GetName()): defaults with the enabled Baseline packs applied. The user's
-	/// edits are what a feature's settings differ from this by.
-	std::unordered_map<std::string, nlohmann::json> featureBases;
-	/// Per feature: the cached HasEditsUnderBaselines answer.
-	std::unordered_map<std::string, bool> editsUnderBaselines;
-	/// Per feature: the cached HasUserEdits answer.
-	std::unordered_map<std::string, bool> userEdits;
-	/// See GetUserEditsRevision().
+	bool DropPresetEdits(const std::string& packId, Feature* onlyFeature, std::span<const std::string_view> keys = {});
+	std::unordered_map<std::string, bool> baselineOverlapCache;
+	std::uint64_t baselineOverlapCatalogRevision = UINT64_MAX;
+	void MarkSettingsSaved(bool captureApplied = false);
+	/** @brief Serializes core settings while the caller holds m_mutex. */
+	void SaveCoreToJson(json& settings);
+	/** @brief Captures core settings without serializing live feature values. */
+	json CaptureCoreSettings();
+	json BuildSettingsSnapshot(json* live = nullptr);
+	std::unordered_map<Feature*, std::unordered_map<std::string, SettingsStatus>> settingsStatus;
+	SettingsStatus globalSettingsStatus;
+	json savedSettingsSnapshot;
+	void CaptureSavedSettingsFields(const json& document);
+	std::unordered_map<std::string, std::vector<std::string>> savedFeatureFields;
+	bool hasSavedUserSettings = false;
+	bool settingsChanged = false;
 	std::uint64_t userEditsRevision = 0;
-	/// Per feature: the edits SettingsUser.json holds, kept for features that are not loaded so a save
-	/// carries them over untouched.
-	std::unordered_map<std::string, nlohmann::json> userFeatureEdits;
-
-	/** @brief Defaults with the enabled Baseline packs applied, for one feature. */
-	nlohmann::json BuildFeatureBase(Feature* feature);
-	/** @brief The part of a feature's settings that differs from its base: the user's edits. */
-	nlohmann::json DiffFromFeatureBase(const std::string& featureName, const nlohmann::json& current) const;
-	/** @brief Strips a config to user edits; returns them for Save to commit. */
-	std::unordered_map<std::string, nlohmann::json> KeepOnlyUserEdits(nlohmann::json& settings) const;
-
-	/** @brief Writes the sections that are not feature settings; the caller holds m_mutex. */
-	void SaveCoreToJson(nlohmann::json& settings);
-	/** @brief What SaveCoreToJson writes, to tell whether those sections changed. */
-	nlohmann::json CaptureCoreSettings();
-	/** @brief Clears the unsaved state after the user config was written or read. */
-	void MarkSettingsSaved();
-	/** @brief Drops a feature's edits to the settings packData sets, so those show the pack's values.
-	 *  The caller holds a SceneLayerGuard. */
-	void DropEditsUnder(Feature* feature, const nlohmann::json& packData);
-
-	/// GetName() of each feature whose settings differ from the last save or load.
-	std::unordered_set<std::string> changedFeatures;
-	bool coreSettingsChanged = false;
-	/// The core sections as last saved or loaded; partial saves patch it.
-	nlohmann::json savedCore;
-
-	std::optional<TonemapOwner> tonemapOwner;
+	std::unordered_map<std::string, bool> favoriteFeatures;
+	bool SaveFeaturePreference(const json& patch, bool trackInSnapshot = true);
+	json defaultSettingsBaseline;
+	json featureSettingsBases = json::object();
+	json userFeatureEdits = json::object();
+	json userEditsCache;
+	json userBootPreferences = json::object();
+	json baseSettingsInvalidations = json::object();
+	json pendingBaseSettingsResets = json::object();
+	bool featureResourcesReady = false;
 	bool postProcessingFallback = false;
-	inline static SharedDataCB sharedData{};
-	uint historyResetFrame = UINT_MAX;
+	static SharedDataCB sharedData;
 	winrt::com_ptr<ID3DUserDefinedAnnotation> pPerf;
 	std::mutex statsMutex;
 };

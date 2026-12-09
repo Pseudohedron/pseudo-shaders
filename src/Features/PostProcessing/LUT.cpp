@@ -1,13 +1,16 @@
 #include "LUT.h"
 
 #include "Features/PostProcessing.h"
+#include "GpuPass.h"
+#include "PostProcessingUI.h"
 #include "RasterPass.h"
 #include "ShaderCache.h"
 #include "State.h"
 #include "Util.h"
+#include "Utils/StringUtils.h"
 
-#include "CSEditor/SceneManager/CustomSceneControls.h"
 #include "Presets/UnifiedPresetCatalog.h"
+#include "Utils/SettingsControl.h"
 
 #include <DDSTextureLoader.h>
 #include <DirectXTex.h>
@@ -17,6 +20,12 @@
 #include <cctype>
 #include <format>
 #include <imgui_stdlib.h>
+
+namespace
+{
+	constexpr float kLUTInputDragSpeed = 1e-3f;
+	const SettingsControl::SettingIdentity kLutPathSetting{ "PostProcessing", { "LUT", "settings" }, "LutPath" };
+}
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	LUT::Settings,
@@ -28,7 +37,7 @@ namespace
 {
 	std::string GetLowercaseExtension(const std::filesystem::path& path)
 	{
-		return Util::ToLower(path.extension().string());
+		return Util::ToLowerAscii(path.extension().string());
 	}
 
 	/** @brief Load/Clear acting on the feature's own LUT, as the main menu shows it. */
@@ -44,7 +53,7 @@ namespace
 			lut.tempPath = "";
 		}
 		if (loadClicked || clearClicked)
-			CustomSceneControls::RecordLutBaselineEdit(lut);
+			SettingsControl::RecordBaselineEdit(kLutPathSetting, lut.settings.LutPath);
 		if (!lut.errMsg.empty()) {
 			ImGui::SameLine();
 			Util::Text::Error("%s", lut.errMsg.c_str());
@@ -64,7 +73,7 @@ void LUT::DrawSettings()
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::TextUnformatted(T("feature.post_processing.lut.relative_path_starts_from_game_executable_directory_supports", "Relative path starts from game executable directory. Supports dds/bmp/png format."));
 
-	if (!CustomSceneControls::DrawLutSceneControls(*this))
+	if (!SettingsControl::DrawPathControls(kLutPathSetting, tempPath, errMsg, ValidateLutFile))
 		DrawBaseLutControls(*this);
 
 	{
@@ -86,8 +95,8 @@ void LUT::DrawSettings()
 			ImGui::RadioButton(T("feature.post_processing.lut.map_per_channel", "Map Per Channel"), &LutType, 1);
 			ImGui::EndTable();
 		}
-	ImGui::InputFloat3(T("feature.post_processing.lut.input_min", "Input Min"), &settings.InputMin.x);
-	ImGui::InputFloat3(T("feature.post_processing.lut.input_max", "Input Max"), &settings.InputMax.x);
+	PostProcessingUI::RGBFloatDrag3(T("feature.post_processing.lut.input_min", "Input Min"), &settings.InputMin.x, kLUTInputDragSpeed);
+	PostProcessingUI::RGBFloatDrag3(T("feature.post_processing.lut.input_max", "Input Max"), &settings.InputMax.x, kLUTInputDragSpeed);
 }
 
 void LUT::RestoreDefaultSettings()
@@ -109,9 +118,10 @@ void LUT::UpdateTexture()
 	if (settings.LutPath == attemptedPath && UnifiedPresetCatalog::GetSingleton().GetActivePackId() == attemptedPackId)
 		return;
 	try {
-		if (settings.LutPath.empty())
+		if (settings.LutPath.empty()) {
 			Clear();
-		else
+			attemptedPackId = UnifiedPresetCatalog::GetSingleton().GetActivePackId();
+		} else
 			ReadTexture(settings.LutPath);
 	} catch (const std::exception& e) {
 		logger::warn("Failed to load LUT settings: {}", e.what());
@@ -130,7 +140,7 @@ void LUT::SetupResources()
 
 	logger::debug("Creating buffers...");
 	{
-		lutCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<LUTCB>());
+		lutCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<LUTCB>(), "Post Processing LUT CB");
 	}
 
 	CompileRasterShaders();
@@ -139,14 +149,13 @@ void LUT::SetupResources()
 std::string LUT::ValidateLutFile(const std::filesystem::path& resolvedPath)
 {
 	const auto extension = GetLowercaseExtension(resolvedPath);
-	if (extension != ".dds" && extension != ".png" && extension != ".bmp")
-		return I18n::GetSingleton()->Format(
-			"feature.post_processing.lut.invalid_extension",
-			{ { "extension", resolvedPath.extension().string() } },
-			"Invalid extension: {extension}! Only dds/png/bmp are supported.");
+	if (extension != ".dds" && extension != ".png" && extension != ".bmp") {
+		const auto fileExtension = resolvedPath.extension().string();
+		return std::vformat(T("feature.post_processing.lut.invalid_extension", "Invalid extension: {}! Only dds/png/bmp are supported."), std::make_format_args(fileExtension));
+	}
 	std::error_code ec;
 	if (!std::filesystem::exists(resolvedPath, ec))
-		return T("feature.post_processing.lut.file_does_not_exist", "The file does not exist.");
+		return T("feature.post_processing.lut.file_missing", "The file does not exist.");
 	return {};
 }
 
@@ -185,18 +194,16 @@ void LUT::ReadTexture(std::string requestedPath)
 		D3D11_RESOURCE_DIMENSION texType;
 		pRsrc->GetType(&texType);
 		if (texType == D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
-			texLUT2D = eastl::make_unique<Texture2D>(reinterpret_cast<ID3D11Texture2D*>(pRsrc));
+			texLUT2D = eastl::make_unique<Texture2D>(reinterpret_cast<ID3D11Texture2D*>(pRsrc), "Post Processing LUT 2D");
 			texLUT2D->srv.attach(pSrv);
 			LutType = texLUT2D->desc.Height == 1 ? 0 : 2;
 		} else if (texType == D3D11_RESOURCE_DIMENSION_TEXTURE3D) {
-			texLUT3D = eastl::make_unique<Texture3D>(reinterpret_cast<ID3D11Texture3D*>(pRsrc));
+			texLUT3D = eastl::make_unique<Texture3D>(reinterpret_cast<ID3D11Texture3D*>(pRsrc), "Post Processing LUT 3D");
 			texLUT3D->srv.attach(pSrv);
 			LutType = 3;
 		} else {
-			errMsg = I18n::GetSingleton()->Format(
-				"feature.post_processing.lut.invalid_texture_dimension",
-				{ { "dimension", std::string(magic_enum::enum_name(texType)) } },
-				"Invalid texture dimension: {dimension}! Only 2D/3D textures are supported.");
+			const auto dimension = magic_enum::enum_name(texType);
+			errMsg = std::vformat(T("feature.post_processing.lut.invalid_dimension", "Invalid texture dimension: {}! Only 2D/3D textures are supported."), std::make_format_args(dimension));
 			logger::warn("Invalid texture dimension: {}! Only 2D/3D textures are supported.", magic_enum::enum_name(texType));
 			return;
 		}
@@ -225,7 +232,7 @@ void LUT::ReadTexture(std::string requestedPath)
 			return;
 		}
 
-		texLUT2D = eastl::make_unique<Texture2D>(reinterpret_cast<ID3D11Texture2D*>(pRsrc));
+		texLUT2D = eastl::make_unique<Texture2D>(reinterpret_cast<ID3D11Texture2D*>(pRsrc), "Post Processing LUT 2D");
 
 		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
 			.Format = texLUT2D->desc.Format,
@@ -243,19 +250,12 @@ void LUT::ReadTexture(std::string requestedPath)
 void LUT::ClearShaderCache()
 {
 	BumpShaderGeneration();
-	const auto shaderPtrs = std::array{
-		&lutPS
-	};
-
 	{
 		std::lock_guard lock(shaderMutex);
-		for (auto shader : shaderPtrs)
-			if ((*shader)) {
-				(*shader)->Release();
-				shader->detach();
-			}
+		Util::ClearShaders<ID3D11PixelShader>({ lutPS });
 	}
 
+	globals::shaderCache->ClearStandaloneComputeCache(L"PostProcessing/LUT");
 	CompileRasterShaders();
 }
 
@@ -282,7 +282,7 @@ void LUT::Draw(TextureInfo& inout_tex)
 	if (!texOutput)
 		return;
 
-	globals::profiler->BeginPass("PostProcessing::LUT");
+	CS_GPU_PASS("PostProcessing::LUT");
 	auto context = globals::d3d::context;
 
 	float2 res = { (float)texOutput->desc.Width, (float)texOutput->desc.Height };
@@ -290,6 +290,7 @@ void LUT::Draw(TextureInfo& inout_tex)
 
 	LUTCB data = {
 		.InputMin = settings.InputMin,
+		.InputGamut = static_cast<uint>(inout_tex.gamut),
 		.InputMax = settings.InputMax,
 		.LutType = LutType
 	};
@@ -320,5 +321,4 @@ void LUT::Draw(TextureInfo& inout_tex)
 	}
 
 	inout_tex = { texOutput->resource.get(), texOutput->srv.get() };
-	globals::profiler->EndPass();
 }

@@ -7,7 +7,9 @@
 #include "Menu/MenuShortcuts.h"
 #include "Menu/ThemeManager.h"
 #include "Utils/Input.h"
+#include "Utils/RenderTaskQueue.h"
 #include "Utils/Serialize.h"
+#include "Utils/TabLabel.h"
 #include "Utils/UISurface.h"
 #include <algorithm>
 #include <array>
@@ -15,9 +17,12 @@
 #include <cmath>
 #include <cstdint>
 #include <dxgi1_4.h>
+#include <map>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -56,7 +61,7 @@ public:
 	 * ]
 	 *
 	 * SizeScale multiplies the base FontSize for each role.
-	 * Example: FontSize=27, Heading SizeScale=1.05 → 28.35px rendered size
+	 * Example: FontSize=27, Heading SizeScale=1.05 â†’ 28.35px rendered size
 	 *
 	 * Migration from Legacy:
 	 * Old "FontName" field auto-populates Body role on theme load.
@@ -65,7 +70,7 @@ public:
 	enum class FontRole : std::uint8_t
 	{
 		Body = 0,    // Default UI text
-		Title,       // Large title text (e.g., "Community Shaders" header)
+		Title,       // Feature and page titles
 		Heading,     // Section headers (tabs, category labels)
 		Subheading,  // Subsection headers (feature names, separators)
 		Subtext,     // Smaller secondary text (descriptions, about content)
@@ -124,9 +129,10 @@ public:
 	}
 
 	bool initialized = false;
+	bool IsEnabled = false;
 
 	/** @brief Whether the main menu is open. */
-	bool IsOpen() const { return open; }
+	bool IsOpen() const { return IsEnabled; }
 	/** @brief Opens the main menu. */
 	void Open();
 	/** @brief Closes the main menu and saves the State::SELF_SAVING_SETTINGS that changed. */
@@ -135,11 +141,19 @@ public:
 
 	/** @brief Eases openFade toward IsOpen(), or snaps to it when the menu fade setting is off. */
 	void UpdateOpenFade(float deltaTime);
+	/** @brief Whether the main menu draws its authored background and blur. */
+	bool IsBackgroundVisible() const { return backgroundVisible; }
+	/** @brief Whether the current menu draw uses the temporary transparent-background view. */
+	bool IsBackgroundPeekActive() const { return backgroundPeekActive; }
+	/** @brief Toggles temporary game visibility without changing theme or saved settings. */
+	void ToggleBackgroundVisibility() { backgroundVisible = !backgroundVisible; }
 
 	/** @brief Loads menu settings from JSON, including legacy migration */
 	void Load(json& o_json);
 	/** @brief Saves menu settings to JSON */
 	void Save(json& o_json);
+	/** @brief Overlays validated scalar or combo input bindings onto serialized menu defaults. */
+	static void OverlayInputSettings(json& merged, const json& defaults, const json& userSettings);
 
 	/** @brief Loads theme settings from a JSON object */
 	void LoadTheme(json& o_json);
@@ -161,11 +175,119 @@ public:
 	void Init();
 	/** @brief Draws the main settings window with all tabs and feature panels */
 	void DrawSettings();
+	/** @brief Draws menu pages in the editor's sidebar layout without a header or footer. */
+	void DrawEditorSettings(bool resetLayout);
+	/** @brief Draws the embedded menu's actions around its browser mode controls. */
+	void DrawEditorMenuHeader(const std::function<void()>& drawModes);
+
+	/**
+	 * @brief Programmatically set the settings menu visibility (open/close/toggle).
+	 *
+	 * Mirrors the ToggleKey hotkey: honours the first-time-setup guard and clears
+	 * stale ImGui input on open. Touches the ImGui context and the `IsEnabled` flag
+	 * the render thread owns, so it is **render/UI thread only** â€” call it from the
+	 * render loop (as the ToggleKey path does), not the game/main thread. Off-thread
+	 * callers (e.g. devbench) must use RequestVisibility instead.
+	 * @param a_visible Desired visibility.
+	 * @return The resulting visibility (may stay false if first-time setup is pending).
+	 */
+	bool SetVisible(bool a_visible);
+
+	/// Off-thread visibility request, applied on the render thread next frame (see RequestVisibility).
+	enum class VisibilityRequest : int
+	{
+		None = 0,
+		Open,
+		Close,
+		Toggle
+	};
+
+	/**
+	 * @brief Thread-safe entry point for off-thread callers to change menu visibility.
+	 *
+	 * Records an atomic request that the render loop (ProcessInputEventQueue) consumes
+	 * and applies via SetVisible on the render thread â€” so the ImGui access stays on
+	 * the thread that owns the context. Safe to call from any thread (e.g. devbench's
+	 * listener thread); the change takes effect on the next rendered frame. Absolute
+	 * open/close is last-writer-wins; toggles accumulate (count) so rapid sub-frame
+	 * toggles aren't collapsed.
+	 */
+	void RequestVisibility(VisibilityRequest a_request)
+	{
+		if (a_request == VisibilityRequest::Toggle)
+			pendingToggleCount.fetch_add(1, std::memory_order_relaxed);
+		else if (a_request != VisibilityRequest::None)
+			pendingAbsolute.store(a_request, std::memory_order_relaxed);  // Open or Close
+	}
+
+	/** @brief Thread-safe navigation request for off-thread callers (e.g. devbench):
+	 *  SelectFeatureMenu itself is render-thread-only, so this stages the name and
+	 *  ProcessInputEventQueue hands it off next frame. */
+	void RequestFeatureMenu(std::string a_featureName)
+	{
+		std::lock_guard<std::mutex> lock(offThreadFeatureSelectionMutex);
+		offThreadFeatureSelection = std::move(a_featureName);
+	}
+
+	/** @brief Thread-safe request to select a tab by its label (see Util::SelectTabByLabel) once the
+	 *  menu draws it; ProcessInputEventQueue hands it to the render thread. A request that finds no
+	 *  tab within kPendingTabFrames menu frames is dropped with a warning. */
+	void RequestTab(std::string a_label)
+	{
+		std::lock_guard<std::mutex> lock(offThreadTabMutex);
+		offThreadTab = std::move(a_label);
+	}
+
+	/** @brief Returns true and drops the pending tab request when it names @p tabName, for pages that
+	 *  select panels without a tab bar. Render thread only. */
+	bool ConsumeTabRequest(std::string_view tabName)
+	{
+		if (pendingTab.empty() || !Util::TabLabelMatches(tabName, pendingTab))
+			return false;
+		pendingTab.clear();
+		return true;
+	}
+
+	/** @brief Selects a path through nested tabs on the render thread. */
+	void RequestTabs(std::vector<std::string> labels)
+	{
+		pendingTabPath = std::move(labels);
+		pendingTabFramesLeft = kPendingTabFrames;
+	}
+
+	/** @brief Queues sidebar visibility for the render thread without saving settings. */
+	void RequestSidebarVisibility(bool visible)
+	{
+		pendingSidebarVisibility.store(visible ? 1 : 0, std::memory_order_relaxed);
+	}
+
+	/** @brief Queues an owning-thread operation before the next UI frame, including when the menu is hidden. */
+	void RequestRenderTask(std::function<void()> task)
+	{
+		renderTasks.Enqueue(std::move(task));
+	}
+
+	/** @brief Runs a_action when the named persisted hotkey fires, so a feature can own a binding the menu stores. */
+	void BindHotkeyAction(std::string_view a_key, std::function<void()> a_action);
+
+	/** @brief Render-thread state for the sliding navigation sidebar. */
+	struct SidebarState
+	{
+		bool visible = true;
+		float progress = 1.0f;
+		float width = 0.0f;
+		float contentWidth = 0.0f;
+		float availableWidth = 0.0f;
+		float widthRatio = ThemeManager::Constants::AUTOHIDE_PANEL_WIDTH_RATIO;
+		float windowOffset = 0.0f;
+	};
+
+	/** @brief Render-thread animation and expanded-width state for menu navigation. */
+	[[nodiscard]] SidebarState& GetSidebarState(bool editorLayout = false) { return editorLayout ? editorSidebar : sidebar; }
 
 	/** @brief Draws the in-game performance/debug overlay */
 	void DrawOverlay();
 	/** @brief Draws the detached weather details editor window */
-	void DrawWeatherDetailsWindow();
 
 	/** @brief Translates raw Skyrim input events into the internal key event queue */
 	void ProcessInputEvents(RE::InputEvent* const* a_events);
@@ -183,18 +305,24 @@ public:
 	 * this menu when the key is released.
 	 */
 	void ConsumeEscape() { escapeConsumed = true; }
-	/** @brief Drops the main menu's undo history, so reloaded saved settings cannot be undone into stale edits. */
-	void ClearUndoHistory() { undoHistory.Forget(""); }
-	/** @brief Registers a target in the main menu's undo history (Ctrl+Z / Ctrl+Y) for the frame its UI is drawn; call before drawing it. */
-	void WatchUndoTarget(UndoHistory::Target target) { undoHistory.Watch(std::move(target)); }
+	/** @brief Drops menu history after saved settings are reloaded. */
+	void ClearUndoHistory();
+	/** @brief Registers a target with the OS Menu history before drawing its UI. */
+	void WatchUndoTarget(UndoHistory::Target target) { GetUndoHistory().Watch(std::move(target), ImGui::GetFrameCount()); }
+	/** @brief History owned by the standalone or hosted OS Menu. */
+	UndoHistory& GetUndoHistory() { return undoHistory; }
+	/** @brief Read-only history owned by the standalone or hosted OS Menu. */
+	const UndoHistory& GetUndoHistory() const { return undoHistory; }
+	/** @brief Watches feature edits in the OS Menu history. */
+	void WatchFeatureUndo(Feature* feature);
 	/** @brief Queues an undo of the newest change, applied before the next frame draws, as Ctrl+Z does. */
 	void RequestUndo() { pendingUndo = UndoRequest::Undo; }
 	/** @brief Queues a redo of the newest undone change, as Ctrl+Y does. */
 	void RequestRedo() { pendingUndo = UndoRequest::Redo; }
-	/** @brief Whether the main menu's history has a change to undo. */
-	bool CanUndo() const { return undoHistory.CanUndo(); }
-	/** @brief Whether the main menu's history has an undone change to redo. */
-	bool CanRedo() const { return undoHistory.CanRedo(); }
+	/** @brief Whether the OS Menu history has a change to undo. */
+	bool CanUndo() const { return GetUndoHistory().CanUndo(); }
+	/** @brief Whether the OS Menu history has an undone change to redo. */
+	bool CanRedo() const { return GetUndoHistory().CanRedo(); }
 	/**
 	 * @brief Reads and clears the claim made by ConsumeEscape().
 	 * @return True when a widget claimed the Escape press being released.
@@ -223,6 +351,31 @@ public:
 	// Deferred reload systems (public for SettingsTabRenderer access)
 	bool pendingCursorReload = false;
 
+private:
+	// Off-thread visibility requests, consumed on the render thread in
+	// ProcessInputEventQueue (see RequestVisibility). Private so callers go through the
+	// thread-safe API rather than writing these directly. Absolute open/close is
+	// last-writer-wins; toggles accumulate so rapid sub-frame toggles aren't dropped.
+	std::atomic<VisibilityRequest> pendingAbsolute{ VisibilityRequest::None };  // None/Open/Close
+	std::atomic<unsigned int> pendingToggleCount{ 0 };
+	std::atomic<int> pendingSidebarVisibility{ -1 };
+	Util::RenderTaskQueue renderTasks;
+
+	// Off-thread feature-menu selection request (see RequestFeatureMenu), drained into
+	// pendingFeatureSelection on the render thread in ProcessInputEventQueue.
+	std::mutex offThreadFeatureSelectionMutex;
+	std::string offThreadFeatureSelection;
+
+	std::mutex offThreadTabMutex;
+	std::string offThreadTab;
+	std::string pendingTab;
+	std::vector<std::string> pendingTabPath;
+	std::string featureSearch;
+	uint32_t pendingTabFramesLeft = 0;
+	/** @brief Frames a RequestTab keeps looking for its tab: a tab inside another tab only draws once that one is selected. */
+	static constexpr uint32_t kPendingTabFrames = 600;
+
+public:
 	// Display size tracking for cross-session resolution change detection
 	float2 lastDisplaySize{};
 	bool resetLayout = false;
@@ -235,6 +388,7 @@ public:
 	struct Constants
 	{
 		static constexpr std::uint16_t KEY_PRESSED_MASK = 0x8000;
+		static constexpr float VANITY_CAMERA_DELAY_SECONDS = 10000.0f;
 	};
 
 	struct ThemeSettings
@@ -249,7 +403,8 @@ public:
 
 		float FontSize = ThemeManager::Constants::DEFAULT_FONT_SIZE;
 		std::string FontName = "Jost/Jost-Regular.ttf";  // Default font file name (legacy)
-		float GlobalScale = 0.f;                         // exponential
+		// Keep raw runtime check for ctor-time default before globals::ReInit().
+		float GlobalScale = REL::Module::IsVR() ? -0.5f : 0.f;  // exponential
 		std::array<FontRoleSettings, static_cast<size_t>(FontRole::Count)> FontRoles = []() {
 			std::array<FontRoleSettings, static_cast<size_t>(FontRole::Count)> roles{};
 			auto setRole = [&roles](FontRole role, std::string family, std::string style, std::string file, float sizeScale) {
@@ -269,15 +424,15 @@ public:
 			return roles;
 		}();
 
-		bool UseSimplePalette = false;      // DEPRECATED: No longer affects behavior. UI now shows both Simple and Advanced controls.
-		bool ShowActionIcons = true;        // obsolete: still read from JSON so old configs load, but ignored; header icons always show
-		bool UseMonochromeIcons = false;    // whether to use monochrome (white) action icons with text color tinting
+		bool UseSimplePalette = false;    // DEPRECATED: No longer affects behavior. UI now shows both Simple and Advanced controls.
+		bool UseMonochromeIcons = false;  // whether to use monochrome (white) action icons with text color tinting
+		bool ShowActionIcons = true;
 		bool UseMonochromeLogo = false;     // whether to use monochrome CS logo
 		bool ShowFooter = true;             // whether to show the status bar (status, GPU, game version) at the bottom
 		bool CenterHeader = false;          // whether to center the header title and logo
 		float TooltipHoverDelay = 0.5f;     // tooltip hover delay in seconds
 		bool BackgroundBlurEnabled = true;  // enable background blur effect
-		bool MenuFadeEnabled = true;        // fade the menu and its blur in and out when it is toggled
+		bool MenuFadeEnabled = true;        // fade the menu in and out when it is toggled
 		bool UseCustomCursor = true;        // use theme cursor images instead of default ImGui cursors (each bundled theme ships a set)
 		struct CursorImageSettings
 		{
@@ -353,7 +508,7 @@ public:
 		// url: https://github.com/ocornut/imgui/issues/707#issuecomment-1494706165
 		// Entries ordered to match imgui 1.92+ ImGuiCol_ enum (62 entries).
 		// 7 new slots were inserted in the middle of the 1.90 enum; all subsequent
-		// indices shifted — corrected here to prevent colour mismatches.
+		// indices shifted â€” corrected here to prevent colour mismatches.
 		std::array<ImVec4, ImGuiCol_COUNT> FullPalette = {
 			ImVec4(0.9f, 0.9f, 0.9f, 0.9f),      // [0]  Text
 			ImVec4(0.6f, 0.6f, 0.6f, 1.0f),      // [1]  TextDisabled
@@ -459,19 +614,23 @@ public:
 		std::vector<InputCombo> CSEditorToggleKey = { InputCombo::Keyboard(VK_SHIFT), InputCombo::Keyboard(VK_END) };        // CS Editor toggle key
 		std::vector<InputCombo> ScreenshotKey = { InputCombo::Keyboard(VK_SNAPSHOT) };                                       // Screenshot capture key
 		std::vector<InputCombo> Effects11ToggleKey = { InputCombo::Keyboard(VK_SHIFT), InputCombo::Keyboard(VK_MULTIPLY) };  // Effects 11 toggle key
-		std::vector<InputCombo> Effects11EditorKey = { InputCombo::Keyboard(VK_SHIFT), InputCombo::Keyboard(VK_RETURN) };    // Effects 11 editor key
-		bool EnableShaderBlocking = false;                                                                                   // Enable shader blocking hotkeys for debugging
-		bool FirstTimeSetupCompleted = false;                                                                                // Track if first-time setup has been completed
-		bool SkipClearCacheConfirmation = false;                                                                             // Skip confirmation dialog when clearing shader cache
-		bool ShowPerformanceOverlay = false;                                                                                 // Performance overlay window shown
-		bool AutoHideFeatureList = false;                                                                                    // Auto-hide left feature list panel, show on hover
-		float AnimationSpeed = 1.0f;                                                                                         // Menu animation speed multiplier (Util::Anim::Speed clamps it to the supported range)
-		bool ReduceUIAnimations = false;                                                                                     // Snap menu animations (hover fades, slides, expanding search) instead of easing
-		std::uint32_t FeatureListFilter = 0;                                                                                 // Feature list filters (FeatureListFilter bits); read in Load, unknown bits dropped
-		FeatureSortMode FeatureListSort = FeatureSortMode::Category;                                                         // Feature list order in the left menu column
-		bool SkipConstraintWarning = false;                                                                                  // Skip popup when a setting change creates new constraints
-		bool RequireShiftToDock = true;                                                                                      // Require holding Shift to dock windows
-		bool UseResolutionFont = true;                                                                                       // When true, runtime font size scales with screen resolution; when persisted to theme files, FontSize is zeroed for backward compatibility
+		std::vector<InputCombo> Effects11EditorKey = { InputCombo::Keyboard(VK_CONTROL), InputCombo::Keyboard(VK_END) };
+		bool EnableShaderBlocking = false;               // Enable shader blocking hotkeys for debugging
+		bool FirstTimeSetupCompleted = false;            // Track if first-time setup has been completed
+		bool SkipClearCacheConfirmation = false;         // Skip confirmation dialog when clearing shader cache
+		bool ShowPerformanceOverlay = false;             // Performance overlay window shown
+		bool SmartClearShaderCacheDefault = false;       // Plain-click clears only active shaders instead of the full cache; Shift-click inverts
+		bool BackgroundShaderCompilationOnBoot = false;  // Load the menu immediately and compile shaders in the background on boot (same as the Skip Compilation key)
+		bool HideCompilationHUDInVR = false;             // VR immersion: suppress the background-compilation progress HUD (the blocking/foreground compile warning still shows)
+		FeatureSortMode FeatureListSort = FeatureSortMode::Category;
+		bool AutoHideFeatureList = false;    // Auto-hide left feature list panel, show on hover
+		bool SkipConstraintWarning = false;  // Skip popup when a setting change creates new constraints
+		bool RequireShiftToDock = true;      // Require holding Shift to dock windows
+		bool UseResolutionFont = true;       // When true, runtime font size scales with screen resolution; when persisted to theme files, FontSize is zeroed for backward compatibility
+		float AnimationSpeed = 1.0f;         // Menu animation speed multiplier (Util::Anim::Speed clamps it to the supported range)
+		bool ReduceUIAnimations = false;     // Snap menu animations (hover fades, slides, expanding search) instead of easing
+		bool ShowSettingInformation = true;
+		std::uint32_t FeatureListFilter = 0;  // Feature list filters (FeatureListFilter bits); read in Load, unknown bits dropped
 		ThemeSettings Theme;
 		std::string SelectedThemePreset = "";     // Currently selected theme preset (empty = custom/user theme)
 		std::string LastSettingsSection;          // Settings page section shown last (SettingsSectionIds); unknown = first section
@@ -502,18 +661,39 @@ public:
 	const ThemeSettings::FontRoleSettings& GetFontRoleSettings(FontRole role) const { return settings.Theme.FontRoles[static_cast<size_t>(role)]; }
 	/** @brief Gets the loaded ImFont pointer for the given role */
 	ImFont* GetFont(FontRole role) const { return MenuFonts::GetAtlasState().GetFont(static_cast<size_t>(role)); }
-	/** @brief Texture icons loaded by IconLoader (save/load/logo/categories/…). */
+	/** @brief Texture icons loaded by IconLoader (save/load/logo/categories/â€¦). */
 	Util::IconLoader::UIIcons& GetUIIcons() { return Util::IconLoader::GetIcons(); }
 	const Util::IconLoader::UIIcons& GetUIIcons() const { return Util::IconLoader::GetIcons(); }
 
-	/** @brief Queues a feature to be selected in the left panel on the next frame.
-	 *  @param featureName Feature short name, or a built-in page ID from MenuPageIds (FeatureListRenderer.h) such as
-	 *  "Presets". A page's display name still works as a fallback. */
-	void SelectFeatureMenu(const std::string& featureName);
+	/** @brief Queues a feature (by GetShortName()) or built-in page (by canonicalId, e.g.
+	 *  "Performance") to be selected in the left panel on the next frame.
+	 *  @param sectionAnchor Optional: an anchor id a feature's own DrawSettings can
+	 *  check (via pendingSectionAnchor) to scroll to a specific heading once selected,
+	 *  instead of leaving the panel at whatever scroll position it was last left at. */
+	/** @brief Opens Scene Manager in its standalone menu page. */
+	void OpenSceneManager();
+	/** @brief Opens a feature page after closing any editor tool safely. */
+	void OpenFeaturePage(const std::string& featureName);
+	void SelectFeatureMenu(const std::string& featureName, const std::string& sectionAnchor = "");
 
-	/** @brief The menu's keyboard shortcut table; empty until the first frame is drawn. */
+	/** @brief Returns true and clears the pending section anchor if it matches @p anchor;
+	 *  a feature's own DrawSettings calls this to consume a hub subsection link's scroll
+	 *  target (see SelectFeatureMenu) exactly once, without exposing the raw field. */
+	bool ConsumeSectionAnchor(const std::string& anchor)
+	{
+		if (pendingSectionAnchor != anchor)
+			return false;
+		pendingSectionAnchor.clear();
+		return true;
+	}
+
+	/** @brief Active keyboard shortcuts for the main menu. */
 	const std::vector<MenuShortcuts::Shortcut>& GetShortcuts() const { return shortcuts; }
-	static std::unordered_map<std::string, int> categoryCounts;  // Number of features in each feature category
+	/** @brief The page selected in the standalone menu. */
+	std::string_view GetSelectedMenuId() const { return selectedMenuId; }
+
+	/** @brief Session-only show state of overlay windows, set by the overlay toggle. */
+	bool overlayVisible = false;
 
 public:
 	// Move KeyEvent struct here
@@ -563,16 +743,35 @@ public:
 		[[nodiscard]] constexpr bool IsRepeating() const noexcept { return heldDownSecs > 0.0F; }
 		[[nodiscard]] constexpr bool IsDown() const noexcept { return IsPressed() && (heldDownSecs == 0.0F); }
 	};
+	// VR overlay input and cursor helpers
+	void ProcessVROverlayInput();
 
 private:
 	Settings settings;
+	bool backgroundVisible = true;
+
+	struct HotkeyBinding;  ///< Defined in Menu/MenuHotkeys.h.
+	/** @brief Rows in dispatch order: the first row whose binding matches a key wins. */
+	static std::span<const HotkeyBinding> HotkeyBindings();
+	/** @return Whether a built-in or bound action ran. */
+	bool RunHotkeyAction(const HotkeyBinding& a_binding);
+	std::mutex hotkeyHandlersMutex;
+	std::map<std::string, std::function<void()>, std::less<>> hotkeyHandlers;
 
 	std::string cachedIniPath;  // io.IniFilename must point to a string that lives for the duration of the runtime
 
 	// Menu navigation
+	SidebarState sidebar;
+	SidebarState editorSidebar;
+	std::string selectedMenuId = "Home";
+	std::string editorSelectedMenuId = "Home";
+	std::map<std::string, bool> categoryExpansionStates;
 	std::string pendingFeatureSelection;  // Feature to select on next frame
-	int pendingFeatureStep = 0;           // Ctrl+PgUp / Ctrl+PgDn request, applied by the feature list this frame
-	Feature* shownFeature = nullptr;      // Feature whose page the right column drew; read by shortcuts the frame after
+	// Anchor id set alongside pendingFeatureSelection (see SelectFeatureMenu); a
+	// feature's DrawSettings consumes it via ConsumeSectionAnchor to scroll there.
+	std::string pendingSectionAnchor;
+	int pendingFeatureStep = 0;       // Ctrl+PgUp / Ctrl+PgDn request, applied by the feature list this frame
+	Feature* shownFeature = nullptr;  // Feature whose page the right column drew; read by shortcuts the frame after
 
 	// Keyboard shortcuts, built on the first DrawSettings and dispatched once per frame
 	std::vector<MenuShortcuts::Shortcut> shortcuts;
@@ -585,6 +784,7 @@ private:
 		Redo
 	};
 	UndoHistory undoHistory;
+	bool backgroundPeekActive = false;
 	UndoRequest pendingUndo = UndoRequest::None;  // Set by Ctrl+Z / Ctrl+Y, applied at the start of the next DrawSettings
 
 	// Input event handling
@@ -612,15 +812,14 @@ private:
 	float savedVanityCameraDelay = 180.0f;
 
 	/// Changed only through Open() and Close(), so a close always saves.
-	bool open = false;
 
 	Menu() = default;
 
 	/**
 	 * @brief Draws the Settings page.
-	 * @param navOnly Draws only the section list (the left pane while Settings is open) instead of the selected section.
+	 * @param navigation Draws only the section list instead of the selected section.
 	 */
-	void DrawSettingsPage(bool navOnly);
+	void DrawSettingsPage(bool navigation = false);
 	void DrawDisableAtBootSettings();
 	/** @brief Applies a queued undo or redo before anything draws, and reports it with a toast. */
 	void ApplyPendingUndo();

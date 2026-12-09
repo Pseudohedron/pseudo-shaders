@@ -47,7 +47,7 @@ struct PostProcessFeature : public std::enable_shared_from_this<PostProcessFeatu
 	};
 
 	/// Compile callbacks fire on the shader-cache pool while Draw() reads on the
-	/// render thread; guards every compute-shader com_ptr member below.
+	/// render thread; guards every shader com_ptr member below.
 	mutable std::mutex shaderMutex;
 
 	/// Bumped by ClearShaderCache; a compile callback started before the bump
@@ -127,6 +127,13 @@ struct PostProcessFeature : public std::enable_shared_from_this<PostProcessFeatu
 	virtual void ApplyContextualDefaults(json& a_settings) const { (void)a_settings; }
 	virtual void DrawSettings() = 0;
 
+	enum class Gamut : uint
+	{
+		Rec709,
+		ACEScg,
+		Rec2020
+	};
+
 	/**
 	 * @brief A short muted note explaining that Cinematic Camera drives the greyed-out settings below it.
 	 * @param text Note to show; null uses the shared lens-and-focus wording.
@@ -142,6 +149,7 @@ struct PostProcessFeature : public std::enable_shared_from_this<PostProcessFeatu
 	{
 		ID3D11Texture2D* tex = nullptr;
 		ID3D11ShaderResourceView* srv = nullptr;
+		Gamut gamut = Gamut::Rec709;
 	};
 	virtual void Draw(TextureInfo& inout_tex) = 0;  // read from last pass, do the thing, and replace it with output texture
 };

@@ -59,8 +59,9 @@ namespace WidgetDefaults
  * Call before ImGui::Begin(). Uses per-widget-type size tracking so all instances of a
  * widget type share window dimensions. Respects EditorWindow::resetLayout to re-apply defaults on demand.
  * @param widgetType The widget type name used as a key for size tracking.
+ * @param windowName Unique ImGui window title used to preserve its size across UI scale changes.
  */
-void SetupWidgetWindowDefaults(const char* widgetType);
+void SetupWidgetWindowDefaults(const char* widgetType, const char* windowName);
 
 /**
  * @brief Update stored per-widget-type size from the current ImGui window.
@@ -142,6 +143,8 @@ namespace PropertyDrawer
 // ============================================================================
 namespace WidgetFactory
 {
+	/** @brief Returns whether a record window or its child has keyboard focus. */
+	bool IsWidgetFocused(const Widget& widget);
 	/**
 	 * @brief Translate a widget type name to its localized display string.
 	 * @param widgetTypeName The internal widget type name (e.g. "Weather", "ImageSpace").
@@ -179,7 +182,7 @@ namespace WidgetFactory
 	 * @param  widgets    The container to append new widget instances to.
 	 */
 	template <typename WidgetType, typename FormType>
-	void PopulateWidgets(std::vector<std::unique_ptr<Widget>>& widgets)
+	void PopulateWidgets(std::vector<std::unique_ptr<Widget>>& widgets, bool loadSavedSettings = true)
 	{
 		auto dataHandler = RE::TESDataHandler::GetSingleton();
 		if (!dataHandler)
@@ -192,7 +195,8 @@ namespace WidgetFactory
 			if (form) {
 				auto widget = std::make_unique<WidgetType>(form);
 				widget->CacheFormData();
-				widget->Load(false);
+				if (loadSavedSettings)
+					widget->Load(false);
 				widgets.push_back(std::move(widget));
 			}
 		}
@@ -234,6 +238,7 @@ namespace WidgetFactory
 		for (auto& widget : widgets) {
 			if (widget->IsOpen()) {
 				widget->DrawViews();
+				widget->TrackEdits();
 			}
 		}
 	}
@@ -251,8 +256,10 @@ namespace WidgetFactory
 		for (auto& widget : widgets) {
 			if (widget->IsOpen()) {
 				++count;
-				if (ImGui::MenuItem(std::format("{}: {}", TranslateWidgetTypeName(widget->GetWidgetTypeName()), widget->GetEditorID()).c_str()))
-					ImGui::SetWindowFocus(widget->GetWindowTitle().c_str());
+				if (Util::RoundedMenuItem(std::format("{}: {}", TranslateWidgetTypeName(widget->GetWidgetTypeName()), widget->GetEditorID()).c_str())) {
+					widget->SetOpen(true);
+					widget->RequestFocus();
+				}
 			}
 		}
 		return count;
@@ -269,7 +276,7 @@ namespace WidgetFactory
 		if (widgets.empty())
 			return;
 		auto typeName = TranslateWidgetTypeName(widgets[0]->GetWidgetTypeName());
-		if (ImGui::MenuItem(std::vformat(T("cs_editor.close_all_widgets", "Close All {} Widgets"), std::make_format_args(typeName)).c_str())) {
+		if (Util::RoundedMenuItem(std::vformat(T("cs_editor.close_all_widgets", "Close All {} Widgets"), std::make_format_args(typeName)).c_str())) {
 			for (auto& widget : widgets)
 				widget->SetOpen(false);
 		}
@@ -470,19 +477,23 @@ namespace TOD
 
 namespace WeatherUtils
 {
+	/** @brief Tracks the outgoing exterior weather across immediate and gradual transitions. */
+	void ObserveWeather(const RE::Sky* sky);
+	/** @brief Returns the outgoing or most recently observed previous weather. */
+	RE::TESWeather* GetLastWeather(const RE::Sky* sky);
+	/** @brief Clears weather history on a game reset. */
+	void ResetWeatherHistory();
+
+	/** @brief Shared classification color for a weather record, in weather-flag priority order. */
+	ImVec4 GetWeatherTypeColor(const RE::TESWeather* weather);
+	/** @brief Shared display color for one weather classification flag. */
+	ImVec4 GetWeatherFlagColor(RE::TESWeather::WeatherDataFlag flag);
+
 	// Texture path helpers shared by precipitation and cloud layer widgets.
 	namespace TexturePath
 	{
-		inline constexpr std::string_view kTexturePrefix = "textures\\";
 		inline constexpr std::string_view kResourcePrefix = "Textures\\";
 		inline constexpr std::string_view kDdsExtension = ".dds";
-
-		/**
-		 * @brief Normalize a texture path: lowercase and convert forward slashes to backslashes.
-		 * @param path The texture path to normalize.
-		 * @return The normalized path string.
-		 */
-		std::string Normalize(std::string_view path);
 
 		/**
 		 * @brief Check if a normalized path ends with ".dds".
@@ -628,7 +639,7 @@ namespace WeatherUtils
 				ImGui::SetNextItemWidth(width);
 
 			if (ImGui::BeginCombo(label, previewText.c_str())) {
-				if (allowNone && ImGui::Selectable(::T("cs_editor.none_filter", "None"), currentForm == nullptr)) {
+				if (allowNone && Util::RoundedSelectable(::T("cs_editor.none_filter", "None"), currentForm == nullptr)) {
 					currentForm = nullptr;
 					changed = true;
 				}
@@ -638,7 +649,7 @@ namespace WeatherUtils
 					                             std::format("{} (0x{:08X})", editorID, form->GetFormID()) :
 					                             editorID;
 					bool isSelected = (currentForm == form);
-					if (ImGui::Selectable(comboLabel.c_str(), isSelected)) {
+					if (Util::RoundedSelectable(comboLabel.c_str(), isSelected)) {
 						currentForm = form;
 						changed = true;
 					}
@@ -687,3 +698,98 @@ namespace WeatherUtils
 	}
 
 }
+
+template <typename T>
+class DebouncedTracker
+{
+public:
+	static constexpr double DefaultDebounceDelay = 2.0;
+
+	/**
+	 * @brief Record that a tracked value has changed.
+	 * @param key         Unique identifier for the tracked value.
+	 * @param value       The new value.
+	 * @param currentTime Current time in seconds.
+	 * @return True if this is a new interaction session.
+	 */
+	bool OnValueChanged(const std::string& key, const T& value, double currentTime)
+	{
+		pendingValues[key] = value;
+		lastChangeTime[key] = currentTime;
+		return true;
+	}
+
+	/**
+	 * @brief Update active/inactive state for a tracked control. Returns true when an undo snapshot should be pushed.
+	 * @param key           Unique identifier for the tracked value.
+	 * @param isNowActive   Whether the control (e.g. slider) is currently being interacted with.
+	 * @param currentTime   Current time in seconds.
+	 * @param debounceDelay Idle time before resetting the undo session, in seconds.
+	 * @return True if undo state should be pushed (first activation of a new session).
+	 */
+	bool UpdateActiveState(const std::string& key, bool isNowActive, double currentTime, double debounceDelay = DefaultDebounceDelay)
+	{
+		bool isPreviouslyActive = wasActive[key];
+		wasActive[key] = isNowActive;
+
+		// Push undo state only once when slider becomes active
+		if (isNowActive && !isPreviouslyActive && !undoPushedForSession[key]) {
+			undoPushedForSession[key] = true;
+			return true;  // Signal to push undo
+		}
+
+		// Reset undo flag when slider is released and idle
+		if (!isNowActive && undoPushedForSession[key]) {
+			auto it = lastChangeTime.find(key);
+			if (it == lastChangeTime.end() || currentTime - it->second >= debounceDelay) {
+				undoPushedForSession[key] = false;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * @brief Retrieve values that have been idle for the debounce delay and are ready for tracking.
+	 * @param currentTime   Current time in seconds.
+	 * @param debounceDelay Minimum idle time before a value is considered complete.
+	 * @return Vector of (key, value) pairs that have settled.
+	 */
+	std::vector<std::pair<std::string, T>> GetCompletedEntries(double currentTime, double debounceDelay = DefaultDebounceDelay)
+	{
+		std::vector<std::pair<std::string, T>> completed;
+		std::vector<std::string> keysToRemove;
+
+		for (const auto& [key, changeTime] : lastChangeTime) {
+			if (currentTime - changeTime >= debounceDelay) {
+				auto it = pendingValues.find(key);
+				if (it != pendingValues.end()) {
+					completed.emplace_back(key, it->second);
+					keysToRemove.push_back(key);
+				}
+			}
+		}
+
+		for (const auto& key : keysToRemove) {
+			pendingValues.erase(key);
+			lastChangeTime.erase(key);
+		}
+
+		return completed;
+	}
+
+	/** @brief Discard all pending values, timestamps, and session state. */
+	void Clear()
+	{
+		pendingValues.clear();
+		lastChangeTime.clear();
+		wasActive.clear();
+		undoPushedForSession.clear();
+	}
+
+private:
+	std::map<std::string, T> pendingValues;
+	std::map<std::string, double> lastChangeTime;
+	std::map<std::string, bool> wasActive;
+	std::map<std::string, bool> undoPushedForSession;
+};

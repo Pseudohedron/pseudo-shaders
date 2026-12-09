@@ -6,8 +6,6 @@
 #include "Menu/Fonts.h"
 #include "State.h"
 
-#include <cctype>
-
 #define I18N_KEY_PREFIX "feature.terrain_variation."
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
@@ -25,9 +23,7 @@ void TerrainVariation::DrawSettings()
 
 	ImGui::Spacing();
 
-	bool lodTilingFix = settings.enableLODTerrainTilingFix != 0;
-	if (ImGui::Checkbox(T(TKEY("apply_to_lod_terrain"), "Apply to LOD Terrain"), &lodTilingFix)) {
-		settings.enableLODTerrainTilingFix = lodTilingFix ? 1u : 0u;
+	if (Util::CheckboxFlag(T(TKEY("apply_to_lod_terrain"), "Apply to LOD Terrain"), settings.enableLODTerrainTilingFix)) {
 		logger::info("TerrainVariation LOD setting changed to: {}", settings.enableLODTerrainTilingFix != 0);
 	}
 	if (auto _tt = Util::HoverTooltipWrapper()) {
@@ -35,14 +31,12 @@ void TerrainVariation::DrawSettings()
 							  "Applies the tiling fix to LOD terrain objects.\nThis helps reduce the visible tiling effect on distant terrain."));
 	}
 
-	bool meshSupport = settings.enableMeshSupport != 0;
-	if (ImGui::Checkbox(T(TKEY("enable_mesh_support"), "Enable Mesh Support"), &meshSupport)) {
-		settings.enableMeshSupport = meshSupport ? 1u : 0u;
+	if (Util::CheckboxFlag(T(TKEY("enable_mesh_support"), "Enable Mesh Support"), settings.enableMeshSupport)) {
 		logger::info("TerrainVariation mesh support setting changed to: {}", settings.enableMeshSupport != 0);
 	}
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("enable_mesh_support_tooltip"),
-							  "Applies the tiling fix to meshes that share a texture with the landscape surface, such as dirt cliffs, rocks and mountain slabs.\nTree branches, roots, foliage and decals are never affected."));
+							  "Applies terrain variation to meshes whose diffuse texture is referenced by a landscape texture record.\nCopies in landscape folders also qualify when their filenames match a referenced texture.\nOther textures, alpha-tested meshes, decals and materials without texture wrapping are excluded."));
 	}
 }
 
@@ -54,22 +48,11 @@ namespace
 
 	std::string CanonicaliseTexturePath(std::string_view a_path)
 	{
-		std::string canonical(a_path);
-		for (auto& character : canonical) {
-			character = character == '\\' ? '/' : static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
-		}
-
-		if (canonical.starts_with("data/")) {
-			canonical.erase(0, 5);
-		}
-		if (canonical.starts_with("textures/")) {
-			canonical.erase(0, 9);
-		}
-
-		return canonical;
+		auto canonical = Util::NormalizeTexturePath(a_path);
+		canonical.erase(0, Util::kTextureFolder.size() + 1);
+		return Util::ToForwardSlashes(std::move(canonical));
 	}
 
-	// Covers textures/landscape/ and prefixed copies such as textures/pbr/landscape/
 	bool IsInLandscapeDirectory(std::string_view a_canonical)
 	{
 		return a_canonical.starts_with(LandscapeDirectory) || a_canonical.find("/landscape/") != std::string_view::npos;

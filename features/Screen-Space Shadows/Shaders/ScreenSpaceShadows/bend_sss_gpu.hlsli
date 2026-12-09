@@ -22,6 +22,8 @@
 // Common screen space shadow projection code (GPU):
 //--------------------------------------------------------------
 
+#include "Common/FoveatedMask.hlsli"
+
 // The main shadow generation function is WriteScreenSpaceShadow(), it will read a depth texture, and write to a shadow texture
 // This code is setup to target DX12 DXC shader compiler, but has also been tested on PS5 with appropriate API remapping.
 // It can compile to DX11, but requires some modifications (e.g., early-out's use of wave intrinsics is not supported in DX11).
@@ -42,6 +44,7 @@
 // Wherever possible, it is highly recommended to have these values be compile-time constants
 struct DispatchParameters
 {
+	float ContactMaxDistance;
 	// Visual configuration:
 	// These values will require manual tuning.
 	// All shadow computation is performed in non-linear depth space (not in world space), so tuned value choices will depend on scene depth distribution (as determined by the Projection Matrix setup).
@@ -57,6 +60,11 @@ struct DispatchParameters
 						  // Recommended starting value: 2 or 4. Values >= 1 are valid.
 
 	float2 DynamicRes;
+	half FoveatedCenterScale;
+	half FoveatedCenterFeather;
+	half FoveatedCenterHorizontalScale;
+	half2 FoveatedCenterOffset;
+	bool FoveatedEnabled;
 
 	bool IgnoreEdgePixels;  // If an edge is detected, the edge pixel will not contribute to the shadow.
 							// If a very flat surface is being lit and rendered at an grazing angles, the edge detect may incorrectly detect multiple 'edge' pixels along that flat surface.
@@ -89,6 +97,7 @@ struct DispatchParameters
 	// Set sensible starting tuning values
 	void SetDefaults()
 	{
+		ContactMaxDistance = 0.0;
 		SurfaceThickness = 0.005;
 		BilinearThreshold = 0.02;
 		ShadowContrast = 4;
@@ -98,6 +107,11 @@ struct DispatchParameters
 		DebugOutputEdgeMask = false;
 		DebugOutputThreadIndex = false;
 		DebugOutputWaveIndex = false;
+		FoveatedCenterScale = 1.0;
+		FoveatedCenterFeather = 0.0;
+		FoveatedCenterHorizontalScale = 1.0;
+		FoveatedCenterOffset = half2(0.0, 0.0);
+		FoveatedEnabled = false;
 	}
 
 	// Runtime data returned from BuildDispatchList():
@@ -115,7 +129,7 @@ struct DispatchParameters
 
 	// TERRAIN_BLENDING ON  -> bound to TerrainBlending::blendedDepthTexture (R32_FLOAT) — must NOT be unorm.
 	// TERRAIN_BLENDING OFF -> bound to game's kPOST_ZPREPASS_COPY (R24_UNORM_X8_TYPELESS) — unorm.
-#if defined(TERRAIN_BLENDING)
+#if defined(TERRAIN_BLENDING) || defined(REVERSE_Z)
 	Texture2D<float> DepthTexture;  // Depth Buffer Texture (rasterized non-linear depth, R32_FLOAT)
 #else
 	Texture2D<unorm float> DepthTexture;  // Depth Buffer Texture (rasterized non-linear depth, R24_UNORM_X8_TYPELESS)
@@ -212,14 +226,39 @@ static void ComputeWavefrontExtents(DispatchParameters inParameters, int3 inGrou
 	outMajorAxisX = x_axis_major;
 }
 
-// Reads past the DRS render area are off-screen, like reads past the texture
+// Reads past the DRS render area are off-screen, like reads past the texture; inTexelXY is eye-local in VR
 static half SampleDepth(DispatchParameters inParameters, half2 inTexelXY)
 {
+#if defined(RIGHT)
+	inTexelXY.x += 1.0 / inParameters.InvDepthTextureSize.x;
+#endif
 #if USE_HALF_PIXEL_OFFSET
 	inTexelXY += 0.5;
 #endif
 	half2 coord = inTexelXY * inParameters.InvDepthTextureSize * inParameters.DynamicRes;
+#if defined(VR)
+	// VR side-by-side: halve x to map stereo pixel coords to texture UV.
+	coord *= half2(0.5, 1.0);
+
+#	if defined(RIGHT)
+	// Right eye: valid UV range is [0.5*DynRes.x, DynRes.x]
+	bool coord_out_of_eye = coord.x < 0.5 * inParameters.DynamicRes.x || any(coord >= inParameters.DynamicRes);
+#	else
+	// Left eye: valid UV range is [0.0, 0.5*DynRes.x)
+	bool coord_out_of_eye = coord.x >= 0.5 * inParameters.DynamicRes.x || coord.y >= inParameters.DynamicRes.y;
+#	endif
+
+	// Clamp cross-eye depth reads to FarDepthValue so rays near the SBS center
+	// seam see no occluder at the boundary. Shadow weakens by ~1 pixel at the seam but
+	// stays temporally stable across camera movement.
+	half depth = coord_out_of_eye ? inParameters.FarDepthValue : inParameters.DepthTexture.SampleLevel(inParameters.PointBorderSampler, coord, 0);
+
+	// HMD mask: the hidden-area mesh sits at NearDepthValue outside the visible lens area. Remap
+	// to FarDepthValue so mask pixels do not cast false shadows.
+	return lerp(depth, inParameters.FarDepthValue, (float)(depth == inParameters.NearDepthValue));  // Stencil area
+#else
 	return all(coord < inParameters.DynamicRes) ? inParameters.DepthTexture.SampleLevel(inParameters.PointBorderSampler, coord, 0) : inParameters.FarDepthValue;
+#endif
 }
 
 // Number of bilinear sample reads performed per-thread
@@ -254,6 +293,7 @@ void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int
 	int i;
 	bool is_edge = false;
 	bool skip_pixel = false;
+	float foveatedShadowWeight = 1.0;
 
 	static const half kDepthThicknessFloor = 1e-4h;  // Prevents division by zero in depth_scale when depth is at the far clip plane
 
@@ -329,9 +369,35 @@ void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int
 	if (!owns_texel)
 		return;
 
+	int2 write_xy = owned_texel;
+#if defined(VR)
+	// Enforce strict per-eye write bounds to prevent cross-eye seam leakage.
+	int eyeWidth = (int)round(1.0 / inParameters.InvDepthTextureSize.x);
+	if (owned_texel.x < 0 || owned_texel.x >= eyeWidth)
+		return;
+#	if defined(RIGHT)
+	write_xy.x += eyeWidth;
+#	endif
+
+	if (inParameters.FoveatedEnabled) {
+		const float2 eyeUV = saturate(((float2)owned_texel + 0.5) * inParameters.InvDepthTextureSize);
+		foveatedShadowWeight = FoveatedComputeCenterBlendWeight(
+			eyeUV,
+			inParameters.FoveatedCenterScale,
+			inParameters.FoveatedCenterFeather,
+			inParameters.FoveatedCenterHorizontalScale,
+			inParameters.FoveatedCenterOffset);
+		if (foveatedShadowWeight <= 0.0)
+			return;
+	}
+#endif
+
 	half start_depth = SampleDepth(inParameters, owned_texel);
 
 	if (start_depth == 0.0 || start_depth == 1.0)
+		return;
+
+	if (inParameters.ContactMaxDistance > 0.0 && SharedData::GetScreenDepth(start_depth) >= inParameters.ContactMaxDistance)
 		return;
 
 	half depth_thickness_scale = max(abs(inParameters.FarDepthValue - start_depth), kDepthThicknessFloor);
@@ -399,8 +465,11 @@ void WriteScreenSpaceShadow(DispatchParameters inParameters, int3 inGroupID, int
 	// Take the average of 4 samples, this is useful to reduces aliasing noise in the source depth, especially with long shadows.
 	result.x = dot(front_shadow_value, 0.25);
 	result.y = dot(back_shadow_value, 0.25);
+#if defined(VR)
+	result = lerp(1.0, result, foveatedShadowWeight);
+#endif
 
 	// Asking the GPU to write scattered two-channel pixels isn't great,
 	// But thankfully the latency is hidden by all the work we're doing...
-	inParameters.OutputTexture[owned_texel] = result;
+	inParameters.OutputTexture[write_xy] = result;
 }

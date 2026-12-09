@@ -1,31 +1,19 @@
 #include "Features/PhysicalSky.h"
 
+#include "GpuPass.h"
 #include "Util.h"
 
 #include <numbers>
 
 namespace
 {
-	// The engine's SkySound is a sound handle followed by its weather and SNAM data.
-	// AE 1.6.1170 layout; the play entry is resolved for both SE and AE.
-	struct WeatherSound
-	{
-		RE::BSSoundHandle handle;
-		uint32_t padding;
-		RE::TESWeather* weather;
-		uint32_t type;
-		RE::FormID descriptor;
-		uint32_t nextTick, flags;
-	};
-	static_assert(offsetof(WeatherSound, type) == 0x18 && sizeof(WeatherSound) == 0x28);
-
 	struct PlayWeatherSound
 	{
-		static void thunk(WeatherSound* sound, float volume)
+		static void thunk(RE::SkySound* sound, float volume)
 		{
-			if (sound && sound->type == 3 && globals::features::physicalSky.lightning.OwnsWeather()) {
-				if (sound->handle.IsPlaying())
-					sound->handle.Stop();
+			if (sound && sound->type.get() == RE::TESWeather::SoundType::kThunder && globals::features::physicalSky.lightning.OwnsWeather()) {
+				if (sound->sound.IsPlaying())
+					sound->sound.Stop();
 				return;
 			}
 			func(sound, volume);
@@ -103,7 +91,7 @@ void SkyLightning::Cancel()
 	thunder.clear();
 	phase = Phase::Idle;
 	pendingPhase = Phase::Idle;
-	pendingPositionRadius = {};
+	pendingPositionRadius = float4{};
 	pendingFrames = 0;
 	lastPulse = 0;
 	preparedFrames = 0;
@@ -138,10 +126,9 @@ void SkyLightning::SuppressVanilla(RE::Sky* sky) const
 		return;
 	sky->flash = 0.f;
 	if (sky->skySoundList)
-		for (auto* entry : *sky->skySoundList) {
-			auto* sound = reinterpret_cast<WeatherSound*>(entry);
-			if (sound && sound->type == 3 && sound->handle.IsPlaying())
-				sound->handle.Stop();
+		for (auto* sound : *sky->skySoundList) {
+			if (sound && sound->type.get() == RE::TESWeather::SoundType::kThunder && sound->sound.IsPlaying())
+				sound->sound.Stop();
 		}
 }
 
@@ -149,6 +136,7 @@ void SkyLightning::QuerySource(ID3D11ComputeShader* shader)
 {
 	if (!OwnsWeather() || pendingPhase != Phase::Query || !shader)
 		return;
+	CS_GPU_PASS("PhysicalSky::LightningQuery");
 	auto* context = globals::d3d::context;
 	auto* output = candidates->uav.get();
 	context->CSSetUnorderedAccessViews(4, 1, &output, nullptr);
@@ -196,7 +184,7 @@ void SkyLightning::ReadSource(PhysicalSky& sky)
 
 void SkyLightning::PromoteSource(PhysicalSky& sky)
 {
-	source = { pendingPositionRadius.x, pendingPositionRadius.y, pendingPositionRadius.z };
+	source = float3{ pendingPositionRadius.x, pendingPositionRadius.y, pendingPositionRadius.z };
 	radius = pendingPositionRadius.w;
 	sourceHeight = pendingHeight;
 	channelRadius = pendingChannelRadius;
@@ -212,7 +200,7 @@ void SkyLightning::PromoteSource(PhysicalSky& sky)
 	activeLane ^= 1u;
 	preparedFrames = pendingFrames;
 	pendingPhase = Phase::Idle;
-	pendingPositionRadius = {};
+	pendingPositionRadius = float4{};
 	pendingFrames = 0;
 	phase = Phase::Preparing;
 }
@@ -224,7 +212,7 @@ void SkyLightning::BuildChannel(float bottomZ)
 	ground.z = std::max(bottomZ, source.z - sourceHeight * 0.6f * units);
 	if (grounded) {
 		grounded = false;
-		if (auto* tes = RE::TES::GetSingleton()) {
+		if (auto* tes = globals::game::tes) {
 			for (uint32_t attempt = 0; attempt < 8 && !grounded; ++attempt) {
 				ground.x = source.x + (Random() - 0.5f) * radius;
 				ground.y = source.y + (Random() - 0.5f) * radius;
@@ -292,7 +280,7 @@ void SkyLightning::BuildChannel(float bottomZ)
 		previous = position;
 	}
 	const auto center = projectedArea > 0.f ? emitterCenter / projectedArea : source;
-	channelEmitter = { center.x, center.y, center.z, std::sqrt(projectedArea / std::numbers::pi_v<float>) * units };
+	channelEmitter = float4{ center.x, center.y, center.z, std::sqrt(projectedArea / std::numbers::pi_v<float>) * units };
 }
 
 void SkyLightning::StartFlash(const PhysicalSky& physicalSky)
@@ -333,8 +321,10 @@ void SkyLightning::Update(PhysicalSky& physicalSky, const std::string& currentWo
 	// Ownership follows the configured override, not source/shader readiness.
 	// A zero rate or a missing cloud must not bring vanilla lightning back; with volumetric clouds
 	// turned off there is nothing to strike from, so vanilla lightning and thunder stay.
-	const bool overrideWeather = physicalSky.IsActive() && intensity > 0.f && settings.enableVolumetricClouds;
-	available &= overrideWeather && physicalSky.VolumetricCloudsEnabled() && candidates && segments && readback && PlayWeatherSound::func.address() != 0;
+	const bool detourInstalled = PlayWeatherSound::func.address() != 0;
+	// Without the sound detour a discharge would be silent while vanilla lightning is suppressed.
+	const bool overrideWeather = physicalSky.IsActive() && intensity > 0.f && settings.enableVolumetricClouds && detourInstalled;
+	available &= overrideWeather && physicalSky.VolumetricCloudsEnabled() && candidates && segments && readback;
 	if (!available || worldspace != currentWorldspace) {
 		Cancel();
 		channel.clear();
@@ -344,15 +334,15 @@ void SkyLightning::Update(PhysicalSky& physicalSky, const std::string& currentWo
 	}
 	ownsWeather.store(overrideWeather, std::memory_order_relaxed);
 	auto& data = physicalSky.cbData;
-	data.lightningPositionRadius = {};
-	data.lightningEndPosition = {};
-	data.lightningColorIntensity = {};
-	data.lightningChannelEmitter = {};
-	data.lightningPreparationPositionRadius = {};
-	data.lightningPreparationControl = { 0.f, 0.f, static_cast<float>(activeLane), 0.f };
-	data.lightningPhotometry = { settings.lightning.cloudLuminance, settings.lightning.channelLuminance, channelRadius, cloudBase ? 1.f : 0.f };
-	data.lightningPlacement = { pendingDistanceRange.x, pendingDistanceRange.y, static_cast<float>(generation), pendingCloudBase ? 1.f : 0.f };
-	data.lightningControl = { static_cast<float>(generation), 0.f, 0.f, overrideWeather ? 1.f : 0.f };
+	data.lightningPositionRadius = float4{};
+	data.lightningEndPosition = float4{};
+	data.lightningColorIntensity = float4{};
+	data.lightningChannelEmitter = float4{};
+	data.lightningPreparationPositionRadius = float4{};
+	data.lightningPreparationControl = float4{ 0.f, 0.f, static_cast<float>(activeLane), 0.f };
+	data.lightningPhotometry = float4{ settings.lightning.cloudLuminance, settings.lightning.channelLuminance, channelRadius, cloudBase ? 1.f : 0.f };
+	data.lightningPlacement = float4{ pendingDistanceRange.x, pendingDistanceRange.y, static_cast<float>(generation), pendingCloudBase ? 1.f : 0.f };
+	data.lightningControl = float4{ static_cast<float>(generation), 0.f, 0.f, overrideWeather ? 1.f : 0.f };
 	if (!available)
 		return;
 	previousTime = time;
@@ -380,7 +370,7 @@ void SkyLightning::Update(PhysicalSky& physicalSky, const std::string& currentWo
 	const bool automatic = settings.lightning.rate > 0.f;
 	if (!automatic && !replay) {
 		pendingPhase = Phase::Idle;
-		pendingPositionRadius = {};
+		pendingPositionRadius = float4{};
 		pendingFrames = 0;
 	}
 	if (time > previousTime && pendingPhase == Phase::Idle && time >= nextEvent &&
@@ -389,7 +379,7 @@ void SkyLightning::Update(PhysicalSky& physicalSky, const std::string& currentWo
 		const float kind = Random() * 100.f;
 		pendingGrounded = kind < settings.lightning.groundChance;
 		pendingCloudBase = kind < settings.lightning.groundChance + settings.lightning.cloudBaseChance;
-		pendingPositionRadius = { 0.f, 0.f, 0.f, settings.lightning.radius / Util::Units::GAME_UNIT_TO_M };
+		pendingPositionRadius = float4{ 0.f, 0.f, 0.f, settings.lightning.radius / Util::Units::GAME_UNIT_TO_M };
 		pendingChannelRadius = settings.lightning.channelRadius;
 		pendingDistanceRange = settings.lightning.distanceRange / Util::Units::GAME_UNIT_TO_KM;
 		pendingSeed = randomState;
@@ -424,16 +414,16 @@ void SkyLightning::Update(PhysicalSky& physicalSky, const std::string& currentWo
 		}
 	}
 	std::erase_if(thunder, [&](const auto& sound) { return sound.played && time - sound.time > 1.0 && !sound.sound.IsPlaying(); });
-	data.lightningControl = { static_cast<float>(generation), preparedFrames > 0u ? 1.f : 0.f, HasSource() ? static_cast<float>(channel.size()) : 0.f, 1.f };
+	data.lightningControl = float4{ static_cast<float>(generation), preparedFrames > 0u ? 1.f : 0.f, HasSource() ? static_cast<float>(channel.size()) : 0.f, 1.f };
 	const bool preparing = pendingPhase == Phase::Preparing;
 	data.lightningPreparationPositionRadius = preparing ? pendingPositionRadius : float4{};
-	data.lightningPreparationControl = { pendingCloudBase ? 1.f : 0.f, pendingFrames > 0u ? 1.f : 0.f, static_cast<float>(activeLane), preparing ? 1.f : 0.f };
-	data.lightningPhotometry = { settings.lightning.cloudLuminance, settings.lightning.channelLuminance, channelRadius, cloudBase ? 1.f : 0.f };
-	data.lightningPlacement = { pendingDistanceRange.x, pendingDistanceRange.y, static_cast<float>(generation), pendingCloudBase ? 1.f : 0.f };
+	data.lightningPreparationControl = float4{ pendingCloudBase ? 1.f : 0.f, pendingFrames > 0u ? 1.f : 0.f, static_cast<float>(activeLane), preparing ? 1.f : 0.f };
+	data.lightningPhotometry = float4{ settings.lightning.cloudLuminance, settings.lightning.channelLuminance, channelRadius, cloudBase ? 1.f : 0.f };
+	data.lightningPlacement = float4{ pendingDistanceRange.x, pendingDistanceRange.y, static_cast<float>(generation), pendingCloudBase ? 1.f : 0.f };
 	if (HasSource()) {
-		data.lightningPositionRadius = { source.x, source.y, source.z, radius };
-		data.lightningEndPosition = { ground.x, ground.y, ground.z, 0.f };
+		data.lightningPositionRadius = float4{ source.x, source.y, source.z, radius };
+		data.lightningEndPosition = float4{ ground.x, ground.y, ground.z, 0.f };
 		data.lightningChannelEmitter = channelEmitter;
 	}
-	data.lightningColorIntensity = { color.x, color.y, color.z, pulse };
+	data.lightningColorIntensity = float4{ color.x, color.y, color.z, pulse };
 }

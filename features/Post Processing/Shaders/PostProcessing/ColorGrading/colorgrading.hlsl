@@ -1,4 +1,7 @@
+#include "Common/ColorSpaces.hlsli"
+#include "Common/Math.hlsli"
 #include "PostProcessing/ColorGrading/Apply.hlsli"
+#include "PostProcessing/ColorGrading/Include/Highlights.hlsli"
 #include "PostProcessing/fullscreen.hlsli"
 
 Texture2D<float4> TexColor : register(t0);
@@ -17,16 +20,15 @@ namespace LogType
 // https://www.shadertoy.com/view/ss23DD
 float3 LiftGammaGain(float3 rgb, float4 lift, float4 gamma, float4 gain)
 {
-	// This operation only runs on SDR output, irrespective of the scene gamut.
 	const float3 lumaWeights = sRGB_2_XYZ_MAT[1];
 	float4 liftt = 1.0 - pow(max(1.0 - lift, 0.0), log2(gain + 1.0));
 
-	float4 gammat = gamma.rgba - float4(0.0, 0.0, 0.0, dot(gamma.rgb, lumaWeights));
+	float4 gammat = gamma.rgba - float4(0.0, 0.0, 0.0, Color::RGBToLuminance(gamma.rgb, lumaWeights));
 	float4 gammatTemp = 1.0 + 4.0 * abs(gammat);
 	gammat = lerp(gammatTemp, 1.0 / gammatTemp, step(0.0, gammat));
 
 	float3 col = rgb;
-	float luma = dot(col, lumaWeights);
+	float luma = Color::RGBToLuminance(col, lumaWeights);
 
 	col = pow(max(col, 0.0), gammat.rgb);
 	col *= pow(abs(gain.rgb), gammat.rgb);
@@ -36,7 +38,7 @@ float3 LiftGammaGain(float3 rgb, float4 lift, float4 gamma, float4 gain)
 	luma *= pow(abs(gain.a), gammat.a);
 	luma = max(lerp(2.0 * liftt.a, 1.0, luma), 0.0);
 
-	col += luma - dot(col, lumaWeights);
+	col += luma - Color::RGBToLuminance(col, lumaWeights);
 
 	return col;
 }
@@ -76,7 +78,7 @@ float3 ApplyOklchControls(float3 oklab)
 	float lerpFactor = frac(h / (2 * Math::PI) - redHue) * 7;
 	uint leftHue = (uint)floor(lerpFactor);
 	lerpFactor = lerpFactor - leftHue;
-	uint rightHue = (leftHue + 1) % 7;
+	uint rightHue = (leftHue + 1) % 7u;
 	float effect = saturate(c / 0.37);
 
 	// Per-hue hue shift
@@ -101,7 +103,6 @@ float3 ApplyOklchControls(float3 oklab)
 
 float3 OklchAdjustments(float3 val, bool controlsActive)
 {
-	// RgbToOklab/OklabToRgb use linear Rec.709, not the selected working gamut.
 	const float3x3 toXYZ = float3x3(workingToXYZ[0].xyz, workingToXYZ[1].xyz, workingToXYZ[2].xyz);
 	const float3x3 fromXYZ = float3x3(xyzToWorking[0].xyz, xyzToWorking[1].xyz, xyzToWorking[2].xyz);
 	float3 oklab = RgbToOklab(mul(XYZ_2_sRGB_MAT, mul(toXYZ, val)));
@@ -114,17 +115,28 @@ float3 ShadowsMidtonesHighlights(float3 color, float3 shadowsGain, float3 midton
 	float3 shadowsOff, float3 midtonesOff, float3 highlightsOff,
 	float shadowBegin, float shadowEnd, float highlightBegin, float highlightEnd)
 {
-	float luma = dot(color, workingToXYZ[1].xyz);
+	float luma = Color::RGBToLuminance(color, workingToXYZ[1].xyz);
 
 	float shadowWeight = 1.0 - smoothstep(shadowBegin, shadowEnd, luma);
-	float highlightWeight = smoothstep(highlightBegin, highlightEnd, luma);
-	float midtoneWeight = 1.0 - shadowWeight - highlightWeight;
+	float3 graded;
+	[branch] if (any(highlightsGain < midtonesGain) || any(highlightsOff < midtonesOff))
+	{
+		graded = Highlights::Apply(color, luma, midtonesGain, highlightsGain,
+			midtonesOff, highlightsOff, highlightBegin, highlightEnd);
+		graded += shadowWeight * (color * (shadowsGain - midtonesGain) + shadowsOff - midtonesOff);
+	}
+	else
+	{
+		float highlightWeight = smoothstep(highlightBegin, highlightEnd, luma);
+		float midtoneWeight = 1.0 - shadowWeight - highlightWeight;
 
-	// Per-zone gain + offset (industry standard: allows both color scaling and color shift)
-	float3 gain = shadowsGain * shadowWeight + midtonesGain * midtoneWeight + highlightsGain * highlightWeight;
-	float3 offset = shadowsOff * shadowWeight + midtonesOff * midtoneWeight + highlightsOff * highlightWeight;
+		// Per-zone gain + offset (industry standard: allows both color scaling and color shift)
+		float3 gain = shadowsGain * shadowWeight + midtonesGain * midtoneWeight + highlightsGain * highlightWeight;
+		float3 offset = shadowsOff * shadowWeight + midtonesOff * midtoneWeight + highlightsOff * highlightWeight;
+		graded = color * gain + offset;
+	}
 
-	return color * gain + offset;
+	return graded;
 }
 
 float2 IlluminantChromaticity(float temp)
@@ -173,8 +185,6 @@ float3x3 GetWhiteBalanceMatrix(out bool useWhiteBalance)
 	float2 isothermal = PlanckianIsothermal(temp, tint) - srcWhitePlankian;
 	srcWhite += isothermal;
 
-	// The XYZ matrices already adapt the working space to D65. Apply only the
-	// requested illuminant correction here, avoiding a second native-white shift.
 	float2 dstWhite = workingWhitePoint.xy;
 
 	// Skip if source and destination are approximately equal
@@ -240,7 +250,7 @@ float HDRPeakForReferenceWhite(float referenceWhiteNits)
 float3 Reinhard(float3 val)
 {
 	val *= tonemapParams[0].x;
-	float luma = Color::RGBToLuminance(val);
+	float luma = Color::RGBToLuminance(val, sRGB_2_XYZ_MAT[1]);
 	float lumaOut = luma / (1 + luma);
 	val = val / (luma + 1e-10) * lumaOut;
 	val = saturate(val);
@@ -250,7 +260,7 @@ float3 Reinhard(float3 val)
 float3 ReinhardExt(float3 val)
 {
 	val *= tonemapParams[0].x;
-	float luma = Color::RGBToLuminance(val);
+	float luma = Color::RGBToLuminance(val, sRGB_2_XYZ_MAT[1]);
 	float lumaOut = luma * (1 + luma / (tonemapParams[0].y * tonemapParams[0].y)) / (1 + luma);
 	val = val / (luma + 1e-10) * lumaOut;
 	val = saturate(val);
@@ -294,6 +304,8 @@ float3 LottesFilmic(float3 val)
 		  c = (pow(maxHDR, a * d) * pow(midIn, a) * peakOutput - pow(maxHDR, a) * pow(midIn, a * d) * midOut) /
 		      ((pow(maxHDR, a * d) - pow(midIn, a * d)) * midOut * peakOutput);
 
+	if (enableHDR)
+		val = min(val, maxHDR);
 	val = pow(val, a) / (pow(val, a * d) * b + c);
 	val = enableHDR ? clamp(val, 0.0, peakOutput) : saturate(val);
 	return val;
@@ -438,7 +450,7 @@ float3 AgxMinimal(float3 val)
 
 	val = Agx(val);
 	val = ASC_CDL(val, tonemapParams[0].y, tonemapParams[0].z, tonemapParams[0].w);
-	val = Saturation(val, tonemapParams[1].x);
+	val = Saturation(val, tonemapParams[1].x, sRGB_2_XYZ_MAT[1]);
 	val = AgxEotf(val);
 
 	return val;
@@ -528,7 +540,7 @@ float3 KajiyaTonemap(float3 col)
 	float3 desat_col = lerp(col, ycbcr.x, desat);
 
 	float tm_luma = KajiyaCurve(ycbcr.x);
-	float3 tm0 = col * max(tm_luma / max(Color::RGBToLuminance(col), 1e-5), 0);
+	float3 tm0 = col * max(tm_luma / max(Color::RGBToLuminance(col, sRGB_2_XYZ_MAT[1]), 1e-5), 0);
 	float final_mult = 0.97;
 	float3 tm1 = KajiyaCurve(desat_col);
 
@@ -684,9 +696,9 @@ float3 SonySLog3(float3 linearColor, bool inverse)
 			(linearColor.z >= 0.0112500 ? (420.0 + log10((linearColor.z + 0.01) / 0.19) * 261.5) / 1023.0 : (linearColor.z * (171.2102946929 - 95.0) / 0.0112500 + 95.0) / 1023.0));
 	} else {
 		logColor = float3(
-			(linearColor.x > 0.1712102946929 / 1023.0 ? pow(10, (linearColor.x * 1023.0 - 420.0) / 261.5) * 0.19 - 0.01 : (linearColor.x * 1023.0 - 95.0) * 0.0112500 / (171.2102946929 - 95.0)),
-			(linearColor.y > 0.1712102946929 / 1023.0 ? pow(10, (linearColor.y * 1023.0 - 420.0) / 261.5) * 0.19 - 0.01 : (linearColor.y * 1023.0 - 95.0) * 0.0112500 / (171.2102946929 - 95.0)),
-			(linearColor.z > 0.1712102946929 / 1023.0 ? pow(10, (linearColor.z * 1023.0 - 420.0) / 261.5) * 0.19 - 0.01 : (linearColor.z * 1023.0 - 95.0) * 0.0112500 / (171.2102946929 - 95.0)));
+			(linearColor.x > 171.2102946929 / 1023.0 ? pow(10, (linearColor.x * 1023.0 - 420.0) / 261.5) * 0.19 - 0.01 : (linearColor.x * 1023.0 - 95.0) * 0.0112500 / (171.2102946929 - 95.0)),
+			(linearColor.y > 171.2102946929 / 1023.0 ? pow(10, (linearColor.y * 1023.0 - 420.0) / 261.5) * 0.19 - 0.01 : (linearColor.y * 1023.0 - 95.0) * 0.0112500 / (171.2102946929 - 95.0)),
+			(linearColor.z > 171.2102946929 / 1023.0 ? pow(10, (linearColor.z * 1023.0 - 420.0) / 261.5) * 0.19 - 0.01 : (linearColor.z * 1023.0 - 95.0) * 0.0112500 / (171.2102946929 - 95.0)));
 	}
 
 	return logColor;
@@ -729,7 +741,7 @@ namespace NeutralGrading
 
 float3 ColorGrading(float3 color, float3x3 whiteBalance, bool useWhiteBalance, bool oklchControlsActive, uint neutralControls)
 {
-	// Stage 1: Scene RGB (sRGB or ACEScg) → Working color space
+	// Stage 1: Scene RGB → Working color space
 	if (enableColorSpaceTransform) {
 		const float3x3 inputToWorkingMat = float3x3(inputToWorking[0].xyz, inputToWorking[1].xyz, inputToWorking[2].xyz);
 		color = mul(inputToWorkingMat, color);
@@ -830,14 +842,14 @@ ColorGradingVSOutput VSColorGrading(uint vertexID : SV_VertexID)
 	return output;
 }
 
-float4 PSColorGrading(ColorGradingVSOutput input) : SV_Target
+float4 GradePixel(ColorGradingVSOutput input)
 {
-	uint2 DTid = uint2(input.Position.xy);
-	float3 color = TexColor[DTid].xyz;
+	uint2 pixel = (uint2)input.Position.xy;
+	float3 color = abs(TexColor[pixel].xyz);
 	[branch] if (!(input.NeutralControls & NeutralGrading::Input))
 		color = ApplyGameCinematic(color);
-	else color = abs(color);
 
+	// Apply LUT or direct Color Grading
 	if (skipLUT)
 		color = ColorGrading(color, float3x3(input.WhiteBalance0.xyz, input.WhiteBalance1, input.WhiteBalance2), input.WhiteBalance0.w != 0.0,
 			input.OklchControlsActive != 0, input.NeutralControls);
@@ -847,9 +859,30 @@ float4 PSColorGrading(ColorGradingVSOutput input) : SV_Target
 	color = abs(color);
 	[branch] if (!(input.NeutralControls & NeutralGrading::Output))
 		color = pow(color, inOutGamma.w);
+
 	[branch] if (!(input.NeutralControls & NeutralGrading::TintFade))
 		color = ApplyGameTintFade(color);
+
 	return float4(color, 1);
+}
+
+float4 PSColorGrading(ColorGradingVSOutput input) : SV_Target
+{
+	return GradePixel(input);
+}
+
+struct ColorGradingMirrorOutput
+{
+	float4 Primary: SV_Target0;
+	float4 Alternate: SV_Target1;
+};
+
+ColorGradingMirrorOutput PSColorGradingMirror(ColorGradingVSOutput input)
+{
+	ColorGradingMirrorOutput output;
+	output.Primary = GradePixel(input);
+	output.Alternate = output.Primary;
+	return output;
 }
 
 RWTexture3D<float4> RWLUT : register(u0);

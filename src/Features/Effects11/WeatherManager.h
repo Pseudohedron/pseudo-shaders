@@ -26,10 +26,12 @@ public:
 	/// @brief Gets the effective weather ID, checking for location-based overrides first.
 	/// @param actualWeatherID The real weather form ID from the game
 	/// @return Location-mapped weather ID if applicable, otherwise the actual weather ID
+	/// @note Interior cells have no worldspace, so they resolve through the `[00000000]`
+	/// section of _locationweather.ini (ENB's convention for worldspace-less locations),
+	/// keyed the same way as exterior worldspace sections -- see GetEffectiveWeatherID's
+	/// implementation and _locationweather.ini's own documented format.
 	uint32_t GetEffectiveWeatherID(uint32_t actualWeatherID);
 
-	/// @brief Gets the ENB SDK weather index of a weather ID: N for its [WEATHERnnn] section.
-	/// @return 0 when the weather is not listed or EnableMultipleWeathers is off ("weather not captured")
 	uint32_t GetWeatherIndex(uint32_t weatherID) const;
 
 	const std::unordered_map<std::string, WeatherEntry>& GetWeatherEntries() const { return weatherEntries; }
@@ -45,7 +47,4 @@ private:
 
 	// Location weather: worldSpaceID -> (locationID -> fakeWeatherID)
 	std::unordered_map<uint32_t, std::unordered_map<uint32_t, uint32_t>> locationWeatherMap;
-
-	void ParseWeatherIDs(const std::string& weatherIDsStr, std::vector<uint32_t>& weatherIDs);
-	uint32_t ParseHexID(const std::string& hexStr);
 };

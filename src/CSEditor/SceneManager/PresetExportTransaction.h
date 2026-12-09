@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -174,8 +175,29 @@ private:
 			std::error_code ec;
 			for (const auto& entry : std::filesystem::directory_iterator(tempRoot)) {
 				const auto name = Util::PathHelpers::ToUtf8(entry.path().filename());
-				if (name.starts_with(kWorkspacePrefix) && !name.starts_with(ownPrefix) &&
-					!std::filesystem::exists(entry.path() / kRetainedMarker, ec))
+				if (!name.starts_with(kWorkspacePrefix) || name.starts_with(ownPrefix))
+					continue;
+				const auto end = name.find('_', kWorkspacePrefix.size());
+				if (end == std::string::npos)
+					continue;
+				DWORD processId = 0;
+				const auto parsed = std::from_chars(name.data() + kWorkspacePrefix.size(), name.data() + end, processId, 16);
+				if (parsed.ec != std::errc{} || parsed.ptr != name.data() + end || processId == 0)
+					continue;
+				const auto attributes = ::GetFileAttributesW(entry.path().c_str());
+				if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+					continue;
+				if (std::filesystem::exists(entry.path() / kRetainedMarker, ec) || ec)
+					continue;
+				const auto process = ::OpenProcess(SYNCHRONIZE, FALSE, processId);
+				bool exited = false;
+				if (process) {
+					exited = ::WaitForSingleObject(process, 0) == WAIT_OBJECT_0;
+					::CloseHandle(process);
+				} else {
+					exited = ::GetLastError() == ERROR_INVALID_PARAMETER;
+				}
+				if (exited)
 					std::filesystem::remove_all(entry.path(), ec);
 			}
 		} catch (const std::exception& e) {

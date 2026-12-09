@@ -24,6 +24,7 @@ cbuffer ColorCB : register(COLOR_GRADING_CB)
 	float4 asccdl[3];
 	float4 liftgammagain[3];  // lift，gamma，gain
 	float4 inOutGamma;        // .z = input gamma, .w = output gamma
+	float4 inputLuminance;
 	float4 oklchSaturation;
 	float4 oklchColorMixer[7];
 	float4 contrast;
@@ -39,7 +40,7 @@ cbuffer ColorCB : register(COLOR_GRADING_CB)
 	float4 workingToTonemap[3];  // working → tonemapper native space
 	float4 tonemapToOutput[3];   // tonemapper native → output space
 
-	float4 workingToXYZ[3];  // working → XYZ D65 (white balance and Oklab)
+	float4 workingToXYZ[3];  // working → XYZ D65
 	float4 xyzToWorking[3];  // XYZ D65 → working
 
 	float4 workingWhitePoint;  // .xy = D65 reference white of the XYZ matrices
@@ -94,7 +95,7 @@ float3 ApplyGameCinematic(float3 linearColor)
 {
 	// Game cinematic
 	float3 color = pow(abs(linearColor), inOutGamma.z) * cinematic.y;
-	color = Saturation(color, cinematic.x);
+	color = Saturation(color, cinematic.x, inputLuminance.xyz);
 	color = LinearContrast(color, cinematic.z, 0.18);
 	return color;
 }
@@ -102,7 +103,7 @@ float3 ApplyGameCinematic(float3 linearColor)
 float3 ApplyGameTintFade(float3 color)
 {
 	// Game tint/fade colors are Rec.709, while HDR grading output is Rec.2020.
-	float luma = dot(color, enableHDR ? Rec2020_2_XYZ_MAT[1] : sRGB_2_XYZ_MAT[1]);
+	float luma = Color::RGBToLuminance(color, enableHDR ? Rec2020_2_XYZ_MAT[1] : sRGB_2_XYZ_MAT[1]);
 	float3 outputTint = enableHDR ? Color::BT709ToBT2020(tint.xyz) : tint.xyz;
 	color = lerp(color, luma * outputTint, tint.w);
 

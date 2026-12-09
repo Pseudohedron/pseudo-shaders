@@ -1,8 +1,10 @@
-#include "DoF.h"
+﻿#include "DoF.h"
 
-#include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
+#include "Utils/SettingsControl.h"
+#include "Utils/UI.h"
 
 #include "Features/PostProcessing.h"
+#include "GpuPass.h"
 #include "Menu.h"
 #include "ShaderCache.h"
 #include "State.h"
@@ -17,6 +19,27 @@
 namespace
 {
 	constexpr float RaceMenuFocalLengthMM = 18.0f;
+
+	uint ReduceDoFWidth(uint width, bool roundUp = true)
+	{
+		const uint roundOffset = roundUp ? 1u : 0u;
+		if (!globals::game::isVR)
+			return std::max(1u, (width + roundOffset) / 2u);
+
+		assert(width % 2u == 0u);
+		const uint eyeWidth = width / 2u;
+		return 2u * std::max(1u, (eyeWidth + roundOffset) / 2u);
+	}
+
+	uint GetDoFTileWidth(uint halfWidth)
+	{
+		if (!globals::game::isVR)
+			return std::max(1u, (halfWidth + 7u) / 8u);
+
+		assert(halfWidth % 2u == 0u);
+		const uint eyeWidth = halfWidth / 2u;
+		return 2u * std::max(1u, (eyeWidth + 7u) / 8u);
+	}
 }
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
@@ -87,17 +110,17 @@ void DoF::DrawSettings()
 		ImGui::TextUnformatted(T("feature.post_processing.do_f.auto_focus_desc", "Focus on whatever is under the focus point. When off, Manual Focus sets the distance."));
 
 	if (settings.AutoFocus) {
-		const SceneWidgetInterceptor::ProxyScope proxy(&settings.FocusCoord, 1.0f);
+		const SettingsControl::ProxyScope proxy(&settings.FocusCoord, 1.0f);
 		ImGui::SliderFloat2(T("feature.post_processing.do_f.focus_point", "Focus Point"), autoFocusCoord, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::TextUnformatted(T("feature.post_processing.do_f.focus_point_desc", "Screen position auto focus measures, from the top-left (0, 0) to the bottom-right (1, 1)."));
 	}
 	{
-		const SceneWidgetInterceptor::ProxyScope proxy(&settings.ManualFocusPlane, 1.0f);
+		const SettingsControl::ProxyScope proxy(&settings.ManualFocusPlane, 1.0f);
 		ImGui::SliderFloat(T("feature.post_processing.do_f.manual_focus", "Manual Focus"), &manualFocus, 0.1f, 150.0f, "%.2f m");
 	}
 	{
-		const SceneWidgetInterceptor::ProxyScope proxy(&settings.TransitionSpeed, 1.0f);
+		const SettingsControl::ProxyScope proxy(&settings.TransitionSpeed, 1.0f);
 		ImGui::SliderFloat(T("feature.post_processing.do_f.transition_speed", "Transition Speed"), &transitionSpeed, 0.1f, 1.0f, "%.2f");
 	}
 	if (auto _tt = Util::HoverTooltipWrapper())
@@ -121,23 +144,23 @@ void DoF::DrawSettings()
 	ImGui::SeparatorText(T("feature.post_processing.do_f.section_lens", "Lens"));
 	ImGui::BeginDisabled(camActive);
 	{
-		const SceneWidgetInterceptor::ProxyScope proxy(&settings.FocalLength, 1.0f);
+		const SettingsControl::ProxyScope proxy(&settings.FocalLength, 1.0f);
 		ImGui::SliderFloat(T("feature.post_processing.do_f.focal_length", "Focal Length"), &focalLength, 1.0f, 300.0f, "%.1f mm");
 	}
 	{
-		const SceneWidgetInterceptor::ProxyScope proxy(&settings.FNumber, 1.0f);
+		const SettingsControl::ProxyScope proxy(&settings.FNumber, 1.0f);
 		ImGui::SliderFloat(T("feature.post_processing.do_f.f_number", "F-Number"), &fNumber, 1.0f, 22.0f, "f/%.1f");
 	}
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::TextUnformatted(T("feature.post_processing.do_f.f_number_desc", "Lower values open the aperture for a shallower depth of field."));
 	{
-		const SceneWidgetInterceptor::ProxyScope proxy(&settings.SensorWidthMM, 1.0f);
+		const SettingsControl::ProxyScope proxy(&settings.SensorWidthMM, 1.0f);
 		ImGui::SliderFloat(T("feature.post_processing.do_f.sensor_width", "Sensor Width"), &sensorWidth, 1.0f, 100.0f, "%.1f mm", ImGuiSliderFlags_AlwaysClamp);
 	}
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::TextUnformatted(T("feature.post_processing.do_f.sensor_width_desc", "Horizontal sensor extent the focal length and F-number are expressed for. 36 mm matches a full frame camera."));
 	ImGui::EndDisabled();
-	if (!camActive && !SceneWidgetInterceptor::IsArmed()) {
+	if (!camActive && !SettingsControl::IsReplicating()) {
 		settings.FocusCoord.x = autoFocusCoord[0];
 		settings.FocusCoord.y = autoFocusCoord[1];
 		settings.ManualFocusPlane = manualFocus;
@@ -156,7 +179,7 @@ void DoF::DrawSettings()
 	ImGui::SliderFloat(T("feature.post_processing.do_f.max_near_coc_radius", "Max Near Blur Radius"), &settings.MaxNearCoCRadius, 0.001f, 0.1f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::TextUnformatted(T("feature.post_processing.do_f.max_near_coc_radius_desc", "Upper bound of the near field blur disc radius, as a fraction of the screen width."));
-	ImGui::SliderFloat(T("feature.post_processing.do_f.near_far_plane_distance_compenation", "Near-Far Plane Distance Compenation"), &settings.NearFarDistanceCompensation, 1.0f, 5.0f, "%.2f");
+	ImGui::SliderFloat(T("feature.post_processing.do_f.near_far_plane_distance_compensation", "Near-Far Plane Distance Compensation"), &settings.NearFarDistanceCompensation, 1.0f, 5.0f, "%.2f");
 	ImGui::SliderFloat(T("feature.post_processing.do_f.post_blur_smoothing", "Post Blur Smoothing"), &settings.PostBlurSmoothing, 0.0f, 2.0f, "%.2f");
 
 	ImGui::SeparatorText(T("feature.post_processing.do_f.section_bokeh", "Bokeh"));
@@ -168,24 +191,21 @@ void DoF::DrawSettings()
 	if (camActive)
 		bokehMode = 0;
 	ImGui::BeginDisabled(camActive);
-	{
-		const SceneWidgetInterceptor::ProxyScope proxy(&settings.BokehMode, 1.0f);
-		if (ImGui::Combo(T("feature.post_processing.do_f.bokeh_mode", "Bokeh Mode"), &bokehMode, bokehModes, IM_ARRAYSIZE(bokehModes)) && !SceneWidgetInterceptor::IsArmed())
-			settings.BokehMode = bokehMode;
-	}
+	if (Util::ComboAtStorage(T("feature.post_processing.do_f.bokeh_mode", "Bokeh Mode"), &settings.BokehMode, &bokehMode, bokehModes, IM_ARRAYSIZE(bokehModes)) && !SettingsControl::IsReplicating())
+		settings.BokehMode = bokehMode;
 	ImGui::EndDisabled();
 	if (bokehMode == 0) {
 		ImGui::BeginDisabled(camActive);
 		{
-			const SceneWidgetInterceptor::ProxyScope proxy(&settings.BokehBladeCount, 1.0f);
+			const SettingsControl::ProxyScope proxy(&settings.BokehBladeCount, 1.0f);
 			ImGui::SliderInt(T("feature.post_processing.do_f.bokeh_blade_count", "Aperture Blades"), &bladeCount, 4, 16, "%d", ImGuiSliderFlags_AlwaysClamp);
 		}
 		{
-			const SceneWidgetInterceptor::ProxyScope proxy(&settings.BokehBladeRoundness, 1.0f);
+			const SettingsControl::ProxyScope proxy(&settings.BokehBladeRoundness, 1.0f);
 			ImGui::SliderFloat(T("feature.post_processing.do_f.bokeh_blade_roundness", "Blade Roundness"), &bladeRoundness, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		}
 		ImGui::EndDisabled();
-		if (!camActive && !SceneWidgetInterceptor::IsArmed()) {
+		if (!camActive && !SettingsControl::IsReplicating()) {
 			settings.BokehBladeCount = bladeCount;
 			settings.BokehBladeRoundness = bladeRoundness;
 		}
@@ -194,14 +214,15 @@ void DoF::DrawSettings()
 	} else if (owner) {
 		const int shapeCount = owner->bokehResources.GetTotalShapeCount();
 		const int shape = std::clamp(settings.HighlightShape, 1, std::max(shapeCount, 1));
-		if (!SceneWidgetInterceptor::IsArmed())
+		if (!SettingsControl::IsReplicating())
 			settings.HighlightShape = shape;
 		const int selectedShape = shape - 1;
-		ImGui::BeginDisabled(SceneWidgetInterceptor::IsArmed());
-		if (ImGui::BeginCombo(T("feature.post_processing.do_f.highlight_custom_shape", "Custom Aperture Texture"), owner->bokehResources.GetShapeName(selectedShape))) {
+		ImGui::BeginDisabled(SettingsControl::IsReplicating());
+		if (Util::DrawSettingPreview(T("feature.post_processing.do_f.highlight_custom_shape", "Custom Aperture Texture"), ImGuiDataType_S32, &settings.HighlightShape,
+				[&](const char* label) { return ImGui::BeginCombo(label, owner->bokehResources.GetShapeName(selectedShape)); })) {
 			for (int i = 0; i < shapeCount; ++i) {
 				const bool selected = i == selectedShape;
-				if (Util::Selectable(owner->bokehResources.GetShapeName(i), selected))
+				if (Util::RoundedSelectable(owner->bokehResources.GetShapeName(i), selected))
 					settings.HighlightShape = i + 1;
 				if (selected)
 					ImGui::SetItemDefaultFocus();
@@ -214,11 +235,11 @@ void DoF::DrawSettings()
 	}
 	ImGui::BeginDisabled(camActive);
 	{
-		const SceneWidgetInterceptor::ProxyScope proxy(&settings.HighlightShapeRotationAngle, 1.0f);
+		const SettingsControl::ProxyScope proxy(&settings.HighlightShapeRotationAngle, 1.0f);
 		ImGui::SliderFloat(T("feature.post_processing.do_f.highlight_shape_rotation", "Highlight Shape Rotation"), &shapeRotation, 0.0f, 1.0f, "%.2f");
 	}
 	ImGui::EndDisabled();
-	if (!camActive && !SceneWidgetInterceptor::IsArmed())
+	if (!camActive && !SettingsControl::IsReplicating())
 		settings.HighlightShapeRotationAngle = shapeRotation;
 	ImGui::SliderFloat(T("feature.post_processing.do_f.highlight_boost", "Highlight Boost"), &settings.HighlightBoost, 0.0f, 1.0f, "%.2f");
 	ImGui::SliderFloat(T("feature.post_processing.do_f.bokeh_busy_factor", "Bokeh Busy Factor"), &settings.BokehBusyFactor, 0.0f, 1.0f, "%.2f");
@@ -229,8 +250,8 @@ void DoF::DrawSettings()
 	ImGui::SeparatorText(T("feature.post_processing.do_f.section_quality", "Quality"));
 	ImGui::BeginDisabled(camActive);
 	{
-		const SceneWidgetInterceptor::ProxyScope proxy(&settings.UseAdaptiveGather, 1.0f);
-		if (ImGui::Checkbox(T("feature.post_processing.do_f.adaptive_gather", "Adaptive Gather"), &adaptiveGather) && !SceneWidgetInterceptor::IsArmed())
+		const SettingsControl::ProxyScope proxy(&settings.UseAdaptiveGather, 1.0f);
+		if (ImGui::Checkbox(T("feature.post_processing.do_f.adaptive_gather", "Adaptive Gather"), &adaptiveGather) && !SettingsControl::IsReplicating())
 			settings.UseAdaptiveGather = adaptiveGather;
 	}
 	ImGui::EndDisabled();
@@ -241,7 +262,7 @@ void DoF::DrawSettings()
 			T("feature.post_processing.do_f.gather_quality_performance", "Performance (4 rings)"),
 			T("feature.post_processing.do_f.gather_quality_quality", "Quality (5 rings)")
 		};
-		ImGui::Combo(T("feature.post_processing.do_f.gather_quality", "Gather Quality"), &settings.GatherQuality, gatherQuality, IM_ARRAYSIZE(gatherQuality));
+		Util::Combo(T("feature.post_processing.do_f.gather_quality", "Gather Quality"), &settings.GatherQuality, gatherQuality, IM_ARRAYSIZE(gatherQuality));
 	}
 	if (!adaptiveGather)
 		ImGui::SliderFloat(T("feature.post_processing.do_f.blur_quality", "Compatibility Blur Quality"), &settings.BlurQuality, 2.0f, 30.0f, "%.1f");
@@ -249,6 +270,8 @@ void DoF::DrawSettings()
 
 void DoF::DrawDebugSection()
 {
+	const float uiScale = Util::GetUIScale();
+	const float focusPreviewScale = 64.0f * uiScale;
 	{
 		Util::SectionCard card("##DoFFocus", ICON_TI_APERTURE, T("feature.post_processing.do_f.debug_card_focus", "Focus"));
 		Util::DrawDebugValueRows("##DoFFocusRows", {
@@ -259,30 +282,31 @@ void DoF::DrawDebugSection()
 
 	Util::SectionCard card("##DoFBuffers", ICON_TI_EYE, T("feature.post_processing.do_f.debug_card_buffers", "Buffers"));
 	static float debugRescale = .3f;
+	const float debugTextureScale = debugRescale * uiScale;
 	ImGui::SliderFloat(T("feature.post_processing.do_f.view_resize", "View Resize"), &debugRescale, 0.f, 1.f);
 	Util::SettingHint(T("feature.post_processing.do_f.debug_buffers_hint", "Expand a buffer to see it. View Resize scales the previews."), false);
 
-	BUFFER_VIEWER_NODE(texFocus, 64.0f)
-	BUFFER_VIEWER_NODE(texPreFocus, 64.0f)
+	BUFFER_VIEWER_NODE(texFocus, focusPreviewScale)
+	BUFFER_VIEWER_NODE(texPreFocus, focusPreviewScale)
 
-	BUFFER_VIEWER_NODE(texCoC, debugRescale)
-	BUFFER_VIEWER_NODE(texCoCHalf, debugRescale)
-	BUFFER_VIEWER_NODE(texCoCTile, debugRescale)
-	BUFFER_VIEWER_NODE(texCoCTileTmp, debugRescale)
-	BUFFER_VIEWER_NODE(texCoCTileDilated, debugRescale)
-	BUFFER_VIEWER_NODE(texPreBlurred, debugRescale)
-	BUFFER_VIEWER_NODE(texGatherColor[0], debugRescale)
-	BUFFER_VIEWER_NODE(texGatherColor[1], debugRescale)
-	BUFFER_VIEWER_NODE(texGatherColor[2], debugRescale)
-	BUFFER_VIEWER_NODE(texGatherCoC[0], debugRescale)
-	BUFFER_VIEWER_NODE(texGatherCoC[1], debugRescale)
-	BUFFER_VIEWER_NODE(texGatherCoC[2], debugRescale)
-	BUFFER_VIEWER_NODE(texFarBlurred, debugRescale)
-	BUFFER_VIEWER_NODE(texNearBlurred, debugRescale)
+	BUFFER_VIEWER_NODE(texCoC, debugTextureScale)
+	BUFFER_VIEWER_NODE(texCoCHalf, debugTextureScale)
+	BUFFER_VIEWER_NODE(texCoCTile, debugTextureScale)
+	BUFFER_VIEWER_NODE(texCoCTileTmp, debugTextureScale)
+	BUFFER_VIEWER_NODE(texCoCTileDilated, debugTextureScale)
+	BUFFER_VIEWER_NODE(texPreBlurred, debugTextureScale)
+	BUFFER_VIEWER_NODE(texGatherColor[0], debugTextureScale)
+	BUFFER_VIEWER_NODE(texGatherColor[1], debugTextureScale)
+	BUFFER_VIEWER_NODE(texGatherColor[2], debugTextureScale)
+	BUFFER_VIEWER_NODE(texGatherCoC[0], debugTextureScale)
+	BUFFER_VIEWER_NODE(texGatherCoC[1], debugTextureScale)
+	BUFFER_VIEWER_NODE(texGatherCoC[2], debugTextureScale)
+	BUFFER_VIEWER_NODE(texFarBlurred, debugTextureScale)
+	BUFFER_VIEWER_NODE(texNearBlurred, debugTextureScale)
 
-	BUFFER_VIEWER_NODE(texBlurredFiltered, debugRescale)
-	BUFFER_VIEWER_NODE(texPostSmooth, debugRescale)
-	BUFFER_VIEWER_NODE(texPostSmooth2, debugRescale)
+	BUFFER_VIEWER_NODE(texBlurredFiltered, debugTextureScale)
+	BUFFER_VIEWER_NODE(texPostSmooth, debugTextureScale)
+	BUFFER_VIEWER_NODE(texPostSmooth2, debugTextureScale)
 }
 
 void DoF::RestoreDefaultSettings()
@@ -365,10 +389,15 @@ void DoF::UpdateProceduralBokehSamples(int bladeCount, float bladeRoundness, boo
 	cachedBokehBladeRoundness = roundness;
 }
 
+bool DoF::DrawBeforeUpscaling() const
+{
+	// Depth stays at render resolution when the pipeline processes a larger provided scene.
+	return owner && owner->ProcessesProvidedInput();
+}
+
 void DoF::SetupResources()
 {
 	focusFrame = ~0u;
-	auto renderer = globals::game::renderer;
 	auto device = globals::d3d::device;
 
 	logger::debug("Creating buffers...");
@@ -384,10 +413,7 @@ void DoF::SetupResources()
 
 	logger::debug("Creating 2D textures...");
 	{
-		auto gameTexMainCopy = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN_COPY];
-
-		D3D11_TEXTURE2D_DESC texDesc;
-		REX::W32::AsReal(gameTexMainCopy.texture)->GetDesc(&texDesc);
+		auto texDesc = owner->GetPipelineTextureDesc();
 
 		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
 			.Format = texDesc.Format,
@@ -406,7 +432,7 @@ void DoF::SetupResources()
 		texDesc.MiscFlags = 0;
 
 		D3D11_TEXTURE2D_DESC texDescHalf = texDesc;
-		texDescHalf.Width = std::max(1u, texDescHalf.Width / 2u);
+		texDescHalf.Width = ReduceDoFWidth(texDescHalf.Width, false);
 		texDescHalf.Height = std::max(1u, texDescHalf.Height / 2u);
 
 		// Both the near layer and its postfilter destination carry coverage in
@@ -434,7 +460,7 @@ void DoF::SetupResources()
 
 		D3D11_TEXTURE2D_DESC texDescGather = texDescHalf;
 		for (size_t i = 0; i < texGatherColor.size(); ++i) {
-			texDescGather.Width = std::max(1u, (texDescGather.Width + 1u) / 2u);
+			texDescGather.Width = ReduceDoFWidth(texDescGather.Width);
 			texDescGather.Height = std::max(1u, (texDescGather.Height + 1u) / 2u);
 			texGatherColor[i] = eastl::make_unique<Texture2D>(texDescGather, std::format("DoF::GatherColor{}", i + 1).c_str());
 			texGatherColor[i]->CreateSRV(srvDesc);
@@ -456,7 +482,7 @@ void DoF::SetupResources()
 
 		texDescGather = texDescHalf;
 		for (size_t i = 0; i < texGatherCoC.size(); ++i) {
-			texDescGather.Width = std::max(1u, (texDescGather.Width + 1u) / 2u);
+			texDescGather.Width = ReduceDoFWidth(texDescGather.Width);
 			texDescGather.Height = std::max(1u, (texDescGather.Height + 1u) / 2u);
 			texDescGather.Format = DXGI_FORMAT_R16_FLOAT;
 			texGatherCoC[i] = eastl::make_unique<Texture2D>(texDescGather, std::format("DoF::GatherCoC{}", i + 1).c_str());
@@ -469,7 +495,7 @@ void DoF::SetupResources()
 		// typed UAV stores on D3D11 feature level 11_0 hardware.
 		D3D11_TEXTURE2D_DESC texDescTile = texDesc;
 		texDescTile.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-		texDescTile.Width = std::max(1u, (texDesc.Width / 2 + 7) / 8);
+		texDescTile.Width = GetDoFTileWidth(texDescHalf.Width);
 		texDescTile.Height = std::max(1u, (texDesc.Height / 2 + 7) / 8);
 
 		D3D11_SHADER_RESOURCE_VIEW_DESC srvDescTile = srvDesc;
@@ -526,37 +552,15 @@ void DoF::SetupResources()
 void DoF::ClearShaderCache()
 {
 	BumpShaderGeneration();
-	const auto shaderPtrs = std::array{
-		&UpdateFocusCS,
-		&CalculateCoCCS,
-		&CoCTileFlattenCS,
-		&CoCTileDilateHCS,
-		&CoCTileDilateVCS,
-		&DownsampleCS,
-		&DownsampleLegacyCS,
-		&ReduceColorCoCCS,
-		&ReduceColorCS,
-		&FarBlurCS,
-		&NearBlurCS,
-		&FarGatherCS[0],
-		&FarGatherCS[1],
-		&NearGatherCS[0],
-		&NearGatherCS[1],
-		&GatherPostfilterCS,
-		&CombinerCS,
-		&PostSmoothing1CS,
-		&PostSmoothing2AndFocusingCS
-	};
-
 	{
 		std::lock_guard lock(shaderMutex);
-		for (auto shader : shaderPtrs)
-			if ((*shader)) {
-				(*shader)->Release();
-				shader->detach();
-			}
+		Util::ClearShaders<ID3D11ComputeShader>({ UpdateFocusCS, CalculateCoCCS, CoCTileFlattenCS, CoCTileDilateHCS, CoCTileDilateVCS,
+			DownsampleCS, DownsampleLegacyCS, ReduceColorCoCCS, ReduceColorCS, FarBlurCS, NearBlurCS,
+			FarGatherCS[0], FarGatherCS[1], NearGatherCS[0], NearGatherCS[1],
+			GatherPostfilterCS, CombinerCS, PostSmoothing1CS, PostSmoothing2AndFocusingCS });
 	}
 
+	globals::shaderCache->ClearStandaloneComputeCache(L"PostProcessing/DoF");
 	CompileComputeShaders();
 }
 
@@ -587,10 +591,6 @@ void DoF::CompileComputeShaders()
 
 	CompileComputeShadersAsync(L"Data\\Shaders\\PostProcessing\\DoF", shaderInfos);
 }
-
-// Focus target resolution (camera position, reference projection, dialogue and
-// TDM lookup) lives in CinematicCamera::FocusResolver, shared with the
-// Cinematic Camera focus modes. See CinematicCamera.cpp.
 
 bool DoF::EnsurePostSmoothingTargets(const D3D11_TEXTURE2D_DESC& colorDesc)
 {
@@ -628,11 +628,11 @@ void DoF::Draw(TextureInfo& inout_tex)
 	if (!owner)
 		return;
 
-	Settings renderSettings = settings;
-	auto state = globals::state;
+	const Settings renderSettings = settings;
 	auto context = globals::d3d::context;
 	auto renderer = globals::game::renderer;
-	auto* depthSRV = REX::W32::AsReal(renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].depthSRV);
+	auto state = globals::state;
+	auto* depthSRV = Util::AsReal(renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].depthSRV);
 	if (!depthSRV) {
 		return;
 	}
@@ -650,6 +650,7 @@ void DoF::Draw(TextureInfo& inout_tex)
 	int bladeCount = renderSettings.BokehBladeCount;
 	float bladeRoundness = renderSettings.BokehBladeRoundness;
 
+	const bool inRaceMenu = globals::game::ui && globals::game::ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME);
 	const auto* cam = owner ? owner->GetActivePhysicalCameraState() : nullptr;
 	CinematicCamera::FocusResolver* resolver = owner ? &owner->GetCinematicCamera().focusResolver : nullptr;
 	if (cam && resolver) {
@@ -671,8 +672,6 @@ void DoF::Draw(TextureInfo& inout_tex)
 			break;
 		case CinematicCamera::FocusMode::Target:
 			{
-				// Target focus keeps the DoF console-selection preference. Target mode
-				// never swaps the focal length; the unified lens always wins.
 				auto result = resolver->ResolveTarget(renderSettings.consoleSelection, currentRef);
 				if (result.hasTarget) {
 					if (result.projected) {
@@ -688,7 +687,7 @@ void DoF::Draw(TextureInfo& inout_tex)
 			break;
 		}
 		debugFocusPlane = manualFocus;
-	} else if (renderSettings.targetFocus && resolver) {
+	} else if (renderSettings.targetFocus && resolver && !inRaceMenu) {
 		focusLen = 1.0f;
 		nearBlur = 0.0f;
 		float targetFocusDistanceGame = 0;
@@ -698,13 +697,12 @@ void DoF::Draw(TextureInfo& inout_tex)
 		if (!target)
 			return;
 
-		targetFocusDistanceGame = resolver->GetDistanceToReference(target);
+		targetFocusDistanceGame = Util::GetCameraDistanceToReference(target);
 		debugDistance = targetFocusDistanceGame;
 		nearBlur = renderSettings.NearPlaneMaxBlur;
 		focusLen = renderSettings.targetFocusFocalLength;
-		if (resolver->GetReferenceFocusCoord(target, focusCoord)) {
-			// Sample the visible surface at the projected head/object position. This matches the
-			// view-space depth convention used by the CoC pass and avoids focusing behind a face.
+		if (Util::GetReferenceFocusCoord(target, focusCoord)) {
+			// Visible-surface depth avoids focusing behind the target face.
 			autoFocus = true;
 		} else {
 			manualFocus = Util::Units::GameUnitsToMeters(targetFocusDistanceGame) * 0.001f;  // in KM
@@ -713,12 +711,12 @@ void DoF::Draw(TextureInfo& inout_tex)
 	}
 	// RaceMenu always autofocuses the player, regardless of the configured mode.
 	auto* player = globals::game::player;
-	if (resolver && player && globals::game::ui->IsMenuOpen(RE::RaceSexMenu::MENU_NAME)) {
+	if (player && inRaceMenu) {
 		if (!cam)
 			focusLen = RaceMenuFocalLengthMM;
-		autoFocus = resolver->GetReferenceFocusCoord(player, focusCoord);
+		autoFocus = Util::GetReferenceFocusCoord(player, focusCoord);
 		if (!autoFocus) {
-			manualFocus = Util::Units::GameUnitsToMeters(resolver->GetDistanceToReference(player)) * 0.001f;
+			manualFocus = Util::Units::GameUnitsToMeters(Util::GetCameraDistanceToReference(player)) * 0.001f;
 		}
 		debugFocusPlane = manualFocus;
 	}
@@ -737,12 +735,12 @@ void DoF::Draw(TextureInfo& inout_tex)
 		return;
 	needPostSmoothing = needPostSmoothing && EnsurePostSmoothingTargets(texOutput->desc);
 
-	state->BeginPerfEvent("Depth of Field");
+	CS_GPU_PASS("PostProcessing::DoF");
 
-	const uint halfResX = std::max(1u, (uint)res.x / 2);
-	const uint halfResY = std::max(1u, (uint)res.y / 2);
-	const uint tileDimX = std::max(1u, (halfResX + 7) / 8);
-	const uint tileDimY = std::max(1u, (halfResY + 7) / 8);
+	const uint halfResX = texPreBlurred->desc.Width;
+	const uint halfResY = texPreBlurred->desc.Height;
+	const uint tileDimX = texCoCTile->desc.Width;
+	const uint tileDimY = texCoCTile->desc.Height;
 	const size_t gatherQuality = (size_t)std::clamp(renderSettings.GatherQuality, 0, 1);
 	UpdateProceduralBokehSamples(bladeCount, bladeRoundness);
 
@@ -763,7 +761,6 @@ void DoF::Draw(TextureInfo& inout_tex)
 	                                 AllShadersReady({ &DownsampleCS, &ReduceColorCoCCS, &ReduceColorCS,
 										 &FarGatherCS[gatherQuality], &NearGatherCS[gatherQuality] });
 	if (cam && !adaptiveGatherReady) {
-		state->EndPerfEvent();
 		return;
 	}
 	const bool useAdaptiveGather = (cam || renderSettings.UseAdaptiveGather) && adaptiveGatherReady;
@@ -806,7 +803,8 @@ void DoF::Draw(TextureInfo& inout_tex)
 		.BokehBladeCount = (uint)std::clamp(bladeCount, 4, 16),
 		.BokehBladeRoundness = std::clamp(bladeRoundness, 0.0f, 1.0f),
 		.ProceduralBokehAreaScale = proceduralBokehAreaScale,
-		.SensorWidthMM = std::max(sensorWidthMM, 1.0f)
+		.SensorWidthMM = std::isfinite(sensorWidthMM) ? std::max(sensorWidthMM, 1.0f) : 36.0f,
+		.BufferDim = { res.x, res.y, 1.0f / res.x, 1.0f / res.y }
 	};
 	dofCB->Update(dofData);
 
@@ -851,8 +849,7 @@ void DoF::Draw(TextureInfo& inout_tex)
 
 	// Calculate CoC
 	{
-		globals::profiler->BeginPass("PostProcessing::DoF::CoC");
-		state->BeginPerfEvent("Calculate CoC");
+		CS_GPU_PASS("PostProcessing::DoF::CoC");
 		srvs.at(0) = inout_tex.srv;
 		srvs.at(1) = texPreFocus->srv.get();
 		srvs.at(2) = depthSRV;
@@ -863,8 +860,6 @@ void DoF::Draw(TextureInfo& inout_tex)
 
 		context->CSSetShader(CalculateCoCCS.get(), nullptr, 0);
 		context->Dispatch(dispatchWidth, dispatchHeight, 1);
-		state->EndPerfEvent();
-		globals::profiler->EndPass();
 	}
 
 	resetViews();
@@ -872,8 +867,7 @@ void DoF::Draw(TextureInfo& inout_tex)
 	// Half res downsample of colour + CoC (bilateral). Everything the gather kernels read is half res
 	// from here on.
 	{
-		globals::profiler->BeginPass("PostProcessing::DoF::Downsample");
-		state->BeginPerfEvent("Downsample");
+		CS_GPU_PASS("PostProcessing::DoF::Downsample");
 		srvs.at(0) = inout_tex.srv;
 		srvs.at(3) = texCoC->srv.get();
 		uavs.at(0) = texPreBlurred->uav.get();
@@ -886,15 +880,12 @@ void DoF::Draw(TextureInfo& inout_tex)
 		context->Dispatch(dispatchWidthBlur, dispatchHeightBlur, 1);
 
 		resetViews();
-		state->EndPerfEvent();
-		globals::profiler->EndPass();
 	}
 
 	// CoC-aware color pyramid for the fixed gather. Each tap can cover a footprint comparable to
 	// the spacing between samples instead of always reading a single half-resolution texel.
 	if (useAdaptiveGather) {
-		globals::profiler->BeginPass("PostProcessing::DoF::GatherReduce");
-		state->BeginPerfEvent("Gather Reduce");
+		CS_GPU_PASS("PostProcessing::DoF::GatherReduce");
 		for (size_t i = 0; i < texGatherColor.size(); ++i) {
 			auto* sourceColor = i == 0 ? texPreBlurred.get() : texGatherColor[i - 1].get();
 			auto* sourceCoC = i == 0 ? texCoCHalf.get() : texGatherCoC[i - 1].get();
@@ -909,14 +900,11 @@ void DoF::Draw(TextureInfo& inout_tex)
 			context->Dispatch((texGatherColor[i]->desc.Width + 7u) >> 3, (texGatherColor[i]->desc.Height + 7u) >> 3, 1);
 			resetViews();
 		}
-		state->EndPerfEvent();
-		globals::profiler->EndPass();
 	}
 
 	// CoC tile flatten + separable min/max/reach propagation, at 1/16 of full resolution.
 	{
-		globals::profiler->BeginPass("PostProcessing::DoF::CoCTile");
-		state->BeginPerfEvent("CoC Tile");
+		CS_GPU_PASS("PostProcessing::DoF::CoCTile");
 		srvs.at(3) = texCoC->srv.get();
 		uavs.at(3) = texCoCTile->uav.get();
 
@@ -949,39 +937,36 @@ void DoF::Draw(TextureInfo& inout_tex)
 		context->Dispatch(dispatchWidthTile, dispatchHeightTile, 1);
 
 		resetViews();
-		state->EndPerfEvent();
-		globals::profiler->EndPass();
 	}
 
 	// Gather
 	{
-		globals::profiler->BeginPass("PostProcessing::DoF::FarBlur");
-		state->BeginPerfEvent("Far Blur");
-		srvs.at(0) = texPreBlurred->srv.get();
-		srvs.at(9) = texCoCHalf->srv.get();
-		srvs.at(10) = texCoCTile->srv.get();
-		if (useAdaptiveGather) {
-			for (size_t i = 0; i < texGatherColor.size(); ++i) {
-				srvs.at(12 + i) = texGatherColor[i]->srv.get();
-				srvs.at(15 + i) = texGatherCoC[i]->srv.get();
-			}
-			srvs.at(19) = bokehSampleSRV;
-			if (bokehMode == 1)
+		{
+			CS_GPU_PASS("PostProcessing::DoF::FarBlur");
+			srvs.at(0) = texPreBlurred->srv.get();
+			srvs.at(9) = texCoCHalf->srv.get();
+			srvs.at(10) = texCoCTile->srv.get();
+			if (useAdaptiveGather) {
+				for (size_t i = 0; i < texGatherColor.size(); ++i) {
+					srvs.at(12 + i) = texGatherColor[i]->srv.get();
+					srvs.at(15 + i) = texGatherCoC[i]->srv.get();
+				}
+				srvs.at(19) = bokehSampleSRV;
+				if (bokehMode == 1)
+					srvs.at(8) = customShapeSRV;
+			} else if (bokehMode == 1) {
 				srvs.at(8) = customShapeSRV;
-		} else if (bokehMode == 1) {
-			srvs.at(8) = customShapeSRV;
+			}
+			uavs.at(0) = texFarBlurred->uav.get();
+
+			context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
+			context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
+
+			context->CSSetShader(useAdaptiveGather ? FarGatherCS[gatherQuality].get() : FarBlurCS.get(), nullptr, 0);
+			context->Dispatch(dispatchWidthBlur, dispatchHeightBlur, 1);
+
+			resetViews();
 		}
-		uavs.at(0) = texFarBlurred->uav.get();
-
-		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
-		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
-
-		context->CSSetShader(useAdaptiveGather ? FarGatherCS[gatherQuality].get() : FarBlurCS.get(), nullptr, 0);
-		context->Dispatch(dispatchWidthBlur, dispatchHeightBlur, 1);
-
-		resetViews();
-		state->EndPerfEvent();
-		globals::profiler->EndPass();
 
 		srvs.at(0) = texFarBlurred->srv.get();
 		srvs.at(9) = texCoCHalf->srv.get();
@@ -989,20 +974,19 @@ void DoF::Draw(TextureInfo& inout_tex)
 		if (useAdaptiveGather) {
 			// The near layer gathers the already resolved far result, so give it a matching color-only
 			// pyramid while reusing the setup CoC pyramid for footprint selection.
-			globals::profiler->BeginPass("PostProcessing::DoF::GatherReduceNear");
-			state->BeginPerfEvent("Gather Reduce Near");
-			for (size_t i = 0; i < texGatherColor.size(); ++i) {
-				auto* sourceColor = i == 0 ? texFarBlurred.get() : texGatherColor[i - 1].get();
-				srvs.at(0) = sourceColor->srv.get();
-				uavs.at(0) = texGatherColor[i]->uav.get();
-				context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
-				context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
-				context->CSSetShader(ReduceColorCS.get(), nullptr, 0);
-				context->Dispatch((texGatherColor[i]->desc.Width + 7u) >> 3, (texGatherColor[i]->desc.Height + 7u) >> 3, 1);
-				resetViews();
+			{
+				CS_GPU_PASS("PostProcessing::DoF::GatherReduceNear");
+				for (size_t i = 0; i < texGatherColor.size(); ++i) {
+					auto* sourceColor = i == 0 ? texFarBlurred.get() : texGatherColor[i - 1].get();
+					srvs.at(0) = sourceColor->srv.get();
+					uavs.at(0) = texGatherColor[i]->uav.get();
+					context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
+					context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
+					context->CSSetShader(ReduceColorCS.get(), nullptr, 0);
+					context->Dispatch((texGatherColor[i]->desc.Width + 7u) >> 3, (texGatherColor[i]->desc.Height + 7u) >> 3, 1);
+					resetViews();
+				}
 			}
-			state->EndPerfEvent();
-			globals::profiler->EndPass();
 			srvs.at(0) = texFarBlurred->srv.get();
 			srvs.at(9) = texCoCHalf->srv.get();
 			srvs.at(11) = texCoCTileDilated->srv.get();
@@ -1017,27 +1001,25 @@ void DoF::Draw(TextureInfo& inout_tex)
 			srvs.at(8) = customShapeSRV;
 		}
 
-		globals::profiler->BeginPass("PostProcessing::DoF::NearBlur");
-		state->BeginPerfEvent("Near Blur");
-		uavs.at(0) = texNearBlurred->uav.get();
+		{
+			CS_GPU_PASS("PostProcessing::DoF::NearBlur");
+			uavs.at(0) = texNearBlurred->uav.get();
 
-		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
-		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
+			context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
+			context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
 
-		context->CSSetShader(useAdaptiveGather ? NearGatherCS[gatherQuality].get() : NearBlurCS.get(), nullptr, 0);
-		context->Dispatch(dispatchWidthBlur, dispatchHeightBlur, 1);
+			context->CSSetShader(useAdaptiveGather ? NearGatherCS[gatherQuality].get() : NearBlurCS.get(), nullptr, 0);
+			context->Dispatch(dispatchWidthBlur, dispatchHeightBlur, 1);
 
-		resetViews();
-		state->EndPerfEvent();
-		globals::profiler->EndPass();
+			resetViews();
+		}
 	}
 
 	// Component-wise median removes isolated gather noise without rounding off the aperture as the
 	// old tent blur did. Apply it to both convolution layers; setup color is dead after near gather
 	// and serves as the near-layer destination without another allocation.
 	{
-		globals::profiler->BeginPass("PostProcessing::DoF::GatherPostfilter");
-		state->BeginPerfEvent("Gather Postfilter");
+		CS_GPU_PASS("PostProcessing::DoF::GatherPostfilter");
 		srvs.at(0) = texFarBlurred->srv.get();
 		srvs.at(6) = texNearBlurred->srv.get();
 		uavs.at(0) = texBlurredFiltered->uav.get();
@@ -1050,14 +1032,11 @@ void DoF::Draw(TextureInfo& inout_tex)
 		context->Dispatch(dispatchWidthBlur, dispatchHeightBlur, 1);
 
 		resetViews();
-		state->EndPerfEvent();
-		globals::profiler->EndPass();
 	}
 
 	// Combiner
 	{
-		globals::profiler->BeginPass("PostProcessing::DoF::Combiner");
-		state->BeginPerfEvent("Combiner");
+		CS_GPU_PASS("PostProcessing::DoF::Combiner");
 		srvs.at(0) = inout_tex.srv;
 		srvs.at(3) = texCoC->srv.get();
 		srvs.at(5) = texBlurredFiltered->srv.get();
@@ -1071,15 +1050,12 @@ void DoF::Draw(TextureInfo& inout_tex)
 		context->Dispatch(dispatchWidth, dispatchHeight, 1);
 
 		resetViews();
-		state->EndPerfEvent();
-		globals::profiler->EndPass();
 	}
 
 	// Post Smoothing only touches out of focus highlights; when it's disabled the combiner
 	// already wrote straight into the output above, saving two full res passes.
 	if (needPostSmoothing) {
-		globals::profiler->BeginPass("PostProcessing::DoF::PostSmooth");
-		state->BeginPerfEvent("Post Smooth");
+		CS_GPU_PASS("PostProcessing::DoF::PostSmooth");
 		srvs.at(0) = texPostSmooth->srv.get();
 		srvs.at(3) = texCoC->srv.get();
 		uavs.at(0) = texPostSmooth2->uav.get();
@@ -1104,8 +1080,6 @@ void DoF::Draw(TextureInfo& inout_tex)
 		context->Dispatch(dispatchWidth, dispatchHeight, 1);
 
 		resetViews();
-		state->EndPerfEvent();
-		globals::profiler->EndPass();
 	}
 
 	samplers.fill(nullptr);
@@ -1116,5 +1090,4 @@ void DoF::Draw(TextureInfo& inout_tex)
 	context->CSSetShader(nullptr, nullptr, 0);
 
 	inout_tex = { texOutput->resource.get(), texOutput->srv.get() };
-	state->EndPerfEvent();
 }

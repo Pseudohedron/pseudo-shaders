@@ -2,7 +2,7 @@
     "DisplayName": "High Contrast",
     "Description": "Black and white with bright accents, outlined controls and larger, heavier text for readability",
     "Version": "1.1.0",
-    "Author": "Community Shaders Team",
+    "Author": "Open Shaders Team",
     "Theme": {
         "FontSize": 0.0,
         "FontName": "IBMPlexSans/IBMPlexSans-Regular.ttf",
@@ -75,7 +75,7 @@
             "ThumbActive": 0.8
         },
         "Style": {
-            "WindowBorderSize": 0.0,
+            "WindowBorderSize": 1.0,
             "ChildBorderSize": 0.0,
             "FrameBorderSize": 1.0,
             "WindowPadding": [10.0, 10.0],

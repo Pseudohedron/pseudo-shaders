@@ -6,14 +6,25 @@
 #include "I18n/I18n.h"
 #include "Utils/RestartSettings.h"
 
+#include <cstring>
 #include <span>
 #include <string_view>
+#include <vector>
 #ifdef TRACY_ENABLE
 #	include <Tracy/Tracy.hpp>
 #	include <Tracy/TracyD3D11.hpp>
 #endif
 
-struct SharedLighting;
+struct ID3D11ShaderResourceView;
+struct ID3D11Texture2D;
+struct ImVec4;
+class PresetProvider;
+
+namespace globals
+{
+	struct FrameBuffer;
+	struct FrameBufferVR;
+}
 
 struct Feature
 {
@@ -45,6 +56,31 @@ struct Feature
 	virtual const void* GetSettingsBlob() const { return nullptr; }
 	virtual size_t GetSettingsBlobSize() const { return 0; }
 
+	// True if any restart-gated setting's live value differs from the
+	// boot-latched value. Drives the green "RestartNeeded" tint in the
+	// feature list and the `pending` flag in MCP's `list` response.
+	// Virtual so a feature with a non-settings restart trigger (e.g.
+	// Upscaling's live HMD-size drift) can OR in its own condition.
+	virtual bool HasAnyPendingRestart() const
+	{
+		const auto fields = GetRestartRequiredFields();
+		if (fields.empty())
+			return false;
+		const auto* live = reinterpret_cast<const unsigned char*>(GetSettingsBlob());
+		const size_t liveSize = GetSettingsBlobSize();
+		if (!live || liveSize == 0)
+			return false;
+		for (const auto& field : fields) {
+			if (!field.jsonKey || field.size == 0)
+				continue;
+			if (field.offset + field.size > liveSize)
+				continue;
+			const void* boot = GetBootValue(field.jsonKey);
+			if (boot && std::memcmp(boot, live + field.offset, field.size) != 0)
+				return true;
+		}
+		return false;
+	}
 	// Nexus Mods base URL for Skyrim Special Edition
 	static constexpr std::string_view NEXUS_BASE_URL = "https://www.nexusmods.com/skyrimspecialedition/mods/";
 	bool loaded = false;
@@ -53,17 +89,30 @@ struct Feature
 	bool installed = false;
 	std::string version;
 	std::string failedLoadedMessage;
+	/// Why a conflicting mod keeps this feature off, empty when none does; see DisableForConflict().
+	std::string conflictMessage;
 
 	virtual std::string GetName() = 0;
 	virtual std::string GetShortName() = 0;
 	virtual std::string GetDisplayName() { return GetName(); }
+	/** @brief Returns the localized feature category for presentation. */
+	std::string GetDisplayCategory() const;
 	virtual std::string GetFeatureModLink() { return ""; }
 	virtual std::string_view GetShaderDefineName() { return ""; }
 
 	/** @brief Gets additional shader define key-value pairs for this feature. */
 	virtual std::vector<std::pair<std::string_view, std::string_view>> GetShaderDefineOptions() { return {}; }
-	// Names and values must outlive queued compilations; explicit caller defines take precedence.
-	virtual std::vector<std::pair<std::string_view, std::string_view>> GetCommonShaderDefines() { return {}; }
+
+	/**
+	 * @brief Descriptor bit that selects this feature's compiled Lighting variant, or 0 when it has none.
+	 *
+	 * The bit is masked out of the descriptor before the engine builds its define set, so it must not
+	 * collide with an engine, upstream or technique bit (see src/LightingBudget.h).
+	 */
+	virtual uint32_t GetLightingVariantFlag() const { return 0; }
+
+	/** @brief Preprocessor define compiled into the Lighting variant selected by GetLightingVariantFlag(). */
+	virtual std::string_view GetLightingVariantDefine() const { return {}; }
 
 protected:
 	/** @brief Builds a full Nexus Mods URL from a numeric mod ID. */
@@ -78,6 +127,12 @@ protected:
 
 public:
 	virtual bool HasShaderDefine(RE::BSShader::Type) { return false; }
+	/**
+	 * Whether the feature supports VR.
+	 *
+	 * \return true if VR supported; else false
+	 */
+	virtual bool SupportsVR() { return false; }
 
 	/**
 	 * @brief Whether the feature is a CORE feature.
@@ -137,23 +192,47 @@ public:
 	bool IsHiddenUnreleased() const { return !installed && IsUnreleased(); }
 
 	/**
-	 * Whether the feature is disabled at boot by default (before any user override).
-	 * Only pre-release CORE features start disabled, since they ship with the base mod
-	 * without the user asking for them. A pre-release addon is installed deliberately,
-	 * so it starts enabled. Users can flip either via the "Disable at Boot" menu.
+	 * Localized stage marker shown after the feature name ("[ALPHA]", "[BETA]"),
+	 * empty for release features. Takes the stage so callers that already resolved
+	 * it (see GetReleaseStage) avoid a redundant lookup.
 	 */
-	virtual bool IsDisabledByDefault() const { return IsCore() && GetReleaseStage() != ReleaseStage::Release; }
+	static std::string GetReleaseStageTag(ReleaseStage stage);
+	/** @brief Returns the active theme's color for a pre-release stage. */
+	static ImVec4 GetReleaseStageColor(ReleaseStage stage);
 
-	/** @brief Whether the feature can never be disabled at boot, e.g. infrastructure other features rely on. */
+	/**
+	 * Whether the feature is disabled at boot by default (before any user override).
+	 * Alpha and Beta features without EnableAtBoot start disabled on first install; users can still enable
+	 * them via the "Disable at Boot" menu.
+	 */
+	virtual bool IsDisabledByDefault() const { return FeatureVersions::FEATURE_DEFAULT_DISABLED_NAMES.contains(const_cast<Feature*>(this)->GetShortName()); }
 	virtual bool IsAlwaysEnabled() const { return false; }
-
-	/** @brief Whether the feature persists through the shared settings JSON rather than its own store. */
 	virtual bool UsesMainSettings() const { return true; }
+	/** @brief Whether personal settings are persisted independently of portable settings eligibility. */
+	virtual bool HasPersonalSettings() const { return UsesMainSettings(); }
+	/** @brief Returns this feature's optional preset payload integration. */
+	virtual PresetProvider* GetPresetProvider() { return nullptr; }
+	virtual bool HasRestoreDefaults() const { return true; }
 
 	/**
 	 * Whether the feature will show up in the GUI menu
 	 */
 	virtual bool IsInMenu() const { return true; }
+	/** @brief Returns a localized runtime availability reason, or null when available. */
+	virtual const char* GetUnavailableMessage() const { return nullptr; }
+	/** @brief Returns a localized reason while this feature owns another feature's settings. */
+	virtual const char* GetSettingsLockReason(std::string_view) const { return nullptr; }
+	/** @brief A loaded feature's hold on another feature's settings; empty when nothing owns them. */
+	struct SettingsLock
+	{
+		Feature* owner = nullptr;
+		const char* reason = nullptr;
+		explicit operator bool() const { return reason != nullptr; }
+	};
+	/** @brief Finds the active provider that owns the target feature's settings, with its reason. */
+	static SettingsLock FindSettingsLock(std::string_view featureShortName);
+	/** @brief The reason from FindSettingsLock, or null. */
+	static const char* FindSettingsLockReason(std::string_view featureShortName) { return FindSettingsLock(featureShortName).reason; }
 
 	/**
 	 * @brief Whether the feature gets its own entry in the menu's feature list.
@@ -174,16 +253,115 @@ public:
 	 */
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() { return {}; }
 
+	/** @brief Applies feature-owned render-target configuration before engine allocation. */
+	virtual void PreCreateRenderTargets() {}
+
 	/** @brief Allocates GPU resources (textures, buffers) needed by this feature. */
 	virtual void SetupResources() {}
-	// All loaded features have finished allocating resources.
+	/** @brief Finalizes resources after all features and the shared renderer are initialized. */
 	virtual void PostSetupResources() {}
-	virtual void ModifySharedLighting(SharedLighting&) {}
+
+	/**
+	 * @brief Adjusts the engine's newly created render targets in place.
+	 *
+	 * Runs before any feature's SetupResources, so a feature that replaces an engine target's
+	 * views here never leaves another feature holding a released view.
+	 */
+	virtual void OnRenderTargetsCreated() {}
 
 	/** @brief Releases and recreates transient state (e.g. on resolution change). */
 	virtual void Reset() {}
 
+	/** @brief Releases runtime overrides on the main thread before loaded changes from true to false; default no-op. */
+	virtual void OnRuntimeDisabled() {}
+
+	/**
+	 * @brief Render-thread scene-transition reset (driven by LoadingMenu open/close).
+	 *
+	 * Dispatched by DrainSceneTransitions() on the render thread, so a feature can clear caches
+	 * its menu or Prepass iterates without racing the main-thread LoadingMenu event. Prefer this
+	 * over a direct MenuOpenCloseEvent sink whenever the reset touches render-thread-iterated state.
+	 * @param opening true when the LoadingMenu is opening (old cell teardown), false when closing.
+	 */
+	virtual void OnSceneTransitionReset(bool /*opening*/) {}
+	// Main-thread loading notification; publish immutable data only.
+	virtual void OnLoadingMenuEvent(bool /*opening*/) {}
+	virtual bool WantsLoadingMenuEvent() const { return false; }
 	virtual void DrawSettings() {}
+
+	/**
+	 * @brief Renders this feature's VR performance-relevant controls into the central
+	 * Performance panel. Default empty: features without VR perf knobs contribute
+	 * nothing (fail-safe: no registry to keep in sync). Overrides should render the
+	 * SAME controls (bound to the same settings) they show in their own panel, so the
+	 * hub and the feature panel are two views of one state. The hub draws the section
+	 * header (with a jump link to the feature's panel); overrides render controls only.
+	 */
+	virtual void DrawPerformanceSettings() {}
+
+	/** @brief Feature-specific preset controls (e.g. LightLimitFix's own
+	 *  Quality/Balanced/Performance shadow-impact-cull buttons) drawn directly
+	 *  under the hub's section header, outside the collapsed Advanced tree.
+	 *  Default empty: most features rely solely on the hub's global 3-profile
+	 *  buttons and have nothing to add here. Raw sliders/knobs belong in
+	 *  DrawPerformanceSettings instead, where they're collapsed by default. */
+	virtual void DrawPerformancePresets() {}
+
+	/** @brief True when DrawPerformanceSettings() draws ONLY VR-specific controls;
+	 *         the hub then skips this feature's whole section outside VR. Default
+	 *         false -- mixed-content features should self-gate the VR-only parts
+	 *         internally instead (see Upscaling::DrawFoveationControls). */
+	virtual bool PerformanceSectionRequiresVR() const { return false; }
+
+	/** @brief Section label the Performance hub draws (as a jump link to this
+	 *         feature's panel) above this feature's controls. Override alongside
+	 *         DrawPerformanceSettings; empty (default) draws no header. */
+	virtual std::string GetPerformanceSectionLabel() { return ""; }
+
+	/** @brief Sort key for the Performance hub (lower draws first); default puts
+	 *         unranked features last so the order reflects perf impact, not registration. */
+	virtual int GetPerformanceOrder() const { return 1000; }
+
+	/** @brief Named VR performance profiles broadcast from the Performance hub. */
+	enum class PerfProfile
+	{
+		Performance,  ///< Maximum framerate: lowest render res, all perf features on.
+		Balanced,     ///< Middle ground.
+		Quality       ///< Maximum fidelity: higher render res, perf shortcuts off.
+	};
+
+	/** @brief Shared profile convention: every VR reprojection feature enables reproject
+	 *         except on Quality (max fidelity). One source so apply/match can't drift. */
+	static constexpr bool ProfileEnablesReproject(PerfProfile profile) { return profile != PerfProfile::Quality; }
+
+	/**
+	 * @brief Applies a VR performance profile to this feature's settings. Default empty:
+	 * each feature maps the profile to its own settings (decoupled: the hub broadcasts
+	 * one profile to every feature, none needs to know about the others). Restart-gated
+	 * fields changed here surface their pending-restart banners as usual.
+	 *
+	 * Implement alongside MatchesPerformanceProfile by deriving both from the same pure
+	 * profile -> value(s) function (see ProfileEnablesReproject above for a single-value
+	 * example, LightLimitFix::GetImpactCullPreset for a multi-value one) so the two can't
+	 * drift apart -- never hardcode the mapping separately in each override.
+	 */
+	virtual void ApplyPerformanceProfile(PerfProfile /*profile*/) {}
+
+	/** @brief True when this feature's settings already equal what ApplyPerformanceProfile
+	 *         would set for @p profile. The hub uses it to show the active profile (or Custom).
+	 *         Default true so features without perf profiles don't veto the match. */
+	virtual bool MatchesPerformanceProfile(PerfProfile /*profile*/) const { return true; }
+
+	/** @brief One-line preview of what ApplyPerformanceProfile(profile) would change, shown
+	 *         in the per-section profile button's tooltip. Default empty falls back to the
+	 *         hub's generic "Apply this section's X-tier settings only." text. Override when
+	 *         a profile drives more than one interacting lever, so a click isn't a silent
+	 *         multi-setting mutation the user can't see coming. */
+	virtual std::string GetProfilePreviewText(PerfProfile /*profile*/) const { return ""; }
+
+	/** @brief Broadcasts a profile to every loaded feature. The hub button and the devbench
+	 *         handler share this so the loaded-guard rule lives in exactly one place. */
+	static void ApplyPerformanceProfileToAll(PerfProfile profile);
 
 	/** @brief Opt-in: whether the feature page shows a Debug section (see Util::DebugSection). */
 	virtual bool HasDebugSection() const { return false; }
@@ -205,6 +383,157 @@ public:
 
 	/** @brief Per-frame work executed before Prepass, earliest per-frame hook. */
 	virtual void EarlyPrepass() {}
+
+	/** @brief Runs immediately before the engine polls physical input devices. */
+	virtual void OnBeforeInputPoll() {}
+
+	/** @brief Called after world-rendering state is set, before the engine renders the scene. */
+	virtual void OnWorldRenderBegin() {}
+
+	/** @brief Called after the world scene is complete, including first-person rendering on SE/AE. */
+	virtual void OnWorldRenderEnd(RE::RENDER_TARGET /*a_renderTarget*/) {}
+
+	/** @brief Called before a post-processing implementation consumes the scene target. */
+	virtual void OnBeforePostProcessing(RE::RENDER_TARGET /*a_renderTarget*/) {}
+
+	/** @brief Called in the main world pass just before the engine renders blended decals, after terrain blending's deferred passes. */
+	virtual void OnBeforeBlendedDecals() {}
+
+	/** @brief Replacement scene in engine color encoding, with borrowed resources valid during the post-processing pass. */
+	struct PostProcessingInput
+	{
+		uint32_t width = 0;
+		uint32_t height = 0;
+		ID3D11Texture2D* texture = nullptr;
+		ID3D11ShaderResourceView* srv = nullptr;
+	};
+
+	/** @brief Publishes the size until resource recreation; zero dimensions opt out and resources are null outside the active pass. */
+	virtual PostProcessingInput GetPostProcessingInput() const { return {}; }
+
+	/** @brief Borrowed scene SRV produced for the current tonemap pass, or null when inactive. */
+	virtual ID3D11ShaderResourceView* GetPostProcessingOutput() const { return nullptr; }
+
+	/**
+	 * @brief Global exposure a feature applies to pre-tonemap scene-linear color this frame.
+	 * @note Members are only meaningful once a feature fills them; consumers use exposure 1 otherwise.
+	 */
+	struct SceneExposure
+	{
+		ID3D11ShaderResourceView* adaptedLuminance = nullptr;  ///< StructuredBuffer<float>, element 0
+		float2 luminanceRange{ 1.0f, 1.0f };                   ///< clamp applied to adaptedLuminance
+		float compensationScale = 1.0f;                        ///< linear, exp2(compensation EV)
+
+		static constexpr float kMiddleGrey = 0.18f;
+
+		/** @brief CPU twin of SceneExposure::Evaluate in SceneExposure.hlsli; keep numerically identical. */
+		static float Evaluate(float a_adapted, float2 a_range, float a_scale)
+		{
+			return kMiddleGrey * a_scale / std::min(std::max(a_adapted, a_range.x), a_range.y);
+		}
+	};
+
+	/**
+	 * @brief Fills @p a_out when this feature applies a scene exposure this frame.
+	 *        Excludes color grading, which applies after composite.
+	 * @param a_out Receives the scene exposure; untouched when false is returned.
+	 * @return true when this feature applies a scene exposure this frame.
+	 */
+	virtual bool GetSceneExposure(SceneExposure& /*a_out*/) const { return false; }
+
+	/**
+	 * @brief First loaded feature's scene exposure; false means consumers use exposure 1.
+	 * @param a_out Receives the scene exposure; untouched when false is returned.
+	 * @return true when a loaded feature applies a scene exposure.
+	 */
+	static bool FindSceneExposure(SceneExposure& a_out);
+
+	/** @brief Called after reflection prepasses; returned cleanup runs after cubemap rendering. */
+	virtual std::function<void()> OnReflectionsRenderBegin() { return nullptr; }
+
+	/** @brief Called after engine weather colors and weather extensions have finished updating. */
+	virtual void OnWeatherColorsUpdated(RE::Sky* /*a_sky*/) {}
+
+	/** @brief Called after the sky's weather colors update and before Effects11 grades them; for features that rewrite colors the grading reads. */
+	virtual void OnBeforeWeatherColorGrading(RE::Sky* /*a_sky*/) {}
+
+	/** @brief Opts into point-light color processing before opacity and brightness scaling. */
+	virtual bool WantsPointLightColorOverride() const { return false; }
+	/** @brief Adjusts an unscaled point-light color on the render thread. */
+	virtual void OverridePointLightColor(float3& /*a_color*/) {}
+	/** @brief Applies loaded color overrides using the cached opt-in feature list. */
+	static void ApplyPointLightColorOverrides(float3& a_color);
+
+	/**
+	 * @brief Opt-in flag checked once, when the render-pass hook's feature list is built: return
+	 * true to have OnRenderPassBegin() visited for qualifying render passes. Default false keeps
+	 * the common case (a feature with no render-pass-scoped state) off that hot path entirely.
+	 */
+	virtual bool WantsRenderPassHook() const { return false; }
+
+	/**
+	 * @brief Opt-in flag checked once, when the draw hook's feature list is built: return true to
+	 * have OnDraw() visited for every draw the shader cache sets up.
+	 */
+	virtual bool WantsDrawHook() const { return false; }
+
+	/**
+	 * @brief Called on the render thread for every draw the shader cache sets up, for every loaded
+	 * feature that opted in via WantsDrawHook(). Runs thousands of times a frame.
+	 */
+	virtual void OnDraw() {}
+
+	/**
+	 * @brief Opt-in flag checked once, when the hook's feature list is built: return true to have
+	 * PreShadowMaps() called once per frame, before the engine renders its shadow maps.
+	 */
+	virtual bool WantsPreShadowMapsHook() const { return false; }
+
+	/** @brief Called on the render thread once per frame before the shadow maps render, for every loaded feature that opted in via WantsPreShadowMapsHook(). */
+	virtual void PreShadowMaps() {}
+
+	// Opt in before hook installation; subscriber lists remain fixed for this boot.
+	virtual bool WantsDepthPrepassReadyHook() const { return false; }
+	virtual void OnDepthPrepassReady() {}
+	virtual bool WantsOpaqueRasterReadyHook() const { return false; }
+	virtual void OnOpaqueRasterReady() {}
+
+	/** @brief Opts into finalizing native shadow maps before any lighting pass samples or copies them. */
+	virtual bool WantsPostShadowMapsHook() const { return false; }
+	virtual void PostShadowMaps() {}
+
+	/**
+	 * @brief True while the feature reads the Masks2 material-category lane, so forward eye draws write it.
+	 * Default false keeps the extra render-target bind off the eye draws for everyone else.
+	 */
+	virtual bool WantsForwardMaterialCategory() const { return false; }
+
+	/**
+	 * @brief Called once per qualifying BSRenderPass, before the engine draws it, for every
+	 * loaded feature that opted in via WantsRenderPassHook(). Lets a feature apply render-pass
+	 * -scoped state (e.g. permutation data) without editing the shared render-pass hooks
+	 * directly -- filter to the passes you care about inside this override.
+	 * @param a_pass The render pass about to be drawn.
+	 * @return An optional cleanup invoked after the pass draws, in reverse registration order
+	 *         (e.g. to restore state this call temporarily overrode). Return nullptr if nothing
+	 *         needs to run afterward.
+	 */
+	virtual std::function<void()> OnRenderPassBegin(const RE::BSRenderPass* /*a_pass*/) { return nullptr; }
+
+	/**
+	 * @brief Opt-in flag checked once, when the skip hook's feature list is built: return true to
+	 * have ShouldSkipRenderPass() consulted before every render pass draws. Default false keeps the
+	 * per-pass hot path free of the call for features that never drop passes.
+	 */
+	virtual bool WantsRenderPassSkipHook() const { return false; }
+
+	/**
+	 * @brief Called before the engine draws each BSRenderPass, for every loaded feature that opted
+	 * in via WantsRenderPassSkipHook(). Runs on the render thread for every pass, so keep it cheap.
+	 * @param a_pass The render pass about to be drawn.
+	 * @return True to drop this pass instead of drawing it.
+	 */
+	virtual bool ShouldSkipRenderPass(const RE::BSRenderPass* /*a_pass*/) { return false; }
 
 	/**
 	 * @brief Called during disk-cache shader loading to generate additional shader permutations.
@@ -233,6 +562,15 @@ public:
 	/** @brief Called after all SKSE plugins have finished PostLoad. */
 	virtual void PostPostLoad() {}
 
+	/** @brief Opts into the shared grass lifecycle and geometry setup hooks. */
+	virtual bool WantsGrassMeshHooks() const { return false; }
+	/** @brief Called after a grass type loads with its source NIF path. */
+	virtual void OnGrassMeshLoaded(RE::BSMultiStreamInstanceTriShape*, const char*) {}
+	/** @brief Called before a grass shape is destroyed, including after runtime disablement. */
+	virtual void OnGrassMeshDestroyed(RE::BSMultiStreamInstanceTriShape*) {}
+	/** @brief Called after the engine sets up a grass geometry draw. */
+	virtual void OnGrassGeometrySetup(RE::BSGeometry*) {}
+
 	/**
 	 * @brief Loads the feature from its INI file and JSON settings.
 	 *
@@ -245,8 +583,71 @@ public:
 	void Save(json& o_json);
 	virtual void SaveSettings(json&) {}
 	virtual void LoadSettings(json&) {}
+	/** @brief Returns the serialized value type for each settings map keyed by user-supplied names. */
+	virtual json GetSettingMapEntrySchemas() const { return nullptr; }
+	/** @brief Migrates legacy sections before configuration defaults and user settings are layered. */
+	virtual void MigrateLegacySettings(json&) const {}
+	/** @brief Runs each registered feature's configuration migration. */
+	static void MigrateConfigSettings(json& settings);
 	virtual void RestoreDefaultSettings() {}
 
+	/** @brief Whether Restore Defaults targets the current settings page instead of the entire feature. */
+	virtual bool HasScopedDefaultSettings() const { return false; }
+	/** @brief Whether the visible settings scope is labeled as a tab rather than a page. */
+	virtual bool IsSettingsScopeTab() const { return true; }
+
+	/** @brief Top-level serialized keys owned by the current settings page. */
+	virtual std::vector<std::string> GetCurrentPageSettingKeys() const { return {}; }
+
+	/** @brief Selects the current page from a feature settings document. */
+	json SelectCurrentPageSettings(const json& settings) const;
+
+	/** @brief Restores saved settings for the visible page, including external page data. */
+	virtual bool RestoreCurrentPageSavedSettings();
+
+	/** @brief Restores defaults for the currently visible settings page or subfeature. */
+	virtual void RestoreCurrentPageDefaultSettings() { RestoreDefaultSettings(); }
+
+	/**
+	 * @brief Live runtime diagnostics (counters, gauges), distinct from persisted
+	 * settings. Exposed generically via devbench's openshaders.feature
+	 * action=diagnostics; override to add stats without touching DevBenchBridge.
+	 * @return An empty object by default; override to report feature-specific state.
+	 */
+	virtual json GetDiagnostics() { return json::object(); }
+
+	/**
+	 * @brief Live runtime-only debug flags (e.g. an instrumentation toggle
+	 * deliberately excluded from SaveSettings so a shipped SettingsUser.json
+	 * never silently pays for the extra cost). Exposed generically via
+	 * devbench's openshaders.feature action=runtimeGet/runtimeSet; override
+	 * both to add a flag without adding new DevBenchBridge dispatch code.
+	 * @return An empty object by default; override to report {name: bool}.
+	 */
+	virtual json GetRuntimeFlags() { return json::object(); }
+
+	/**
+	 * @brief Sets a named runtime-only debug flag from GetRuntimeFlags.
+	 * Never touches SaveSettings/SettingsUser.json.
+	 * @return false if this feature has no runtime flag by that name.
+	 */
+	virtual bool SetRuntimeFlag(std::string_view /*name*/, bool /*value*/) { return false; }
+
+	/**
+	 * @brief Registers this feature's one-shot ImGui commands (buttons that call a method,
+	 * not a settings write) and derived read-only queries with Util::DevBenchUx::Registry,
+	 * via the FEATURE_COMMAND/FEATURE_QUERY macros -- see Utils/DevBenchUx.h, and binds any
+	 * menu hotkey actions it owns. Called once per feature at kPostPostLoad, so devbench exposure follows
+	 * automatically with no DevBenchBridge changes, the same way a new Settings field is
+	 * automatically get/set-able. Default empty: most features have nothing beyond settings.
+	 */
+	virtual void RegisterUxActions() {}
+
+	/**
+	 * @brief Turns the feature off because a_conflict cannot coexist with it, and lists it in the feature issues.
+	 * Leaves failedLoadedMessage unset: an expected conflict is not a load failure, and a failure would hold the disk cache.
+	 */
+	void DisableForConflict(std::string_view a_conflict);
 	/** @brief Rewrites defaults that depend on the current settings, so a middle-click reset restores the right value.
 	 *  @param a_defaults The feature's default settings, in the shape SaveSettings writes. */
 	virtual void ApplyContextualDefaults(json& a_defaults) const { (void)a_defaults; }
@@ -256,6 +657,15 @@ public:
 	 * @return The new disabled state (true = disabled at boot).
 	 */
 	virtual bool ToggleAtBootSetting();
+
+	/** @brief Reapplies Base Settings values, discarding personal edits at the preset's keys. */
+	virtual bool ReapplyOverrideSettings();
+
+	/** @brief Whether Reapply Base Settings targets the current page instead of the entire feature. */
+	virtual bool HasScopedOverrideSettings() const { return false; }
+
+	/** @brief Reapplies Base Settings for the current page or the entire feature. */
+	virtual bool ReapplyCurrentPageOverrideSettings();
 
 	/**
 	 * Weather analysis configuration for features that want to provide weather analysis.
@@ -309,7 +719,83 @@ public:
 	/** @brief Invalidates any cached compiled shaders owned by this feature. */
 	virtual void ClearShaderCache() {}
 
+	/** @brief Receives watched source edits on the watcher thread. Queue graphics work for the render thread. */
+	virtual void OnShaderSourceChanged(const std::filesystem::path&) {}
+
+	/** @brief Invalidates this feature's shader cache during a scene-scoped ("smart")
+	 *  clear. Defaults to the same eager ClearShaderCache() used by a full clear;
+	 *  override this only if the feature can do something cheaper/smarter (e.g. a
+	 *  lazy release without an immediate synchronous recompile). */
+	virtual void ClearShaderCacheScoped() { ClearShaderCache(); }
+
 	static const std::vector<Feature*>& GetFeatureList();
+
+	/**
+	 * @brief The loaded features that opted into OnRenderPassBegin() via WantsRenderPassHook(),
+	 * cached once. Callers on a hot render-pass path should hold this reference across a frame
+	 * rather than calling GetFeatureList() and filtering it themselves each time.
+	 */
+	static const std::vector<Feature*>& GetRenderPassHookFeatures();
+
+	/** @brief Visits OnDraw() on every loaded feature that opted in via WantsDrawHook(); the list is cached once. */
+	static void ApplyDrawHooks();
+
+	/** @brief Visits PreShadowMaps() on every loaded feature that opted in via WantsPreShadowMapsHook(); the list is cached once. */
+	static void ApplyPreShadowMapsHooks();
+	static const std::vector<Feature*>& GetPreShadowMapsHookFeatures();
+	static const std::vector<Feature*>& GetDepthPrepassReadyHookFeatures();
+	static const std::vector<Feature*>& GetOpaqueRasterReadyHookFeatures();
+	static void ApplyDepthPrepassReadyHooks();
+	static void ApplyOpaqueRasterReadyHooks();
+	/** @brief Runs registered post-shadow-map work before the early prepasses. */
+	static void ApplyPostShadowMapsHooks();
+
+	/** @brief The features that opted into ShouldSkipRenderPass() via WantsRenderPassSkipHook(), cached once; ForEachLoadedFeature skips unloaded ones. */
+	static const std::vector<Feature*>& GetRenderPassSkipFeatures();
+
+	/** @brief Cached features that opted into the shared grass hooks. */
+	static const std::vector<Feature*>& GetGrassMeshHookFeatures();
+
+	/**
+	 * @brief Opt-in flag checked once, when the constant-buffer fixup feature list is built:
+	 * return true to have the engine's per-frame camera constant buffer visited by
+	 * FixupMappedFrameBuffer() on every upload. Default false keeps the per-frame Map/Unmap
+	 * path free of the call for features that never rewrite camera matrices.
+	 */
+	virtual bool WantsFrameBufferFixup() const { return false; }
+
+	/**
+	 * @brief Called on the CPU-writable mapping of the engine's per-frame camera constant
+	 * buffer (b12) before the data reaches the GPU, for every loaded feature that opted in via
+	 * WantsFrameBufferFixup(). Rewrite the matrices in place; a feature that also needs the
+	 * per-eye VR layout overrides FixupMappedFrameBufferVR() as well.
+	 * @param a_frameBuffer The mapped flat camera buffer.
+	 */
+	virtual void FixupMappedFrameBuffer(globals::FrameBuffer& /*a_frameBuffer*/) {}
+
+	/**
+	 * @brief VR counterpart of FixupMappedFrameBuffer(), taking the per-eye layout (one entry
+	 * per eye). Only ever called on VR, so a non-VR feature can leave it unimplemented.
+	 * @param a_frameBuffer The mapped per-eye camera buffer.
+	 */
+	virtual void FixupMappedFrameBufferVR(globals::FrameBufferVR& /*a_frameBuffer*/) {}
+
+	/**
+	 * @brief The loaded features that opted into WantsFrameBufferFixup(), cached once. Callers
+	 * are the per-frame Map/Unmap path, so hold this reference rather than filtering the full
+	 * list per upload.
+	 */
+	static const std::vector<Feature*>& GetFrameBufferFixupFeatures();
+
+	/**
+	 * @brief Drains pending LoadingMenu transitions and dispatches OnSceneTransitionReset.
+	 *
+	 * Lazily registers a single LoadingMenu MenuOpenCloseEvent sink. The sink (main thread) only
+	 * latches a flag; this drain runs the resets on the calling thread. Call once per frame from
+	 * the render path so feature resets serialize with render-thread menu/Prepass iteration.
+	 */
+	static void RegisterSceneTransitionEvents();
+	static void DrainSceneTransitions();
 
 	/**
 	 * @brief Finds a loaded feature by its short name.
@@ -320,7 +806,28 @@ public:
 	static Feature* FindFeatureByShortName(const std::string& shortName);
 
 	/**
-	 * @brief Gets sorted short names of all loaded features that appear in the menu.
+	 * @brief Finds the first loaded feature satisfying @p a_pred, or nullptr if none does.
+	 */
+	template <class Pred>
+	static Feature* FindLoadedFeature(Pred&& a_pred)
+	{
+		for (auto* feature : GetFeatureList()) {
+			if (feature->loaded && a_pred(feature))
+				return feature;
+		}
+		return nullptr;
+	}
+
+	/**
+	 * @brief Finds any registered feature by short name, ignoring VR filtering and loaded state.
+	 *
+	 * @param shortName The short name to search for.
+	 * @return Pointer to the feature if registered, nullptr otherwise.
+	 */
+	static Feature* FindRegisteredFeatureByShortName(const std::string& shortName);
+
+	/**
+	 * @brief Gets sorted short names of all loaded features.
 	 *
 	 * @return Sorted vector of short name strings.
 	 */
@@ -378,13 +885,29 @@ public:
 	template <typename Func>
 	static inline void ForEachLoadedFeature(std::string_view methodName, Func&& callback, bool emitGpuZone = false)
 	{
-		for (auto* feature : GetFeatureList()) {
+		ForEachLoadedFeature(GetFeatureList(), methodName, std::forward<Func>(callback), emitGpuZone);
+	}
+
+	/**
+	 * @brief Invokes a callback on every loaded feature in a caller-supplied list (e.g. a cached,
+	 * pre-filtered subset), with the same Tracy profiling as the full-list overload above.
+	 * @param features The features to visit.
+	 * @param methodName Label for the Tracy zone (e.g. "OnRenderPassBegin").
+	 * @param callback Callable receiving a Feature* for each loaded feature.
+	 * @param emitGpuZone When true and Tracy is enabled, also emits a GPU timer zone.
+	 * @param emitCpuZone When false, skips the per-feature Tracy zones (CPU and GPU); use on per-pass hot paths.
+	 */
+	template <typename Func>
+	static inline void ForEachLoadedFeature(const std::vector<Feature*>& features, std::string_view methodName, Func&& callback, bool emitGpuZone = false, bool emitCpuZone = true)
+	{
+		for (auto* feature : features) {
 			if (feature->loaded) {
 #ifdef TRACY_ENABLE
-				// Zones are only worth their name lookup while a Tracy client is recording.
-				if (!TracyIsConnected) {
+				if (!emitCpuZone || !TracyIsConnected) {
 					callback(feature);
-				} else {
+					continue;
+				}
+				{
 					char zoneNameBuffer[128];
 					const auto* zoneName = FormatZoneName(zoneNameBuffer, feature->GetShortName(), methodName);
 					ZoneTransientN(___tracy_feature_zone, zoneName, true);
@@ -401,4 +924,33 @@ public:
 			}
 		}
 	}
+
+	/** @brief Applies feature render callbacks and runs their cleanup in reverse order on scope exit. */
+	class RenderScope
+	{
+	public:
+		template <typename Func>
+		RenderScope(const std::vector<Feature*>& a_features, std::string_view a_methodName, Func&& a_callback, bool a_emitCpuZone = true)
+		{
+			ForEachLoadedFeature(a_features, a_methodName, [&](Feature* feature) {
+				if (auto cleanup = a_callback(feature))
+					cleanups.push_back(std::move(cleanup)); }, false, a_emitCpuZone);
+		}
+
+		RenderScope(const RenderScope&) = delete;
+		RenderScope& operator=(const RenderScope&) = delete;
+
+		~RenderScope()
+		{
+			for (auto it = cleanups.rbegin(); it != cleanups.rend(); ++it)
+				(*it)();
+		}
+
+	private:
+		std::vector<std::function<void()>> cleanups;
+	};
+
+protected:
+	/** Reapplies Base Settings values for the selected top-level setting keys. */
+	bool ReapplyOverrideSettingsForKeys(std::span<const std::string_view> a_settingKeys);
 };

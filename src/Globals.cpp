@@ -1,16 +1,22 @@
 #include "Globals.h"
 
-#include "CSEditor/SceneManager/SceneManager.h"
-#include "CSEditor/SceneManager/SceneSettingsManager.h"
+#include "Utils/D3D.h"
+
 #include "Deferred.h"
+#include "Feature.h"
 #include "Features/CSEditor.h"
+#include "Features/CSUtility.h"
+#include "Features/CloudRelight.h"
 #include "Features/CloudShadows.h"
+#include "Features/DetailMaps.h"
 #include "Features/DeveloperTools.h"
 #include "Features/DynamicCubemaps.h"
 #include "Features/Effects11.h"
 #include "Features/ExponentialHeightFog.h"
 #include "Features/ExtendedMaterials.h"
 #include "Features/ExtendedTranslucency.h"
+#include "Features/FoliageLighting.h"
+#include "Features/FurShells.h"
 #include "Features/GrassCollision.h"
 #include "Features/GrassLighting.h"
 #include "Features/GrassOptimizations.h"
@@ -20,6 +26,7 @@
 #include "Features/IBL.h"
 #include "Features/InteriorSun.h"
 #include "Features/LODBlending.h"
+#include "Features/LODShadows.h"
 #include "Features/LightLimitFix.h"
 #include "Features/LinearLighting.h"
 #include "Features/PerformanceOverlay.h"
@@ -30,25 +37,34 @@
 #include "Features/RainRefraction.h"
 #include "Features/RemoteControl.h"
 #include "Features/RenderDoc.h"
+#include "Features/ReverseZ.h"
+#include "Features/SceneManager.h"
+#include "Features/SceneSelector.h"
 #include "Features/ScreenSpaceGI.h"
 #include "Features/ScreenSpaceShadows.h"
 #include "Features/ScreenshotFeature.h"
 #include "Features/Skin.h"
 #include "Features/SkySync.h"
 #include "Features/Skylighting.h"
+#include "Features/SnowCover.h"
+#include "Features/SnowDeformation.h"
 #include "Features/SubsurfaceScattering.h"
 #include "Features/TerrainBlending.h"
 #include "Features/TerrainHelper.h"
 #include "Features/TerrainShadows.h"
 #include "Features/TerrainVariation.h"
 #include "Features/TreeWind.h"
+#include "Features/UnderwaterDepthOfField.h"
 #include "Features/UnifiedWater.h"
 #include "Features/Upscaling.h"
+#include "Features/VR.h"
+#include "Features/VanillaFresnel.h"
 #include "Features/ViewAtmosphere.h"
 #include "Features/VolumetricLighting.h"
 #include "Features/VolumetricShadows.h"
 #include "Features/WaterEffects.h"
 #include "Features/WetnessEffects.h"
+#include "Features/Wind/Wind.h"
 #include "HiZPyramid.h"
 #include "Menu.h"
 #include "ShaderCache.h"
@@ -69,11 +85,15 @@ namespace globals
 	namespace features
 	{
 		CloudShadows cloudShadows{};
+		CloudRelight cloudRelight{};
+		ProceduralSun proceduralSun{};
 		DynamicCubemaps dynamicCubemaps{};
 		VolumetricShadows volumetricShadows{};
+		LODShadows lodShadows{};
 		ExtendedMaterials extendedMaterials{};
 		GrassCollision grassCollision{};
 		GrassLighting grassLighting{};
+		FoliageLighting foliageLighting{};
 		GrassOptimizations grassOptimizations{};
 		IBL ibl{};
 		LightLimitFix lightLimitFix{};
@@ -82,8 +102,9 @@ namespace globals
 		HairSpecular hairSpecular{};
 		HorizonFix horizonFix{};
 		InteriorSun interiorSun{};
+		FurShells furShells{};
+		DetailMaps detailMaps{};
 		PhysicalSky physicalSky{};
-		ProceduralSun proceduralSun{};
 		RainRefraction rainRefraction{};
 		ScreenSpaceGI screenSpaceGI{};
 		ScreenSpaceShadows screenSpaceShadows{};
@@ -96,29 +117,41 @@ namespace globals
 		TerrainShadows terrainShadows{};
 		TreeWind treeWind{};
 		UnifiedWater unifiedWater{};
+		VanillaFresnel vanillaFresnel{};
 		VolumetricLighting volumetricLighting{};
+		VR vr{};
 		ViewAtmosphere viewAtmosphere{};
 		WaterEffects waterEffects{};
+		SceneSelector sceneSelector{};
 		PerformanceOverlay performanceOverlay{};
 		WetnessEffects wetnessEffects{};
 		ExtendedTranslucency extendedTranslucency{};
 		Upscaling upscaling{};
 		HDRDisplay hdrDisplay{};
+#if defined(ENABLE_EFFECTS11)
 		Effects11 effects11{};
+#endif
 		DeveloperTools developerTools{};
 		RenderDoc renderDoc{};
 		RemoteControl remoteControl{};
 		ScreenshotFeature screenshotFeature{};
 		CSEditor csEditor{};
+		CSUtility csUtility{};
+		Wind wind{};
 		ExponentialHeightFog exponentialHeightFog{};
 		TruePBR truePBR{};
+		SnowCover snowCover{};
+		SnowDeformation snowDeformation{};
 		Skin skin{};
-		SceneManager sceneManager{};
+		ReverseZ reverseZ{};
 		PostProcessing postProcessing{};
+		SceneManager sceneManager{};
 		ProceduralAurora proceduralAurora{};
 
 		namespace llf
 		{
+			void** normalDepthBuffer = nullptr;
+			void** readOnlyDepthBuffer = nullptr;
 		}
 	}
 
@@ -129,6 +162,7 @@ namespace globals
 		RE::BSGraphics::Renderer* renderer = nullptr;
 		RE::BSShaderManager::State* smState = nullptr;
 		RE::TES* tes = nullptr;
+		bool isVR = false;
 		RE::MemoryManager* memoryManager = nullptr;
 		RE::INISettingCollection* iniSettingCollection = nullptr;
 		RE::INIPrefSettingCollection* iniPrefSettingCollection = nullptr;
@@ -139,6 +173,8 @@ namespace globals
 		RE::BSUtilityShader* utilityShader = nullptr;
 		RE::PlayerCharacter* player = nullptr;
 		RE::BGSGrassManager* grassManager = nullptr;
+		RE::PlayerCamera* playerCamera = nullptr;
+		RE::MenuTopicManager* menuTopicManager = nullptr;
 		RE::Sky* sky = nullptr;
 		RE::UI* ui = nullptr;
 		RE::Calendar* calendar = nullptr;
@@ -159,6 +195,11 @@ namespace globals
 
 		D3D11_MAPPED_SUBRESOURCE* mappedFrameBuffer = nullptr;
 		FrameBufferCache frameBufferCached{};
+
+		int32_t* frameCounter = nullptr;
+		int* viewWidth = nullptr;
+		int* viewHeight = nullptr;
+		bool* drawStereo = nullptr;
 	}
 
 	static void RefreshTES()
@@ -212,6 +253,7 @@ namespace globals
 			graphicsState = RE::BSGraphics::State::GetSingleton();
 			renderer = RE::BSGraphics::Renderer::GetSingleton();
 			smState = &RE::BSShaderManager::State::GetSingleton();
+			isVR = REL::Module::IsVR();  // Init source of truth for globals::game::isVR
 			iniSettingCollection = RE::INISettingCollection::GetSingleton();
 			iniPrefSettingCollection = RE::INIPrefSettingCollection::GetSingleton();
 			gameSettingCollection = RE::GameSettingCollection::GetSingleton();
@@ -220,15 +262,21 @@ namespace globals
 			cameraFar = (float*)(REL::RelocationID(517032, 403540).address() + 0x44);
 			deltaTime = (float*)REL::RelocationID(523660, 410199).address();
 
-			currentPixelShader = &(shadowState->GetRuntimeData().currentPixelShader);
-			currentVertexShader = &(shadowState->GetRuntimeData().currentVertexShader);
-			stateUpdateFlags = &(shadowState->GetRuntimeData().stateUpdateFlags);
+			currentPixelShader = GET_INSTANCE_MEMBER_PTR(currentPixelShader, shadowState);
+			currentVertexShader = GET_INSTANCE_MEMBER_PTR(currentVertexShader, shadowState);
+			stateUpdateFlags = GET_INSTANCE_MEMBER_PTR(stateUpdateFlags, shadowState);
 
 			ui = RE::UI::GetSingleton();
 			calendar = RE::Calendar::GetSingleton();
 			perFrame = { REL::RelocationID(524768, 411384) };
 
 			currentAccumulator = { REL::RelocationID(527650, 414600) };
+
+			frameCounter = reinterpret_cast<int32_t*>(REL::RelocationID(525008, 411489).address());
+			viewWidth = reinterpret_cast<int*>(REL::RelocationID(524978, 411459).address());
+			viewHeight = reinterpret_cast<int*>(REL::RelocationID(524979, 411460).address());
+			if (globals::game::isVR)
+				drawStereo = &RE::BSGraphics::Renderer::GetDrawStereo();
 		}
 
 		{
@@ -245,9 +293,9 @@ namespace globals
 			BSMultiStreamInstanceTriShapeRTTI = { RE::BSMultiStreamInstanceTriShape::Ni_RTTI };
 		}
 
-		d3d::device = reinterpret_cast<ID3D11Device*>(game::renderer->GetRuntimeData().forwarder);
-		d3d::context = reinterpret_cast<ID3D11DeviceContext*>(game::renderer->GetRuntimeData().context);
-		d3d::swapChain = reinterpret_cast<IDXGISwapChain*>(game::renderer->GetRuntimeData().renderWindows->swapChain);
+		d3d::device = Util::AsReal(game::renderer->GetRuntimeData().forwarder);
+		d3d::context = Util::AsReal(game::renderer->GetRuntimeData().context);
+		d3d::swapChain = Util::AsReal(game::renderer->GetRuntimeData().renderWindows->swapChain);
 	}
 
 	void OnDataLoaded()
@@ -256,17 +304,19 @@ namespace globals
 		RefreshTES();
 		player = RE::PlayerCharacter::GetSingleton();
 		grassManager = RE::BGSGrassManager::GetSingleton();
-		tes = RE::TES::GetSingleton();
+		playerCamera = RE::PlayerCamera::GetSingleton();
+		menuTopicManager = RE::MenuTopicManager::GetSingleton();
 		sky = RE::Sky::GetSingleton();
 		calendar = RE::Calendar::GetSingleton();
 		utilityShader = RE::BSUtilityShader::GetSingleton();
 		imageSpaceManager = RE::ImageSpaceManager::GetSingleton();
-		bEnableVolumetricLighting = reinterpret_cast<bool*>(REL::RelocationID(527940, 414913).address());
+		bEnableVolumetricLighting = &RE::BSGraphics::Renderer::GetVolumetricLightingEnabled();
 
 		bEnableLandFade = iniSettingCollection->GetSetting("bEnableLandFade:Display");
 
 		bShadowsOnGrass = RE::GetINISetting("bShadowsOnGrass:Display");
 		shadowMaskQuarter = RE::GetINISetting("iShadowMaskQuarter:Display");
+		Util::SceneTravel::CacheLocationDestinations();
 	}
 
 	void OnGameWindowClose()
@@ -274,6 +324,22 @@ namespace globals
 		game::quitGame = true;
 		if (shaderCache)
 			shaderCache->StopCompilation();
+	}
+
+	namespace
+	{
+		template <typename T>
+		void CopyMappedFrameBuffer(T& destination, const T& source)
+		{
+			static_assert(sizeof(T) % sizeof(__m128i) == 0);
+			const auto* input = reinterpret_cast<const __m128i*>(&source);
+			auto* output = reinterpret_cast<__m128i*>(&destination);
+			if (reinterpret_cast<std::uintptr_t>(input) % alignof(__m128i) == 0) {
+				for (size_t i = 0; i < sizeof(T) / sizeof(__m128i); ++i)
+					_mm_storeu_si128(output + i, _mm_stream_load_si128(input + i));
+			} else
+				destination = source;
+		}
 	}
 
 	/**
@@ -284,18 +350,20 @@ namespace globals
 	void CacheFramebuffer()
 	{
 		using namespace game;
-		static_assert(sizeof(FrameBuffer) % sizeof(__m128i) == 0);
-
-		auto* source = static_cast<__m128i*>(mappedFrameBuffer->pData);
-		auto* destination = reinterpret_cast<__m128i*>(&frameBufferCached.data);
-
-		if (reinterpret_cast<uintptr_t>(source) % alignof(__m128i) == 0) {
-			for (size_t i = 0; i < sizeof(FrameBuffer) / sizeof(__m128i); ++i)
-				_mm_storeu_si128(destination + i, _mm_stream_load_si128(source + i));
+		// Fix up the mapping itself: it is what the GPU reads, so a fixup applied only to the copy
+		// below would never reach the shaders.
+		const auto& fixupFeatures = Feature::GetFrameBufferFixupFeatures();
+		if (globals::game::isVR) {
+			auto& frameBufferVR = *reinterpret_cast<FrameBufferVR*>(mappedFrameBuffer->pData);
+			for (auto* feature : fixupFeatures)
+				feature->FixupMappedFrameBufferVR(frameBufferVR);
+			CopyMappedFrameBuffer(frameBufferCached.vr, frameBufferVR);
 		} else {
-			frameBufferCached.data = *reinterpret_cast<FrameBuffer*>(source);
+			auto& frameBuffer = *reinterpret_cast<FrameBuffer*>(mappedFrameBuffer->pData);
+			for (auto* feature : fixupFeatures)
+				feature->FixupMappedFrameBuffer(frameBuffer);
+			CopyMappedFrameBuffer(frameBufferCached.nonVR, frameBuffer);
 		}
-
 		mappedFrameBuffer = nullptr;
 	}
 
@@ -337,9 +405,98 @@ namespace globals
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
+	/**
+	 * @brief Hooked OMSetDepthStencilState — replaces DSS with stencil-enforcing version when VR stereo opt is active.
+	 *
+	 * vtable index 36 for ID3D11DeviceContext::OMSetDepthStencilState.
+	 * When VRStereoOptimizations has written stencil marks, this hook transparently swaps
+	 * the game's DSS for a modified version that adds a stencil NOT_EQUAL test, causing
+	 * marked Eye 1 pixels to be skipped during normal rendering.
+	 */
+	struct ID3D11DeviceContext_OMSetDepthStencilState
+	{
+		static void thunk(ID3D11DeviceContext* This, ID3D11DepthStencilState* pDepthStencilState, UINT StencilRef)
+		{
+			if (globals::game::isVR) {
+				auto& stereoOpt = globals::features::vr.stereoOpt;
+				if (stereoOpt.loaded && stereoOpt.IsStencilActive()) {
+					pDepthStencilState = stereoOpt.GetOrCreateModifiedDSS(pDepthStencilState);
+					stereoOpt.NoteStencilSwap();
+					StencilRef = 1;  // Must match the ref written by our stencil pass
+				}
+			}
+			func(This, pDepthStencilState, StencilRef);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	/**
+	 * @brief Hooked ClearDepthStencilView — blocks stencil clears when VR stereo opt stencil is active.
+	 *
+	 * vtable index 53 for ID3D11DeviceContext::ClearDepthStencilView.
+	 * Prevents the game from clearing our stencil marks between the stencil write and
+	 * the stereo overwrite blend pass by stripping the D3D11_CLEAR_STENCIL flag.
+	 */
+	struct ID3D11DeviceContext_ClearDepthStencilView
+	{
+		static void thunk(ID3D11DeviceContext* This, ID3D11DepthStencilView* pDepthStencilView, UINT ClearFlags, FLOAT Depth, UINT8 Stencil)
+		{
+			if (globals::game::isVR) {
+				auto& stereoOpt = globals::features::vr.stereoOpt;
+				if (stereoOpt.loaded && stereoOpt.IsStencilActive()) {
+					// Only protect the main scene DSV — allow other DSVs to clear normally
+					auto renderer = globals::game::renderer;
+					auto& mainDepth = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
+					if (mainDepth.views[0]) {
+						// Compare the DSV being cleared against the main scene DSV
+						ID3D11Resource* clearRes = nullptr;
+						ID3D11Resource* mainRes = nullptr;
+						pDepthStencilView->GetResource(&clearRes);
+						mainDepth.views[0]->GetResource(Util::AsW32(&mainRes));
+						bool isMainDSV = (clearRes == mainRes);
+						if (clearRes)
+							clearRes->Release();
+						if (mainRes)
+							mainRes->Release();
+						if (isMainDSV) {
+							ClearFlags &= ~D3D11_CLEAR_STENCIL;
+							if (ClearFlags == 0)
+								return;
+						}
+					}
+				}
+			}
+			func(This, pDepthStencilView, ClearFlags, Depth, Stencil);
+		}
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	/**
+ * @brief Installs hooks on the Map and Unmap methods of the provided D3D11 device context.
+ *
+ * This enables interception of resource mapping and unmapping operations for frame buffer caching.
+ */
 	void InstallD3DHooks(ID3D11DeviceContext* a_context)
 	{
 		stl::detour_vfunc<14, ID3D11DeviceContext_Map>(a_context);
 		stl::detour_vfunc<15, ID3D11DeviceContext_Unmap>(a_context);
+
+		// VR stereo optimization hooks: installed only when stereo reprojection is enabled at startup.
+		// Changing stereoMode at runtime requires a restart; the UI communicates this to the user.
+		if (globals::game::isVR && globals::features::vr.stereoOpt.settings.stereoMode != VRStereoOptimizations::StereoMode::Off) {
+			// Do not re-add an OMSetRenderTargets (vfunc 33) UAV-inject hook: binding a UAV at
+			// u7 alongside the 8 deferred MRTs disables early depth/stencil rejection (the perf
+			// premise). Eye 1 is repaired by the depth-fill + G-buffer-fill passes instead.
+			stl::detour_vfunc<36, ID3D11DeviceContext_OMSetDepthStencilState>(a_context);
+			stl::detour_vfunc<53, ID3D11DeviceContext_ClearDepthStencilView>(a_context);
+		}
+
+		// Scene-fade overlay Draw(30) detour — skip the vtable patch unless PerfMode will actually
+		// engage, to avoid a foreign-interop surface for other context-vfunc hookers. Same gate as the
+		// size hook (ShouldEngagePerfMode), evaluated here at D3D init before IsHookActive() flips.
+		if (globals::features::upscaling.ShouldEngagePerfMode())
+			globals::features::upscaling.perfMode.InstallFadeOverlayHook(a_context);
+
+		UnderwaterDepthOfField::InstallD3DHooks(a_context);
 	}
 }

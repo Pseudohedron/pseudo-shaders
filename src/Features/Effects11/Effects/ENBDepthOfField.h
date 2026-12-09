@@ -5,14 +5,17 @@
 class ENBDepthOfField : public EffectBase
 {
 public:
+	/** @brief Returns the preset depth-of-field shader filename. */
 	virtual std::string GetName() const override { return "enbdepthoffield.fx"; }
 
-	/** @brief Loads the effect, resets focus history and caches the image technique used when no UIName technique exists. */
+	/** @brief Reloads the effect and invalidates both eyes' focus histories. */
 	virtual bool Apply() override;
+	/** @brief Updates aperture and focus, then renders depth of field for the current eye. */
 	virtual void Execute() override;
+	/** @brief Binds adaptation and frame-time-dependent focus parameters. */
 	virtual void UpdateEffectVariables() override;
 
-	/** @brief This frame's aperture texture for other effects, or null if DOF did not run this frame. */
+	/** @brief Returns the current eye's aperture only when updated this frame. */
 	ID3D11ShaderResourceView* GetApertureSRV() const;
 
 protected:
@@ -23,9 +26,10 @@ private:
 	uint32_t idFocusingTime = 0xFFFFFFFF;
 	uint32_t idEnableAdaptation = 0xFFFFFFFF;
 	bool idsCached = false;
-	bool historyValid = false;
+	std::array<bool, 2> historyValid{};
+	std::array<uint32_t, 2> historyIndex{};
 	std::string fallbackTechnique;
 
-	ID3D11ShaderResourceView* apertureSRV = nullptr;
-	uint32_t apertureFrame = UINT32_MAX;
+	std::array<ID3D11ShaderResourceView*, 2> apertureSRV{};
+	std::array<uint32_t, 2> apertureFrame{ UINT32_MAX, UINT32_MAX };
 };

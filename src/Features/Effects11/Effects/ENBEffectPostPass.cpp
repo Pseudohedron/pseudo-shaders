@@ -1,5 +1,6 @@
 #include "ENBEffectPostPass.h"
 
+#include "../EffectManager.h"
 #include "../TextureManager.h"
 
 void ENBEffectPostPass::Execute()
@@ -14,25 +15,30 @@ void ENBEffectPostPass::Execute()
 		return;
 	}
 
+	D3D11_TEXTURE2D_DESC current{}, scratch{};
+	textureSDRTemp->texture->GetDesc(&current);
+	scratchIt->second.texture->GetDesc(&scratch);
+	if (current.Width != scratch.Width || current.Height != scratch.Height || current.Format != scratch.Format)
+		CreateEffectTextures();
 	auto& textureScratch = scratchIt->second;
-	auto [executed, inOutput, inTemp] = ExecuteTechniqueSequence(GetSelectedTechnique(), textureSDRTemp->srv.get(), *textureSDRTemp2, textureScratch);
+	auto [executed, inOutput, inTemp] = ExecuteTechniqueSequence(GetSelectedTechnique(), EffectManager::GetSingleton().GetEyeCroppedSRV(*textureSDRTemp), *textureSDRTemp2, textureScratch);
 
 	if (executed && inOutput) {
 		textureManager.SwapTextures("TextureSDRTemp", "TextureSDRTemp2");
 	} else if (executed && inTemp) {
-		globals::d3d::context->CopyResource(textureSDRTemp->texture.get(), textureScratch.texture.get());
+		auto& manager = EffectManager::GetSingleton();
+		manager.CopyTexture(manager.GetEyeCroppedSRV(textureScratch), textureSDRTemp->rtv.get(), false, manager.currentEyeIndex);
 	}
 }
 
 void ENBEffectPostPass::UpdateEffectVariables()
 {
 	auto* textureSDRTemp = GetCachedCommonTexture("TextureSDRTemp");
-	SetShaderResourceVariable("TextureOriginal", textureSDRTemp ? textureSDRTemp->srv.get() : nullptr);
+	SetShaderResourceVariable("TextureOriginal", textureSDRTemp ? EffectManager::GetSingleton().GetEyeCroppedSRV(*textureSDRTemp) : nullptr);
 }
 
 void ENBEffectPostPass::CreateEffectTextures()
 {
-	// Match TextureSDRTemp exactly, since Execute copies the scratch result into it with CopyResource
 	auto* textureSDRTemp = TextureManager::GetSingleton().GetCommonTexture("TextureSDRTemp");
 	if (!textureSDRTemp || !textureSDRTemp->texture)
 		return;

@@ -44,11 +44,19 @@ bool WaterCache::SetCurrentWorldSpaceLocked(const RE::TESWorldSpace* worldSpace)
 	if (!worldSpace) {
 		currentCache.reset();
 		currentWorldSpace.clear();
+		currentWorldSpacePtr = nullptr;
 		return false;
 	}
 
 	while (worldSpace->parentWorld && worldSpace->parentUseFlags.all(RE::TESWorldSpace::ParentUseFlag::kUseWaterData))
 		worldSpace = worldSpace->parentWorld;
+
+	// LOD streaming calls this hundreds of times per ms for the same worldspace; pointer identity skips the native GetFormEditorID call.
+	// currentCache is also checked so a reload that invalidates the cache without yet clearing the pointer can't fast-return a null cache.
+	if (currentWorldSpacePtr == worldSpace && currentCache) {
+		logger::debug("[Unified Water] [Cache] Runtime cache for {} already active", currentWorldSpace);
+		return true;
+	}
 
 	const auto newWorldSpace = worldSpace->GetFormEditorID();
 	if (currentWorldSpace == newWorldSpace) {
@@ -69,11 +77,13 @@ bool WaterCache::SetCurrentWorldSpaceLocked(const RE::TESWorldSpace* worldSpace)
 		logger::error("[Unified Water] [Cache] Failed to get runtime cache for {}", newWorldSpace);
 		currentCache.reset();
 		currentWorldSpace.clear();
+		currentWorldSpacePtr = nullptr;
 		return false;
 	}
 
 	currentCache = it->second;
 	currentWorldSpace = std::move(newWorldSpace);
+	currentWorldSpacePtr = worldSpace;
 	logger::debug("[Unified Water] [Cache] Runtime cache for {} activated", currentWorldSpace);
 
 	return true;
@@ -84,7 +94,7 @@ WaterCache::InstructionResult WaterCache::GetInstructions(const RE::TESWorldSpac
 	std::scoped_lock lock(currentCacheMutex);
 
 	if (!SetCurrentWorldSpaceLocked(worldSpace)) {
-		logger::error("[Unified Water] [Cache] Failed to set current cache to {} while getting instructions", worldSpace->GetFormEditorID());
+		logger::error("[Unified Water] [Cache] Failed to set current cache to {} while getting instructions", worldSpace ? worldSpace->GetFormEditorID() : "null");
 		return {};
 	}
 
@@ -101,7 +111,7 @@ std::vector<WaterCache::Instruction>* WaterCache::RuntimeCache::GetInstructions(
 		return nullptr;
 
 	const auto lodIndex = std::countr_zero(static_cast<uint32_t>(lodLevel)) - 2;
-	if (lodIndex < 0 || lodIndex >= instructions.size())
+	if (lodIndex < 0 || lodIndex >= static_cast<decltype(lodIndex)>(instructions.size()))
 		return nullptr;
 
 	auto& lodInstructions = instructions[lodIndex];
@@ -114,7 +124,7 @@ std::vector<WaterCache::Instruction>* WaterCache::RuntimeCache::GetInstructions(
 	const int32_t lodWidth = lodMaxX - lodMinX + 1;
 
 	const auto lodCellIndex = (lodCellY - lodMinY) * lodWidth + lodCellX - lodMinX;
-	if (lodCellIndex < 0 || lodCellIndex >= lodInstructions.size())
+	if (lodCellIndex < 0 || lodCellIndex >= static_cast<decltype(lodCellIndex)>(lodInstructions.size()))
 		return nullptr;
 
 	return &lodInstructions[lodCellIndex];
@@ -246,9 +256,11 @@ bool WaterCache::LoadCaches()
 				if (const auto it = snap->find(currentWorldSpace); it != snap->end()) {
 					currentCache = it->second;
 				} else {
-					// Dropped from the reloaded map - clear so a name match can't fast-return stale.
+					// Dropped from the reloaded map - clear so neither the name match nor the
+					// pointer fast path can fast-return a now-stale/null cache.
 					currentCache.reset();
 					currentWorldSpace.clear();
+					currentWorldSpacePtr = nullptr;
 				}
 			}
 		}
@@ -486,7 +498,7 @@ bool WaterCache::BuildDiskCache(RE::TESWorldSpace* worldSpace, DiskCache& diskCa
 			if (form)
 				waterCellCount++;
 
-			cellData[idx] = { landHeight, waterHeight, formID, form };
+			cellData[idx] = { { landHeight, waterHeight }, formID, form };
 		}
 	}
 
@@ -674,7 +686,7 @@ bool WaterCache::TryBuildRuntimeCache(const DiskCache& diskCache, RuntimeCache& 
 
 	cache.header = hdr;
 
-	int32_t diskReadIndex = 0;
+	size_t diskReadIndex = 0;
 	int32_t skippedInvalidInstructionCount = 0;
 	int32_t skippedUnresolvedFormCount = 0;
 

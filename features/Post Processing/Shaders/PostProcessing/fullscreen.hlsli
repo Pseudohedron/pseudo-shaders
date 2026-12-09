@@ -1,8 +1,3 @@
-// Shared fullscreen-triangle vertex shader for the post-processing raster
-// (VS + PS) passes. Drawn as a 3-vertex triangle list without any vertex
-// buffer or input layout; SV_VertexID generates a single triangle that
-// covers the whole viewport (and then some).
-
 struct FullscreenTriangleVSOutput
 {
 	float4 Position: SV_POSITION;

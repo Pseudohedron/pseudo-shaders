@@ -8,6 +8,7 @@
 #include "../../I18n/I18n.h"
 #include "../EditorWindow.h"
 #include "../SceneManager/SceneSettingsUI.h"
+#include "Menu.h"
 #include "Utils/Notifications.h"
 #include "Utils/UI.h"
 
@@ -26,7 +27,6 @@ namespace
 		constexpr const char* kClouds = "Clouds";
 		constexpr const char* kFog = "Fog";
 		constexpr const char* kRecords = "Records";
-		constexpr const char* kSceneManager = "Scene Manager";
 	}
 
 	namespace WeatherSetting
@@ -170,7 +170,7 @@ void WeatherWidget::DrawWidget()
 		if (editorWindow->settings.enableInheritFromParent) {
 			if (ImGui::BeginCombo(T(TKEY("parent"), "Parent"), settings.parent.c_str())) {
 				// Option for "None"
-				if (Util::Selectable(T(TKEY("none"), "None"), parent == nullptr)) {
+				if (Util::RoundedSelectable(T(TKEY("none"), "None"), parent == nullptr)) {
 					parent = nullptr;
 					settings.parent = "None";
 				}
@@ -183,7 +183,7 @@ void WeatherWidget::DrawWidget()
 						continue;
 
 					// Option for each widget
-					if (Util::Selectable(widget->GetEditorID().c_str(), parent == widget.get())) {
+					if (Util::RoundedSelectable(widget->GetEditorID().c_str(), parent == widget.get())) {
 						parent = (WeatherWidget*)widget.get();
 						settings.parent = widget->GetEditorID();
 					}
@@ -221,14 +221,13 @@ void WeatherWidget::DrawWidget()
 	}
 
 	// Tab bar for organizing settings
-	if (Util::BeginPillTabBar("WeatherSettingsTabs")) {
+	if (BeginSettingsTabBar("WeatherSettingsTabs")) {
 		const ImGuiTabItemFlags basicFlags = GetTabFlagsForOverride(WeatherTab::kBasic);
 		const ImGuiTabItemFlags dalcFlags = GetTabFlagsForOverride(WeatherTab::kDalc);
 		const ImGuiTabItemFlags atmosphereFlags = GetTabFlagsForOverride(WeatherTab::kAtmosphere);
 		const ImGuiTabItemFlags cloudsFlags = GetTabFlagsForOverride(WeatherTab::kClouds);
 		const ImGuiTabItemFlags fogFlags = GetTabFlagsForOverride(WeatherTab::kFog);
 		const ImGuiTabItemFlags recordsFlags = GetTabFlagsForOverride(WeatherTab::kRecords);
-		const ImGuiTabItemFlags sceneManagerFlags = GetTabFlagsForOverride(WeatherTab::kSceneManager);
 
 		if (Util::BeginPillTabItem(T(TKEY("basic"), WeatherTab::kBasic), nullptr, basicFlags)) {
 			BeginScrollableContent("##BasicScroll");
@@ -390,13 +389,6 @@ void WeatherWidget::DrawWidget()
 			Util::EndPillTabItem();
 		}
 
-		if (Util::BeginPillTabItem(T(TKEY("scene_manager"), WeatherTab::kSceneManager), nullptr, sceneManagerFlags)) {
-			EditorWindow::GetSingleton()->ClaimTimePeriodSet(EditorWindow::TimePeriodSet::Scene);
-			BeginScrollableContent("##SceneManagerScroll");
-			SceneSettingsUI::DrawWeatherSceneTab(weather ? weather->GetFormID() : 0);
-			EndScrollableContent();
-			Util::EndPillTabItem();
-		}
 		Util::EndPillTabBar();
 	}
 	ImGui::End();
@@ -404,9 +396,7 @@ void WeatherWidget::DrawWidget()
 
 void WeatherWidget::OpenSceneManagerTab()
 {
-	SetOpen(true);
-	RequestFocus();
-	View().activeTabOverride = WeatherTab::kSceneManager;
+	globals::menu->OpenSceneManager();
 }
 
 void WeatherWidget::LoadSettings()
@@ -432,12 +422,14 @@ void WeatherWidget::LoadSettings()
 			}
 
 			if (hadErrors) {
+				MarkLoadFailed();
 				// Fallback to vanilla/game values
 				settings = vanillaSettings;
 				const std::string editorId = GetEditorID();
 				EditorWindow::GetSingleton()->ShowNotification(
-					std::vformat(T(TKEY("values_failed_to_load"), "Some values failed to load for {}"), std::make_format_args(editorId)),
-					Util::Colors::GetError());
+					I18n::GetSingleton()->Format(TKEY("weather_load_failed"), { { "record", GetEditorID() } }, "Some values failed to load for {record}"),
+					Util::Colors::GetError(),
+					3.0f);
 			} else {
 				logger::info("Weather {}: Loaded settings - {} weather properties, {} colors, {} fog properties",
 					GetEditorID(),
@@ -458,21 +450,22 @@ void WeatherWidget::LoadSettings()
 			settings.referenceEffect = loadRef("referenceEffectRef", editorWindow->referenceEffectWidgets, vanillaSettings.referenceEffect);
 
 		} catch (const nlohmann::json::exception& e) {
+			MarkLoadFailed();
 			logger::error("Weather {}: Failed to deserialize settings from JSON: {}", GetEditorID(), e.what());
 			// Fallback to vanilla/game values on exception
 			settings = vanillaSettings;
 			const std::string editorId = GetEditorID();
 			EditorWindow::GetSingleton()->ShowNotification(
-				std::vformat(T(TKEY("values_failed_to_load"), "Some values failed to load for {}"), std::make_format_args(editorId)),
+				I18n::GetSingleton()->Format(TKEY("weather_load_failed"), { { "record", GetEditorID() } }, "Some values failed to load for {record}"),
 				Util::Colors::GetError(),
-				Util::Notifications::kDefaultDuration);
-			return;
+				3.0f);
 		}
 	} else {
 		settings = vanillaSettings;
 	}
 	InitializeInheritFlags();
-	originalSettings = settings;
+	if (!preserveSavedBaseline)
+		originalSettings = settings;
 	pendingReinit = true;
 	ApplyChanges();
 }
@@ -499,8 +492,6 @@ void WeatherWidget::SaveSettings()
 			logger::error("Weather {}: Serialized JSON missing atmosphereColors field!", GetEditorID());
 		} else if (!js.contains("clouds")) {
 			logger::error("Weather {}: Serialized JSON missing clouds field!", GetEditorID());
-		} else {
-			originalSettings = settings;
 		}
 
 	} catch (const nlohmann::json::exception& e) {
@@ -553,8 +544,7 @@ void WeatherWidget::SetWeatherValues()
 	// Lightning
 	data.thunderLightningBeginFadeIn = static_cast<uint8_t>(weatherProps["Thunder Lightning Begin Fade In"]);
 	data.thunderLightningEndFadeOut = static_cast<uint8_t>(weatherProps["Thunder Lightning End Fade Out"]);
-	auto& thunderFrequency = weatherProps["Thunder Lightning Frequency"];
-	thunderFrequency = std::clamp(thunderFrequency, kMinThunderLightningFrequency, static_cast<int>(UINT8_MAX));
+	const auto thunderFrequency = std::clamp(weatherProps["Thunder Lightning Frequency"], kMinThunderLightningFrequency, static_cast<int>(UINT8_MAX));
 	data.thunderLightningFrequency = static_cast<int8_t>(static_cast<uint8_t>(thunderFrequency));
 	Float3ToColor(weatherColors["Lightning Color"], weather->data.lightningColor);
 
@@ -1000,9 +990,6 @@ void WeatherWidget::DrawCloudSettings()
 	bool changed = false;
 	bool enableChanged = false;
 
-	// OpenOnArrow|OpenOnDoubleClick prevents accidental collapse when clicking
-	// the [Enabled] badge area that overlaps the right side of the header.
-	constexpr ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow | ImGuiTreeNodeFlags_OpenOnDoubleClick;
 	const char* kEnabledBadge = T(TKEY("enabled_badge"), "[Enabled]");
 
 	for (int i = 0; i < TESWeather::kTotalLayers; i++) {
@@ -1031,7 +1018,7 @@ void WeatherWidget::DrawCloudSettings()
 			ImGui::PushStyleColor(ImGuiCol_HeaderActive, targetHeaderColor);
 		}
 		const auto layerLabel = WeatherSetting::CloudLayerLabel(i);
-		bool layerOpen = ImGui::CollapsingHeader(std::format("{}###{}", layerLabel, layerId).c_str(), flags);
+		bool layerOpen = ImGui::CollapsingHeader(std::format("{}###{}", layerLabel, layerId).c_str());
 		if (isTarget) {
 			ImGui::PopStyleColor(3);
 			if (auto& view = View(); view.scrollToHighlighted) {
@@ -1506,8 +1493,9 @@ void WeatherWidget::InheritAllFromParent()
 
 	const std::string parentId = parentWidget->GetEditorID();
 	EditorWindow::GetSingleton()->ShowNotification(
-		std::vformat(T(TKEY("inherited_all_settings"), "Inherited all settings from {}"), std::make_format_args(parentId)),
-		Util::Colors::GetSuccess());
+		I18n::GetSingleton()->Format(TKEY("inherited_all_settings"), { { "record", parentWidget->GetEditorID() } }, "Inherited all settings from {record}"),
+		Util::Colors::GetSuccess(),
+		3.0f);
 }
 
 void WeatherWidget::ApplyChanges()
@@ -1595,34 +1583,7 @@ std::vector<Widget::SearchResult> WeatherWidget::CollectSearchableSettings() con
 	results.push_back({ T(TKEY("record_precipitation"), "Precipitation"), WeatherTab::kRecords, WeatherRecord::kPrecipitation });
 	results.push_back({ T(TKEY("record_visual_effect"), "Visual Effect"), WeatherTab::kRecords, WeatherRecord::kVisualEffect });
 
-	if (auto* sceneManager = SceneSettingsManager::GetSingleton()) {
-		const SceneSettingsManager::SceneContextId context{
-			.type = SceneSettingsManager::SceneContextType::Weather,
-			.weatherId = weather->GetFormID(),
-		};
-		for (const auto& entry : sceneManager->GetContextEntries(context)) {
-			std::string displayName = std::format("{}: {}", SceneSettingsManager::GetFeatureDisplayName(entry.featureShortName), entry.displayName);
-			if (entry.period != SceneSettingsManager::TimeOfDayPeriod::Count)
-				displayName = std::format("{} ({})", displayName, SceneSettingsManager::GetPeriodDisplayName(entry.period));
-			results.push_back({ std::move(displayName), WeatherTab::kSceneManager, entry.featureShortName });
-		}
-	}
-
 	return results;
-}
-
-void WeatherWidget::NavigateToSearchResult(const SearchResult& result)
-{
-	if (result.tabName == WeatherTab::kSceneManager) {
-		SceneSettingsUI::OpenSceneContext({
-											  .type = SceneSettingsManager::SceneContextType::Weather,
-											  .weatherId = weather->GetFormID(),
-										  },
-			result.settingId);
-		return;
-	}
-
-	Widget::NavigateToSearchResult(result);
 }
 
 ID3D11ShaderResourceView* WeatherWidget::GetCloudTexture(int layerIndex)
@@ -1634,7 +1595,7 @@ ID3D11ShaderResourceView* WeatherWidget::GetCloudTexture(int layerIndex)
 
 #undef I18N_KEY_PREFIX
 
-	const auto resourcePath = WeatherUtils::TexturePath::Normalize(WeatherUtils::TexturePath::BuildResourcePath(texturePath));
+	const auto resourcePath = Util::ToGameAssetPath(WeatherUtils::TexturePath::BuildResourcePath(texturePath));
 	auto [entry, inserted] = cloudTextureCache.try_emplace(resourcePath);
 	if (!inserted)
 		return entry->second.get();
@@ -1642,10 +1603,28 @@ ID3D11ShaderResourceView* WeatherWidget::GetCloudTexture(int layerIndex)
 	ID3D11ShaderResourceView* srv = nullptr;
 	ImVec2 textureSize;
 
-	if (Util::LoadDDSTextureFromFile(globals::d3d::device, resourcePath.c_str(), &srv, textureSize)) {
+	if (Util::LoadDDSTextureFromFile(globals::d3d::device, resourcePath.c_str(), &srv, textureSize, std::format("CSEditor::Cloud {} Layer {}", GetEditorID(), layerIndex).c_str())) {
 		entry->second.attach(srv);
 		return srv;
 	}
 
 	return nullptr;
+}
+
+void WeatherWidget::RestoreEdits(const UndoHistory::Snapshot& snapshot)
+{
+	const auto& restored = UndoHistory::Get<Settings>(snapshot);
+	pendingReinit = pendingReinit ||
+	                !std::equal(std::begin(settings.imageSpaceRefs), std::end(settings.imageSpaceRefs), std::begin(restored.imageSpaceRefs)) ||
+	                !std::equal(std::begin(settings.volumetricLightingRefs), std::end(settings.volumetricLightingRefs), std::begin(restored.volumetricLightingRefs)) ||
+	                settings.precipitationData != restored.precipitationData || settings.referenceEffect != restored.referenceEffect;
+	for (int layer = 0; layer < TESWeather::kTotalLayers; ++layer) {
+		pendingReinit = pendingReinit || settings.clouds[layer].enabled != restored.clouds[layer].enabled;
+		if (settings.clouds[layer].texturePath != restored.clouds[layer].texturePath) {
+			pendingReinit = true;
+		}
+	}
+	settings = restored;
+	ApplyChanges();
+	TrackEdits();
 }

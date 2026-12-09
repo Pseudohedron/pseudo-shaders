@@ -19,6 +19,7 @@
 #	define CLOUD_SHADOW_REGISTER t37
 #endif
 Texture3D<float> TexShadowVolume : register(t14);
+#include "Common/DirectionalIrradiance.hlsli"
 #include "Common/FlareOcclusion.hlsli"
 #include "Common/Spherical Harmonics/SphericalHarmonics.hlsli"
 #include "PhysicalSky/CloudGeometry.hlsli"
@@ -26,6 +27,7 @@ Texture3D<float> TexShadowVolume : register(t14);
 #include "PhysicalSky/CloudNoise.hlsli"
 #include "PhysicalSky/Common.hlsli"
 #include "PhysicalSky/Lightning.hlsli"
+#include "PhysicalSky/PeriodicGrid.hlsli"
 #ifdef CLOUD_AP_SHADOW
 #	include "PhysicalSky/ApShadow.hlsli"
 #endif
@@ -68,7 +70,7 @@ struct VolumetricCloudData
 
 	float3 dirlightDir;
 	float bottomZ;
-	float3 previousCamera;
+	float4 previousCamera[2];
 	float planetRadius;
 
 	float lowestCloudAltitude;
@@ -123,7 +125,7 @@ struct VolumetricCloudData
 	float msTransportExtinction;
 
 	float4 cloudEvolution;
-	row_major float4x4 previousViewProj;
+	row_major float4x4 previousViewProj[2];
 
 	float4 ndfBoundaryRect;
 	float4 localNdfRect;
@@ -270,6 +272,7 @@ LocalNdfModelSample SampleLocalNdfModel(float2 worldXY, VolumetricCloudData info
 float3 ApplyLocalNdfModel(float3 model, LocalNdfModelSample local)
 {
 	float3 result = model;
+#ifndef NO_LOCAL_NDF
 	[loop] for (uint i = 0u; i < local.count; ++i)
 	{
 		const float4 endpoint = LocalNdfWeights[i];
@@ -283,11 +286,13 @@ float3 ApplyLocalNdfModel(float3 model, LocalNdfModelSample local)
 		}
 		result += endpoint.x * (shaped - model);
 	}
+#endif
 	return saturate(result);
 }
 
 bool HasLocalNdfInfluence(LocalNdfModelSample local)
 {
+#ifndef NO_LOCAL_NDF
 	[loop] for (uint i = 0u; i < local.count; ++i)
 	{
 		[branch] if (LocalNdfWeights[i].y > 0.0)
@@ -297,6 +302,7 @@ bool HasLocalNdfInfluence(LocalNdfModelSample local)
 		}
 		else if (TexLocalNdfModeling.SampleLevel(TransmittanceSampler, float3(local.uv, i), 0).a > 0.0) return true;
 	}
+#endif
 	return false;
 }
 
@@ -371,7 +377,7 @@ float3 GetCloudDirectionalLightColor()
 	// Top-of-atmosphere irradiance, before ground sunset dimming or attenuation.
 	if (SharedData::physSkyData.volCloudUseSun != 0)
 		return SharedData::physSkyData.sunlightColor;
-	return Color::Light(SharedData::DirLightColor.xyz);
+	return Color::DirectionalIrradiance();
 }
 
 RWTexture2D<float> RWTexTr : register(u0);
@@ -734,7 +740,7 @@ float CloudNdfProfile(inout NDFInfo ndf)
 	const float verticalProfile = max(topProfile * bottom, 0.0);
 	const float heightFade = saturate(ndf.height_fraction / info.coverageHeightRange);
 	const float exponent = lerp(lerp(lerp(info.coverageBottomPower, 1.0, heightFade), 1.0, saturate((ndf.storm - 0.15) * 20.0)), 1.0, heightFade);
-	const float coverageProfile = pow(ndf.coverage, exponent);
+	const float coverageProfile = pow(abs(ndf.coverage), exponent);
 	return verticalProfile * coverageProfile;
 }
 
@@ -780,19 +786,19 @@ NDFInfo sampleNDF(float2 worldXY, float2 anchoredXY, float profileAltitude)
 	const float3 heights = SampleCloudHeights(worldXY, anchoredXY);
 	const float minAltitude = heights.r;
 	const float maxAltitude = heights.g;
-	if (maxAltitude <= minAltitude || profileAltitude <= minAltitude || profileAltitude >= maxAltitude)
-		return ndf;
-	ndf.shaping_start = SampleCloudShapingStart(worldXY, anchoredXY, heights.b, info);
-	ndf.altitude = heights.rg;
-	ndf.height_fraction = saturate((profileAltitude - minAltitude) / (maxAltitude - minAltitude));
-	const float3 model = SampleWeatherCloudModel(worldXY, anchoredXY, ndf.height_fraction, info);
-	ndf.coverage = model.r;
-	if (ndf.coverage < 1e-8)
-		return ndf;
-	ndf.in_layer = true;
-	ndf.top_type = model.g * saturate(ndf.coverage * 10.0);
-	ndf.bottom_type = model.b;
-	ndf.dimension_profile = CloudNdfProfile(ndf);
+	if (profileAltitude > minAltitude && profileAltitude < maxAltitude) {
+		ndf.shaping_start = SampleCloudShapingStart(worldXY, anchoredXY, heights.b, info);
+		ndf.altitude = heights.rg;
+		ndf.height_fraction = saturate((profileAltitude - minAltitude) / (maxAltitude - minAltitude));
+		const float3 model = SampleWeatherCloudModel(worldXY, anchoredXY, ndf.height_fraction, info);
+		ndf.coverage = model.r;
+		if (ndf.coverage >= 1e-8) {
+			ndf.in_layer = true;
+			ndf.top_type = model.g * saturate(ndf.coverage * 10.0);
+			ndf.bottom_type = model.b;
+			ndf.dimension_profile = CloudNdfProfile(ndf);
+		}
+	}
 	return ndf;
 }
 
@@ -934,7 +940,7 @@ float sampleWeatherCloudDensity(
 	density_context.weather_height_fraction = 0.0;
 	density_context.storm_displacement = 0.0;
 
-	const float profileAltitude = CloudProfileAltitude(pos, FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius);
+	const float profileAltitude = CloudProfileAltitude(pos, FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius);
 	if (profileAltitude < cloud.lowestAltitude || profileAltitude > cloud.highestAltitude)
 		return 0.0;
 
@@ -963,7 +969,7 @@ float sampleWeatherCloudDensity(
 float3 sampleExternalSunTransmittance(float3 pos, float3 sun_dir)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	const float3 pos_planet = pos + float3(-FrameBuffer::CameraPosAdjust.xy, info.planetRadius);
+	const float3 pos_planet = pos + float3(-FrameBuffer::CameraPosAdjust[0].xy, info.planetRadius);
 
 	// Finite scene-shadow coverage would project a camera-following boundary into the cloud layer.
 	return SampleAtmosphereLightTr(TexTransmittance, TransmittanceSampler, pos_planet, sun_dir, SharedData::physSkyData.diskAngularRadius[CloudDiskIndex()]);
@@ -1022,7 +1028,7 @@ void IntegrateCirrus(float3 position, float3 direction, float distance, float ph
 	const float density = CirrusDensity(position.xy, profile);
 	if (density <= 1e-10)
 		return;
-	const float3 shellPosition = position + float3(-FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius);
+	const float3 shellPosition = position + float3(-FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius);
 	const float3 normal = normalize(shellPosition);
 	const float lightCosine = dot(normal, info.dirlightDir);
 	const float viewCosine = dot(normal, direction);
@@ -1046,7 +1052,7 @@ void IntegrateCirrus(float3 position, float3 direction, float distance, float ph
 	const float sun = transmission * phase;
 	const float3 sunlight = sampleExternalSunTransmittance(position, info.dirlightDir) * GetCloudDirectionalLightColor();
 	const float ambientResponse = info.ambientStrength * (direction.z + 1.0) * pow(saturate(1.0 - profile * 0.3), 0.2);
-	const float3 ambientRadiance = CloudAmbientRadiance(position + float3(-FrameBuffer::CameraPosAdjust.xy, info.planetRadius), cloudAmbient) * ambientResponse;
+	const float3 ambientRadiance = CloudAmbientRadiance(position + float3(-FrameBuffer::CameraPosAdjust[0].xy, info.planetRadius), cloudAmbient) * ambientResponse;
 	const float stepTransmittance = exp(-viewDepth);
 	// The collapsed forward peak transports sheet radiance as well as sky radiance.
 	const float weight = CloudBackgroundTransmittance(transmittance, ambientEnabled ? ambientTransmittance : transmittance) * (1.0 - stepTransmittance);
@@ -1118,13 +1124,13 @@ float2 CloudReflectionInterval(float3 eye, float3 direction, float begin, float 
 	{
 		[unroll] for (int x = -1; x <= 1; ++x)
 		{
-			const int2 address = ((cell + int2(x, y)) % int2(tiles) + int2(tiles)) % int2(tiles);
+			const int2 address = int2(WrapPeriodicCell(cell + int2(x, y), tiles));
 			const float2 tile = TexCloudHeightBoundsTiles.Load(int3(address, 0)).xy;
 			heights = float2(min(heights.x, tile.x), max(heights.y, tile.y));
 		}
 	}
 	const float2 altitude = lerp(info.lowCloudBaseAltitude, info.lowCloudTopAltitude, heights);
-	const float3 relativeEye = eye - float3(FrameBuffer::CameraPosAdjust.xy, 0);
+	const float3 relativeEye = eye - float3(FrameBuffer::CameraPosAdjust[0].xy, 0);
 	const CloudRaySegments segments = GetCloudRaySegments(relativeEye, direction,
 		altitude.x - GAME_UNITS_PER_METER, altitude.y + GAME_UNITS_PER_METER, info);
 	const float2 nearInterval = float2(max(begin, segments.nearSegment.x), min(blockEnd, segments.nearSegment.y));
@@ -1148,25 +1154,19 @@ float2 ClipCloudBoundary(float2 segment, float4 boundary)
 	return segment;
 }
 
-VolumetricCloudResult RenderVolumetricCloudRay(float3 direction, float3 eye, float sceneDistance, float2 jitter, float apShadow, float4 boundary, float angularFootprint, float2 raySegment = float2(0.0, 1.0))
+void RenderVolumetricCloudRay(out VolumetricCloudResult result, float3 direction, float3 eye, float sceneDistance, float2 jitter, float apShadow, float4 boundary, float angularFootprint, float2 raySegment = float2(0.0, 1.0))
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	VolumetricCloudResult result;
-	result.lightning = 0.0;
+	result = (VolumetricCloudResult)0;
 	result.transmittance = 1.0;
-	result.lum = 0.0;
 #ifdef CLOUD_REFLECTION
-	result.transportLum = 0.0;
 	result.rawTransmission = 1.0;
-	result.integralWeights = 0.0;
 	const float stopTransmission = 0.0001;
 #else
 	const float stopTransmission = 0.1;
 #endif
-	result.motionMetadata = 0.0;
-	result.stormMotion = 0.0;
 	bool sceneLimited = sceneDistance > 0.0;
-	const float3 planetEye = eye + float3(-FrameBuffer::CameraPosAdjust.xy, info.planetRadius);
+	const float3 planetEye = eye + float3(-FrameBuffer::CameraPosAdjust[0].xy, info.planetRadius);
 	const float2 ground = IntersectSpherePair(planetEye, direction, info.planetRadius);
 	if (dot(planetEye, direction) < 0.0 && ground.y > 0.0) {
 		sceneDistance = sceneLimited ? min(sceneDistance, max(ground.x, 0.0)) : max(ground.x, 0.0);
@@ -1175,7 +1175,7 @@ VolumetricCloudResult RenderVolumetricCloudRay(float3 direction, float3 eye, flo
 	const bool localRay = LocalNdfIntersectsRay(eye.xy, direction.xy, info);
 	const float traceBottom = localRay ? info.lowCloudTraceBottomAltitude : info.lowCloudBaseAltitude;
 	const float traceTop = localRay ? info.lowCloudTraceTopAltitude : info.lowCloudTopAltitude;
-	const float3 cloudEye = float3(eye.xy - FrameBuffer::CameraPosAdjust.xy, eye.z);
+	const float3 cloudEye = float3(eye.xy - FrameBuffer::CameraPosAdjust[0].xy, eye.z);
 	const CloudRaySegments bounds = GetCloudRaySegments(cloudEye, direction, traceBottom, traceTop, info);
 	CloudRaySegments low = bounds;
 	float2 stormInterval = CloudStormRayInterval(eye, direction);
@@ -1262,10 +1262,10 @@ VolumetricCloudResult RenderVolumetricCloudRay(float3 direction, float3 eye, flo
 	// No weather support intersects this ray. Keep the boundary/depth metadata
 	// above, but avoid walking the empty shell and setting up its lighting.
 	if (info.localNdfAltitude.z <= 0.0 && weatherCandidate.length <= 0.0)
-		return result;
+		return;
 #endif
 	if (low.length <= 0.0 && !cirrusPending)
-		return result;
+		return;
 
 	// Split the volume at the sheet so camera altitude and NDF bounds cannot reverse compositing order.
 	float4 boundaries = float4(low.nearSegment, low.farSegment);
@@ -1558,7 +1558,6 @@ VolumetricCloudResult RenderVolumetricCloudRay(float3 direction, float3 eye, flo
 #	endif
 	}
 #endif
-	return result;
 }
 
 // clang-format off
@@ -1636,7 +1635,7 @@ float ShadowExtinction(float lowExtinction, NDFInfo ndf, float middleExtinction)
 	float localExtinction = 0.0;
 	float accumulated_density = 0.0;
 	if (is_valid) {
-		const float2 center = CloudShadowVolume::GridCenter(FrameBuffer::CameraPosAdjust.xy, info.shadowVolumeRange, dims.xy);
+		const float2 center = CloudShadowVolume::GridCenter(FrameBuffer::CameraPosAdjust[0].xy, info.shadowVolumeRange, dims.xy);
 		const float3 pos = float3(center + (thread_uv.xy - 0.5) * info.shadowVolumeRange, info.shadowVolumeBottom + shadow_thickness * thread_uv.z);
 
 		// Fetch only density represented inside this finite shadow volume. Prefixes
@@ -1712,7 +1711,7 @@ float ShadowExtinction(float lowExtinction, NDFInfo ndf, float middleExtinction)
 	const float3 uvIncrement = increment * rcpDims;
 	const float3 startUv = (start + 0.5) * rcpDims;
 	const float stepLength = length(uvIncrement * scale);
-	const float2 center = CloudShadowVolume::GridCenter(FrameBuffer::CameraPosAdjust.xy, info.shadowVolumeRange, dims.xy);
+	const float2 center = CloudShadowVolume::GridCenter(FrameBuffer::CameraPosAdjust[0].xy, info.shadowVolumeRange, dims.xy);
 	const CloudLayer layer = GetCloudLayer(info);
 	float accumulated = 0.0;
 	uint previousSegment = 0u;
@@ -1773,12 +1772,12 @@ groupshared float ShadowMeanSamples[64];
 	RWCloudShadowMean.GetDimensions(width, height);
 	uint3 dims;
 	TexShadowVolume.GetDimensions(dims.x, dims.y, dims.z);
-	const float2 center = CloudShadowVolume::GridCenter(FrameBuffer::CameraPosAdjust.xy, info.shadowVolumeRange, dims.xy);
+	const float2 center = CloudShadowVolume::GridCenter(FrameBuffer::CameraPosAdjust[0].xy, info.shadowVolumeRange, dims.xy);
 	const float2 uv = (float2(lane % 8u, lane / 8u) + 0.5) / 8.0;
 	const float altitude = lerp(info.shadowVolumeBottom, info.shadowVolumeTop, float(group.y) / (height - 2u));
 	float3 pos = float3(center + (uv - 0.5) * info.shadowVolumeRange, altitude);
-	pos.z -= CloudCurvatureOffset(pos.xy - FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius);
-	const float3 origin = float3(pos.xy - FrameBuffer::CameraPosAdjust.xy, pos.z);
+	pos.z -= CloudCurvatureOffset(pos.xy - FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius);
+	const float3 origin = float3(pos.xy - FrameBuffer::CameraPosAdjust[0].xy, pos.z);
 	const float3 direction = info.dirlightDir;
 	const float2 outer = IntersectCloudBelow(origin, direction, info.shadowVolumeTop, info.cloudCurvatureRadius);
 	const float2 inner = IntersectCloudBelow(origin, direction, info.shadowVolumeBottom, info.cloudCurvatureRadius);

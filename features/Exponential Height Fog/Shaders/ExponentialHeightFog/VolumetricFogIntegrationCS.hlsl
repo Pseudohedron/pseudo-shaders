@@ -11,11 +11,16 @@ RWTexture3D<float4> IntegratedLightScattering : register(u0);
 	float accumulatedTransmittance = 1.0f;
 	float accumulatedDepth = 0.0f;
 
+	uint eyeIndex;
 	float previousDepth;
-	float3 previousPositionWS = ExponentialHeightFog::ComputeCellWorldPosition(uint3(dispatchID.xy, 0), float3(0.5f, 0.5f, 0.0f), previousDepth);
+	float3 previousPositionWS = ExponentialHeightFog::ComputeCellWorldPosition(uint3(dispatchID.xy, 0), float3(0.5f, 0.5f, 0.0f), eyeIndex, previousDepth);
+
 #if defined(VOLUMETRIC_FOG_FAR_GRID)
 	float nearGridStartDepth = (1.0f - VolumetricFogGridZParams.y) / max(VolumetricFogGridZParams.x, 1e-20f);
 	accumulatedDepth = length(previousPositionWS) * max(previousDepth - nearGridStartDepth, 0.0f) / max(previousDepth, 1e-5f);
+#else
+	if (ExponentialHeightFog::GetVolumetricStartDistance() == 0.0f)
+		previousPositionWS = 0.0f.xxx;
 #endif
 
 	[loop] for (uint layerIndex = 0; layerIndex < VolumetricFogGridSize.z; layerIndex++)
@@ -23,8 +28,9 @@ RWTexture3D<float4> IntegratedLightScattering : register(u0);
 		uint3 layerCoordinate = uint3(dispatchID.xy, layerIndex);
 		float4 scatteringAndExtinction = LightScattering[layerCoordinate];
 
+		uint layerEyeIndex;
 		float layerDepth;
-		float3 layerPositionWS = ExponentialHeightFog::ComputeCellWorldPosition(layerCoordinate, 0.5f.xxx, layerDepth);
+		float3 layerPositionWS = ExponentialHeightFog::ComputeCellWorldPosition(layerCoordinate, float3(0.5f, 0.5f, 1.0f), layerEyeIndex, layerDepth);
 		float stepLength = length(layerPositionWS - previousPositionWS);
 		previousPositionWS = layerPositionWS;
 

@@ -8,7 +8,7 @@ namespace ScreenSpaceShadows
 		return ScreenSpaceShadowsTexture.Load(int3(int2(screenPosition.xy), 0)).xy;
 	}
 
-	float GetScreenSpaceShadow(float3 screenPosition, float2 uv, float noise)
+	float GetScreenSpaceShadow(float3 screenPosition, float2 uv, float noise, uint eyeIndex)
 	{
 		return GetScreenSpaceShadows(screenPosition, uv, noise).x;
 	}
@@ -19,7 +19,7 @@ namespace ScreenSpaceShadows
 		float weight = saturate(4.0 * faceNdotL);
 		float shadow = 1.0;
 		[branch] if (weight > 0.0)
-			shadow = lerp(1.0, GetScreenSpaceShadow(screenPosition, uv, noise), weight);
+			shadow = lerp(1.0, GetScreenSpaceShadows(screenPosition, uv, noise).x, weight);
 		return shadow;
 	}
 }

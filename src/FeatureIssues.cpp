@@ -1,23 +1,27 @@
 #include "FeatureIssues.h"
-#include "Feature.h"
-
 #include "CSEditor/Browser/BrowserWidgets.h"
-#include "I18n/I18n.h"
-#include "Menu.h"
+#include "Feature.h"
 #include "Menu/Icons/helpers/IconFonts.h"
 #include "Menu/MenuIcons.h"
+
+#include "I18n/I18n.h"
+#include "Menu.h"
 #include "State.h"
 #include "Util.h"
 #include "Utils/UI.h"
+
+#include <mutex>
 
 namespace FeatureIssues
 {
 	// Forward declarations
 	static void DrawFeatureIssue(const FeatureIssueInfo& issue, const ImVec4& color);
 	static bool IsVersionMismatchForCoreFeature(const FeatureIssueInfo& issue);
+	static std::string GetFilePathForDisplay(const std::string& path);
 
 	// Static storage for feature issues
 	static std::vector<FeatureIssueInfo> s_featureIssues;
+	static std::mutex s_featureIssuesMutex;
 	static std::string s_pendingIssueRemoval;
 
 	// Cache for feature lookup to avoid repeated iterations
@@ -48,21 +52,62 @@ namespace FeatureIssues
 
 	static FeatureLookupCache s_featureLookupCache;
 
+	static void ReplaceAll(std::string& value, std::string_view from, std::string_view to)
+	{
+		for (auto position = value.find(from); position != std::string::npos; position = value.find(from, position + to.size())) {
+			value.replace(position, from.size(), to);
+		}
+	}
+
+	static std::string GetFilePathForDisplay(const std::string& path)
+	{
+		std::string displayPath = path;
+		const auto dataLabel = std::format("[{} data]", Plugin::DISPLAY_NAME);
+		ReplaceAll(displayPath, "Community Shaders", dataLabel);
+		ReplaceAll(displayPath, "CommunityShaders", dataLabel);
+		ReplaceAll(displayPath, "CSDevTestUnknownFeature", "OSDevTestUnknownFeature");
+		ReplaceAll(displayPath, "CSEditor", "[OS Editor]");
+		ReplaceAll(displayPath, "CSUtility", "[OS Utility]");
+		return displayPath;
+	}
+
+	static std::string GetIssueTextForDisplay(std::string text)
+	{
+		ReplaceAll(text, "Community Shaders", Plugin::DISPLAY_NAME);
+		ReplaceAll(text, "CommunityShaders", Plugin::DISPLAY_NAME);
+		ReplaceAll(text, "CSDevTestUnknownFeature", "OSDevTestUnknownFeature");
+		ReplaceAll(text, "CS Editor", "OS Editor");
+		ReplaceAll(text, "CS Utility", "OS Utility");
+		ReplaceAll(text, "CSEditor", "OS Editor");
+		ReplaceAll(text, "CSUtility", "OS Utility");
+		return text;
+	}
+
+	static std::string GetFeatureNameForDisplay(const std::string& featureName)
+	{
+		if (auto* feature = s_featureLookupCache.FindFeature(featureName))
+			return feature->GetDisplayName();
+		if (featureName == "CSDevTestUnknownFeature")
+			return "OSDevTestUnknownFeature";
+		return featureName;
+	}
+
 	// Known obsolete features data
+	static const auto kBuiltIntoPlugin = std::format("This functionality is now built into {}. Remove the old feature as it's no longer needed.", Plugin::DISPLAY_NAME);
 	static const std::map<std::string, FeatureIssueInfo> s_obsoleteFeatureData = {
 		{ "ComplexParallaxMaterials", { .shortName = "ComplexParallaxMaterials",
 										  .displayName = "Complex Parallax Materials",
 										  .rejectionReason = "Integrated into ExtendedMaterials feature",
 										  .replacementFeature = "ExtendedMaterials",
-										  .userMessage = "This functionality is now built into Community Shaders. Remove the old feature as it's no longer needed.",
+										  .userMessage = kBuiltIntoPlugin,
 										  .removedInVersion = { 1, 0, 0 },
 										  .modifiedShaderDirectory = false,
 										  .issueType = FeatureIssueInfo::IssueType::OBSOLETE } },
 		{ "TreeLODLighting", { .shortName = "TreeLODLighting",
 								 .displayName = "Tree LOD Lighting",
-								 .rejectionReason = "Functionality integrated into base CS lighting system",
+								 .rejectionReason = std::format("Functionality integrated into the base {} lighting system", Plugin::DISPLAY_NAME),
 								 .replacementFeature = "",
-								 .userMessage = "This functionality is now built into Community Shaders. Remove the old feature as it's no longer needed.",
+								 .userMessage = kBuiltIntoPlugin,
 								 .removedInVersion = { 1, 0, 0 },
 								 .modifiedShaderDirectory = true,
 								 .issueType = FeatureIssueInfo::IssueType::OBSOLETE } },
@@ -92,9 +137,9 @@ namespace FeatureIssues
 							   .issueType = FeatureIssueInfo::IssueType::OBSOLETE } },
 		{ "DistantTreeLighting", { .shortName = "DistantTreeLighting",
 									 .displayName = "Distant Tree Lighting",
-									 .rejectionReason = "Replaced by TreeLODLighting, which was later integrated into CS core",
+									 .rejectionReason = std::format("Replaced by TreeLODLighting, which was later integrated into {} core", Plugin::DISPLAY_NAME),
 									 .replacementFeature = "",
-									 .userMessage = "This functionality is now built into Community Shaders. Remove the old feature as it's no longer needed.",
+									 .userMessage = kBuiltIntoPlugin,
 									 .removedInVersion = { 0, 8, 0 },
 									 .modifiedShaderDirectory = true,
 									 .issueType = FeatureIssueInfo::IssueType::OBSOLETE } }
@@ -105,14 +150,31 @@ namespace FeatureIssues
 		return s_featureIssues;
 	}
 
+	std::vector<std::string> GetRejectedFeatureNames()
+	{
+		const std::scoped_lock lock(s_featureIssuesMutex);
+		std::vector<std::string> names;
+		for (const auto& issue : s_featureIssues) {
+			if (issue.IsObsolete() || issue.IsVersionMismatch() || issue.IsUnknown())
+				names.push_back(issue.displayName.empty() ? issue.shortName : issue.displayName);
+		}
+		return names;
+	}
+
 	void ClearFeatureIssues()
 	{
+		const std::scoped_lock lock(s_featureIssuesMutex);
 		s_featureIssues.clear();
 	}
 
 	bool HasFeatureIssues()
 	{
 		return !s_featureIssues.empty();
+	}
+
+	size_t CountLoadFailures()
+	{
+		return static_cast<size_t>(std::ranges::count_if(s_featureIssues, [](const FeatureIssueInfo& i) { return !i.IsConflict(); }));
 	}
 
 	bool HasObsoleteShaderModifyingFeatures()
@@ -209,10 +271,18 @@ namespace FeatureIssues
 		FeatureIssueInfo issue;
 		issue.shortName = shortName;
 		issue.version = version;
-		issue.rejectionReason = reason;
+		issue.rejectionReason = GetIssueTextForDisplay(reason);
 		issue.issueType = issueType;
 		issue.fileInfo = fileInfo;
 		issue.minimumVersionRequired = minimumVersionRequired;
+		issue.displayName = GetFeatureNameForDisplay(shortName);
+		if (issue.displayName == shortName) {
+			if (auto* feature = s_featureLookupCache.FindFeature(fileInfo.featureName)) {
+				issue.displayName = shortName;
+				if (const auto position = issue.displayName.find(fileInfo.featureName); position != std::string::npos)
+					issue.displayName.replace(position, fileInfo.featureName.size(), feature->GetDisplayName());
+			}
+		}
 
 		// Check if this "unknown" feature is actually a known obsolete feature
 		if (issueType == FeatureIssueInfo::IssueType::UNKNOWN) {
@@ -251,7 +321,7 @@ namespace FeatureIssues
 		if (!issue.replacementFeature.empty()) {
 			Feature* replacementFeatureObj = s_featureLookupCache.FindFeature(issue.replacementFeature);
 			if (replacementFeatureObj) {
-				issue.replacementFeatureDisplayName = replacementFeatureObj->GetName();
+				issue.replacementFeatureDisplayName = replacementFeatureObj->GetDisplayName();
 				issue.replacementFeatureInstalled = replacementFeatureObj->loaded;
 				issue.replacementFeatureModLink = replacementFeatureObj->IsCore() ? "" : replacementFeatureObj->GetFeatureModLink();
 			} else {
@@ -264,7 +334,7 @@ namespace FeatureIssues
 			if (issueType == FeatureIssueInfo::IssueType::VERSION_MISMATCH) {
 				Feature* featureObj = s_featureLookupCache.FindFeature(shortName);
 				if (featureObj) {
-					issue.replacementFeatureDisplayName = featureObj->GetName();
+					issue.replacementFeatureDisplayName = featureObj->GetDisplayName();
 					issue.replacementFeatureInstalled = false;  // Not installed (wrong version)
 					issue.replacementFeatureModLink = featureObj->IsCore() ? "" : featureObj->GetFeatureModLink();
 				} else {
@@ -277,6 +347,7 @@ namespace FeatureIssues
 		}
 
 		// Check for duplicates before adding
+		const std::scoped_lock lock(s_featureIssuesMutex);
 		auto existingIssue = std::find_if(s_featureIssues.begin(), s_featureIssues.end(),
 			[&shortName](const FeatureIssueInfo& existing) {
 				return existing.shortName == shortName;
@@ -346,6 +417,7 @@ namespace FeatureIssues
 	void DrawFeatureIssuesUI()
 	{
 		if (!s_pendingIssueRemoval.empty()) {
+			const std::scoped_lock lock(s_featureIssuesMutex);
 			std::erase_if(s_featureIssues, [](const FeatureIssueInfo& i) { return i.shortName == s_pendingIssueRemoval; });
 			s_pendingIssueRemoval.clear();
 		}
@@ -368,6 +440,8 @@ namespace FeatureIssues
 		std::vector<const FeatureIssueInfo*> obsoleteIssues;
 		std::vector<const FeatureIssueInfo*> versionIssues;
 		std::vector<const FeatureIssueInfo*> baselineIssues;
+		std::vector<const FeatureIssueInfo*> overrideIssues;
+		std::vector<const FeatureIssueInfo*> conflictIssues;
 
 		for (const auto& issue : featureIssues) {
 			if (issue.IsObsolete() && issue.ModifiedShaderDirectory()) {
@@ -382,13 +456,17 @@ namespace FeatureIssues
 				versionIssues.push_back(&issue);
 			} else if (issue.IsBaselineFailed()) {
 				baselineIssues.push_back(&issue);
+			} else if (issue.IsOverrideFailed()) {
+				overrideIssues.push_back(&issue);
+			} else if (issue.IsConflict()) {
+				conflictIssues.push_back(&issue);
 			}
 		}
 		// The issue sections on the left, the cleanup actions in a card on the right
 		const ImGuiStyle& style = ImGui::GetStyle();
 		const std::filesystem::path logPath = Util::PathHelpers::GetLogPath();
 		const char* featuresLabel = T("menu.issues.open_features_folder", "Open Features Folder");
-		const char* shadersLabel = T("menu.issues.open_shaders_directory", "Open Shaders Directory");
+		const char* shadersLabel = T("menu.issues.open_shaders_directory", "{brand} Directory");
 		const char* logsLabel = T("menu.issues.open_logs", "Open Logs");
 		const char* clearLabel = T("menu.issues.clear_issue_list", "Clear Issue List");
 		const float actionsWidth = std::max({ Util::MeasureLabeledButton(Icons::TI(MenuIcons::kFolder), featuresLabel),
@@ -419,23 +497,31 @@ namespace FeatureIssues
 			{ T("menu.issues.unknown_features_header", "Unknown Features"),
 				T("menu.issues.unknown_features_desc",
 					"The following features are not recognized and we tried to disable automatically. "
-					"They may be from development branches or newer CS versions. Since we cannot determine what files they may have modified, "
+					"They may be from development branches or newer {brand} versions. Since we cannot determine what files they may have modified, "
 					"they should be removed as a precaution to prevent potential shader compilation failures."),
 				theme.StatusPalette.Error, unknownIssues },
 			{ T("menu.issues.obsolete_features_header", "Obsolete Features"),
 				T("menu.issues.obsolete_features_desc",
 					"The following features are obsolete and disabled automatically. "
-					"These features have been removed or replaced in this CS version but do not modify core shaders."),
+					"These features have been removed or replaced in this {brand} version but do not modify core shaders."),
 				theme.StatusPalette.Warning, obsoleteIssues },
 			{ T("menu.issues.wrong_version_header", "Wrong Version Features"),
 				T("menu.issues.wrong_version_desc",
 					"The following features have version compatibility issues and were disabled automatically. Please check for any updates or if the feature is considered obsolete."),
 				theme.StatusPalette.Warning, versionIssues },
-			{ T("menu.issues.baseline_failures_header", "Baseline Preset Failures"),
+			{ T("menu.issues.baseline_failures_header", "Base Settings Preset Failures"),
 				T("menu.issues.baseline_failures_desc",
-					"These Baseline preset files failed to load or apply. Old-format feature overrides are not compatible anymore "
-					"and must be updated to the new Baseline format. Check the file format and content."),
+					"These Base Settings preset files failed to load or apply. Check the file format and content."),
 				theme.StatusPalette.Error, baselineIssues },
+			{ T("menu.issues.conflicts_header", "Conflicting Mods"),
+				T("menu.issues.conflicts_desc",
+					"The following features were disabled because a mod that cannot be used with them was detected. "
+					"Disable the feature to keep using the mod, or remove the mod and restart to use the feature."),
+				theme.StatusPalette.Warning, conflictIssues },
+			{ T("menu.issues.override_failures_header", "Override Failures"),
+				T("menu.issues.override_failures_desc",
+					"The following override files failed to load or apply. Check the file format and content."),
+				theme.StatusPalette.Error, overrideIssues },
 		};
 		// Each section stacks its title, description and features, with a rule between sections
 		bool firstShown = true;
@@ -447,8 +533,14 @@ namespace FeatureIssues
 			ImGui::PushID(section.title);
 			ImGui::TextColored(section.color, "%s", section.title);
 			Util::Text::WrappedSecondary("%s", section.description);
-			for (const auto* issue : section.issues)
+			for (const auto* issue : section.issues) {
 				DrawFeatureIssue(*issue, section.color);
+				if (issue->IsConflict()) {
+					ImGui::Indent();
+					ImGui::TextWrapped("%s", issue->rejectionReason.c_str());
+					ImGui::Unindent();
+				}
+			}
 			ImGui::PopID();
 		}
 
@@ -466,7 +558,7 @@ namespace FeatureIssues
 			if (!logPath.empty()) {
 				if (Util::LabeledButton("##OpenLogs", Icons::TI(MenuIcons::kLogs), logsLabel, buttonSize))
 					openPath(logPath);
-				Util::HoverTip(T("menu.issues.open_logs_tooltip", "Opens the CommunityShaders.log file for manual review."));
+				Util::HoverTip(T("menu.issues.open_logs_tooltip", "Opens the OpenShaders.log file for manual review."));
 			}
 			if (Util::LabeledButton("##ClearIssues", Icons::TI(ICON_TI_TRASH), clearLabel, buttonSize))
 				ClearFeatureIssues();
@@ -480,7 +572,7 @@ namespace FeatureIssues
 	{
 		return std::format("{}\n- {}\n- {}\n- {}\n- {}", T("menu.issues.general_actions", "General Actions:"),
 			T("menu.issues.use_open_features_folder", "Use 'Open Features Folder' to manually review INI files"),
-			T("menu.issues.use_open_shaders_directory", "Use 'Open Shaders Directory' to check for orphaned shader folders"),
+			T("menu.issues.use_open_shaders_directory", "Use '{brand} Directory' to check for orphaned shader folders"),
 			T("menu.issues.use_open_logs", "Use 'Open Logs' to manually review the logs"),
 			T("menu.issues.use_clear_issue_list", "Use 'Clear Issue List' to refresh after manual cleanup"));
 	}
@@ -516,10 +608,14 @@ namespace FeatureIssues
 		// Get theme colors directly
 		auto menu = Menu::GetSingleton();
 		const auto& theme = menu->GetTheme();
+		const auto iniPath = GetFilePathForDisplay(issue.iniPath);
+		const auto featureIniPath = GetFilePathForDisplay(issue.fileInfo.iniPath);
+		const auto shaderFolderPath = GetFilePathForDisplay(issue.fileInfo.deployedFolderPath);
+		const auto latestFilePath = GetFilePathForDisplay(issue.fileInfo.latestTimestampFile);
 
 		ImGui::PushID(issue.shortName.c_str());
 
-		// Show feature name with appropriate color, on the same line height as the row's buttons
+		// Show feature name with appropriate color
 		ImGui::AlignTextToFramePadding();
 		ImGui::Bullet();
 		ImGui::SameLine();
@@ -545,8 +641,8 @@ namespace FeatureIssues
 				ImGui::Spacing();
 			}
 
-			if (!issue.iniPath.empty()) {
-				ImGui::TextWrapped(T("menu.issues.ini_path", "INI Path: %s"), issue.iniPath.c_str());
+			if (!iniPath.empty()) {
+				ImGui::TextWrapped(T("menu.issues.ini_path", "INI Path: %s"), iniPath.c_str());
 				ImGui::Spacing();
 			}
 			if (!issue.version.empty()) {
@@ -576,10 +672,10 @@ namespace FeatureIssues
 				ImGui::TextColored(theme.Palette.Text, "%s", T("menu.issues.files_label", "Files:"));
 
 				if (issue.fileInfo.hasINI) {
-					ImGui::TextWrapped(T("menu.issues.ini_label", "INI: %s"), issue.fileInfo.iniPath.c_str());
+					ImGui::TextWrapped(T("menu.issues.ini_label", "INI: %s"), featureIniPath.c_str());
 				}
 				if (issue.fileInfo.hasDeployedFolder) {
-					ImGui::TextWrapped(T("menu.issues.shader_folder", "Shader Folder: %s"), issue.fileInfo.deployedFolderPath.c_str());
+					ImGui::TextWrapped(T("menu.issues.shader_folder", "Shader Folder: %s"), shaderFolderPath.c_str());
 					if (!issue.fileInfo.hlslFiles.empty()) {
 						ImGui::TextWrapped(T("menu.issues.hlsl_files_found", "HLSL Files: %zu found"), issue.fileInfo.hlslFiles.size());
 					}
@@ -590,8 +686,8 @@ namespace FeatureIssues
 					ImGui::Spacing();
 					ImGui::TextColored(theme.Palette.Text, "%s", T("menu.issues.last_modified", "Last Modified:"));
 					ImGui::TextWrapped(T("menu.issues.time_label", "Time: %s"), issue.fileInfo.timestampDisplay.c_str());
-					if (!issue.fileInfo.latestTimestampFile.empty()) {
-						ImGui::TextWrapped(T("menu.issues.file_label", "File: %s"), issue.fileInfo.latestTimestampFile.c_str());
+					if (!latestFilePath.empty()) {
+						ImGui::TextWrapped(T("menu.issues.file_label", "File: %s"), latestFilePath.c_str());
 					}
 				}
 			}
@@ -599,7 +695,7 @@ namespace FeatureIssues
 
 		// Handle replacement feature actions for obsolete features
 		if (issue.IsObsolete() && !issue.replacementFeature.empty()) {
-			// Show replacement info using friendly name with emphasis; the three parts wrap as one
+			// Show replacement info using friendly name with emphasis
 			const char* replacedPrefix = T("menu.issues.replaced_by_prefix", "(replaced by ");
 			const char* replacedSuffix = T("menu.issues.replaced_by_suffix", ")");
 			SameLineOrWrap(ImGui::CalcTextSize(replacedPrefix).x + ImGui::CalcTextSize(issue.replacementFeatureDisplayName.c_str()).x +
@@ -660,8 +756,7 @@ namespace FeatureIssues
 			SameLineOrWrap(ImGui::CalcTextSize(coreInstalled).x, wrapX);
 			ImGui::Text("%s", coreInstalled);
 			if (auto _tt = Util::HoverTooltipWrapper()) {
-				ImGui::TextWrapped("%s", T("menu.issues.core_feature_installed_tooltip",
-											 "This feature is already included as part of the core Community Shaders installation. Uninstall this feature with your mod manager."));
+				ImGui::TextWrapped("%s", T("menu.issues.core_feature_installed_tooltip", "This feature is already included as part of the core {brand} installation. Uninstall this feature with your mod manager."));
 			}
 		} else if (issue.IsVersionMismatch()) {
 			if (!issue.replacementFeatureModLink.empty()) {
@@ -745,8 +840,7 @@ namespace FeatureIssues
 		// Show delete button for:
 		// 1. Features that don't modify shader directories (safe to delete)
 		// 2. Obsolete features with replacements (user can install replacement after deletion)
-		bool canSafelyDelete = (!issue.ModifiedShaderDirectory() || (issue.IsObsolete() && !issue.replacementFeature.empty())) && !IsVersionMismatchForCoreFeature(issue);
-		// The legacy Overrides row has no file of its own, so Delete would only hide it.
+		bool canSafelyDelete = !issue.IsConflict() && (!issue.ModifiedShaderDirectory() || (issue.IsObsolete() && !issue.replacementFeature.empty())) && !IsVersionMismatchForCoreFeature(issue);
 		canSafelyDelete &= !issue.IsBaselineFailed() || issue.fileInfo.hasINI;
 		if (canSafelyDelete) {
 			SameLineOrWrap(ImGui::GetFrameHeight(), wrapX);
@@ -755,8 +849,9 @@ namespace FeatureIssues
 			                                T("menu.issues.delete_unknown_tooltip",
 												"Delete files for this unknown feature. WARNING: If this feature modified core shaders, deletion may not fix compilation issues.") :
 			                                T("menu.issues.delete_files_tooltip", "Delete all files associated with this feature (INI, shaders, etc.)");
-			if (Util::IconButton("##Delete", Icons::TI(ICON_TI_TRASH), deleteTooltip))
+			if (Util::IconButton("##Delete", Icons::TI(ICON_TI_TRASH), deleteTooltip)) {
 				ImGui::OpenPopup(confirmPopupId.c_str());
+			}
 
 			// Confirmation popup for deletion
 			if (auto popup = Util::CenteredPopupModal(confirmPopupId.c_str())) {
@@ -774,7 +869,7 @@ namespace FeatureIssues
 					ImGui::TextColored(theme.StatusPalette.Warning, "%s", T("menu.issues.compilation_persist_warning", "If compilation issues persist after deletion:"));
 					ImGui::BulletText("%s", T("menu.issues.uninstall_via_mod_manager", "Completely uninstall the feature via your mod manager"));
 					ImGui::BulletText("%s", T("menu.issues.check_modified_files", "Check for modified files in Data/Shaders/ (not in feature subfolders)"));
-					ImGui::BulletText("%s", T("menu.issues.reinstall_cs", "Consider reinstalling Community Shaders if issues persist"));
+					ImGui::BulletText("%s", T("menu.issues.reinstall_cs", "Consider reinstalling {brand} if issues persist"));
 					ImGui::Spacing();
 					ImGui::Separator();
 					ImGui::Spacing();
@@ -782,10 +877,10 @@ namespace FeatureIssues
 
 				ImGui::TextColored(theme.StatusPalette.Warning, "%s", T("menu.issues.this_will_delete", "This will delete:"));
 				if (issue.fileInfo.hasINI) {
-					ImGui::BulletText(T("menu.issues.ini_file_label", "INI file: %s"), issue.fileInfo.iniPath.c_str());
+					ImGui::BulletText(T("menu.issues.ini_file_label", "INI file: %s"), featureIniPath.c_str());
 				}
 				if (issue.fileInfo.hasDeployedFolder) {
-					ImGui::BulletText(T("menu.issues.shader_directory_label", "Shader directory: %s"), issue.fileInfo.deployedFolderPath.c_str());
+					ImGui::BulletText(T("menu.issues.shader_directory_label", "Shader directory: %s"), shaderFolderPath.c_str());
 					if (!issue.fileInfo.hlslFiles.empty()) {
 						ImGui::BulletText(T("menu.issues.hlsl_files_count", "%zu HLSL files"), issue.fileInfo.hlslFiles.size());
 					}
@@ -806,6 +901,15 @@ namespace FeatureIssues
 				if (Util::Button(T("menu.issues.cancel", "Cancel"), ImVec2(120, 0))) {
 					ImGui::CloseCurrentPopup();
 				}
+			}
+		}
+		if (issue.IsConflict()) {
+			SameLineOrWrap(SmallButtonWidth(T("menu.issues.disable_at_boot", "Disable at Boot")), wrapX);
+			if (ImGui::SmallButton(T("menu.issues.disable_at_boot", "Disable at Boot")) && globals::state->SetFeatureBootEnabled(issue.shortName, false)) {
+				s_pendingIssueRemoval = issue.shortName;
+			}
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T("menu.issues.disable_at_boot_tooltip", "Keep this feature off at boot so the conflicting mod can be used. You can enable it again from its page."));
 			}
 		}
 		if (issue.IsBaselineFailed()) {
@@ -830,7 +934,7 @@ namespace FeatureIssues
 		return feature ? feature->loaded : false;
 	}
 
-	std::string FeatureIssues::GetFeatureModLink(const std::string& featureName)
+	std::string GetFeatureModLink(const std::string& featureName)
 	{
 		Feature* feature = s_featureLookupCache.FindFeature(featureName);
 		if (feature && !feature->IsCore()) {
@@ -871,6 +975,9 @@ namespace FeatureIssues
 					AddFeatureIssue(feature->GetShortName(), feature->version, feature->failedLoadedMessage,
 						FeatureIssueInfo::IssueType::VERSION_MISMATCH, fileInfo);
 				}
+				if (!feature->loaded && !feature->conflictMessage.empty()) {
+					AddFeatureIssue(feature->GetShortName(), feature->version, feature->conflictMessage, FeatureIssueInfo::IssueType::CONFLICT);
+				}
 			}
 		}
 
@@ -883,6 +990,22 @@ namespace FeatureIssues
 					// Skip if this feature is in the active list (it will be processed normally)
 					if (activeFeatureNames.find(featureName) != activeFeatureNames.end()) {
 						continue;
+					}
+
+					// Skip VR feature when not in VR mode (it's a core feature)
+					if (featureName == "VR" && !globals::game::isVR) {
+						logger::info("Ignoring VR.ini in non-VR mode");
+						continue;
+					}
+
+					// Skip a known feature's ini when it's simply not supported on this
+					// runtime (e.g. a VR-incompatible feature's ini, shipped in the AIO
+					// to every platform) instead of misreporting it as unrecognized.
+					if (auto* known = Feature::FindRegisteredFeatureByShortName(featureName)) {
+						if (globals::game::isVR && !known->SupportsVR()) {
+							logger::info("Ignoring {}.ini, not supported on VR", featureName);
+							continue;
+						}
 					}
 
 					// This is an orphaned INI file - check if it's a known obsolete feature
@@ -907,7 +1030,7 @@ namespace FeatureIssues
 						// Unknown orphaned feature
 						FeatureFileInfo fileInfo = GetFeatureFileInfo(featureName);
 						AddFeatureIssue(featureName, "unknown",
-							std::format("{} is not recognized by this CS version", featureName),
+							std::format("{} is not recognized by this {} version", featureName, Plugin::DISPLAY_NAME),
 							FeatureIssueInfo::IssueType::UNKNOWN, fileInfo);
 
 						logger::warn("Found orphaned unknown feature INI: {}", featureName);
@@ -1025,23 +1148,24 @@ namespace FeatureIssues
 			for (const auto& testInfo : s_activeTestInis) {
 				bool exists = testInfo.stillExists();
 				bool deleted = testInfo.wasManuallyDeleted();
+				const auto featureDisplayName = GetFeatureNameForDisplay(testInfo.featureName);
 
 				if (exists) {
 					activeCount++;
 				} else if (deleted) {
 					deletedCount++;
-					deletedFeatures.push_back(testInfo.featureName);
+					deletedFeatures.push_back(featureDisplayName);
 				}
 
 				if (testInfo.testType.find("obsolete") != std::string::npos) {
 					obsoleteCount++;
-					obsoleteFeatures.push_back(testInfo.featureName + (deleted ? " (deleted)" : ""));
+					obsoleteFeatures.push_back(featureDisplayName + (deleted ? " (deleted)" : ""));
 				} else if (testInfo.testType.find("unknown") != std::string::npos) {
 					unknownCount++;
-					unknownFeatures.push_back(testInfo.featureName + (deleted ? " (deleted)" : ""));
+					unknownFeatures.push_back(featureDisplayName + (deleted ? " (deleted)" : ""));
 				} else if (testInfo.testType.find("version") != std::string::npos) {
 					versionCount++;
-					std::string versionInfo = testInfo.featureName;
+					std::string versionInfo = featureDisplayName;
 					if (!testInfo.originalVersion.empty()) {
 						versionInfo += " (was: " + testInfo.originalVersion + ")";
 					}
@@ -1557,76 +1681,69 @@ namespace FeatureIssues
 			auto* menu = Menu::GetSingleton();
 			const auto& themeSettings = menu->GetTheme();
 
-			{
+			auto sectionWrapper = Util::SectionWrapper(T("menu.issues.test.feature_issue_testing", "Feature Issue Testing"),
+				T("menu.issues.test.feature_issue_testing_desc", "These tools create test INI files to trigger all known feature issue types for testing purposes."),
+				themeSettings.Palette.Text);
+
+			if (sectionWrapper) {
+				const bool hasActiveTests = HasActiveTestInis();
+				if (hasActiveTests) {  // Warning section using theme colors
+					ImGui::PushStyleColor(ImGuiCol_Text, themeSettings.StatusPalette.RestartNeeded);
+					ImGui::TextWrapped("%s", T("menu.issues.test.active_inis_warning", "Test INI files are currently active. Restart {brand} to see feature issues."));
+					ImGui::PopStyleColor();  // Show detailed test state information
+					ImGui::Spacing();
+					ImGui::PushStyleColor(ImGuiCol_Text, themeSettings.StatusPalette.RestartNeeded);
+					ImGui::TextWrapped("%s", GetTestStateDescription().c_str());
+					ImGui::PopStyleColor();
+					ImGui::Spacing();
+				}
+
+				// Create Test INIs button
 				{
-					auto sectionWrapper = Util::SectionWrapper(
-						T("menu.issues.test.feature_issue_testing", "Feature Issue Testing"),
-						T("menu.issues.test.feature_issue_testing_desc",
-							"These tools create test INI files to trigger all known feature issue types for testing purposes."),
-						themeSettings.Palette.Text);
+					auto disableGuard = Util::DisableGuard(hasActiveTests);
+					auto buttonStyle = Util::StyledButtonWrapper(
+						themeSettings.Palette.FrameBorder,
+						themeSettings.StatusPalette.RestartNeeded,
+						themeSettings.StatusPalette.CurrentHotkey);
 
-					if (sectionWrapper) {
-						const bool hasActiveTests = HasActiveTestInis();
-						if (hasActiveTests) {  // Warning section using theme colors
-							ImGui::PushStyleColor(ImGuiCol_Text, themeSettings.StatusPalette.RestartNeeded);
-							ImGui::TextWrapped("%s", T("menu.issues.test.active_inis_warning",
-														 "Test INI files are currently active. Restart CS to see feature issues."));
-							ImGui::PopStyleColor();  // Show detailed test state information
-							ImGui::Spacing();
-							ImGui::PushStyleColor(ImGuiCol_Text, themeSettings.StatusPalette.RestartNeeded);
-							ImGui::TextWrapped("%s", GetTestStateDescription().c_str());
-							ImGui::PopStyleColor();
-							ImGui::Spacing();
-						}
+					if (ImGui::Button(T("menu.issues.test.create_test_inis", "Create Test INIs"), { -1, 0 })) {
+						auto testInis = CreateTestInis();
+						logger::info("Created {} test INI files for feature issue testing", testInis.size());
+					}
+				}
 
-						// Create Test INIs button
-						{
-							auto disableGuard = Util::DisableGuard(hasActiveTests);
-							auto buttonStyle = Util::StyledButtonWrapper(
-								themeSettings.Palette.FrameBorder,
-								themeSettings.StatusPalette.RestartNeeded,
-								themeSettings.StatusPalette.CurrentHotkey);
+				if (auto _tt = Util::HoverTooltipWrapper()) {
+					ImGui::Text("%s", T("menu.issues.test.create_test_inis_tooltip",
+										  "Creates test INI files that trigger all known feature issue cases:\n"
+										  "- Obsolete features (ComplexParallaxMaterials, TerrainBlending, etc.)\n"
+										  "- Unknown features (fake non-existent features)\n"
+										  "- Version mismatch (modifies existing feature version)\n"
+										  "Restart {brand} after creating to see the issues in action."));
+				}
 
-							if (Util::Button(T("menu.issues.test.create_test_inis", "Create Test Inis"), { -1, 0 })) {
-								auto testInis = CreateTestInis();
-								logger::info("Created {} test INI files for feature issue testing", testInis.size());
-							}
-						}
+				// Restore button
+				{
+					auto disableGuard = Util::DisableGuard(!hasActiveTests);
+					auto buttonStyle = Util::StyledButtonWrapper(
+						themeSettings.Palette.FrameBorder,
+						themeSettings.StatusPalette.Error,
+						themeSettings.StatusPalette.CurrentHotkey);
 
-						if (auto _tt = Util::HoverTooltipWrapper()) {
-							ImGui::Text("%s", T("menu.issues.test.create_test_inis_tooltip",
-												  "Creates test INI files that trigger all known feature issue cases:\n"
-												  "- Obsolete features (ComplexParallaxMaterials, TerrainBlending, etc.)\n"
-												  "- Unknown features (fake non-existent features)\n"
-												  "- Version mismatch (modifies existing feature version)\n"
-												  "Restart CS after creating to see the issues in action."));
-						}
-
-						// Restore button
-						{
-							auto disableGuard = Util::DisableGuard(!hasActiveTests);
-							auto buttonStyle = Util::StyledButtonWrapper(
-								themeSettings.Palette.FrameBorder,
-								themeSettings.StatusPalette.Error,
-								themeSettings.StatusPalette.CurrentHotkey);
-
-							if (Util::Button(T("menu.issues.test.restore", "Restore"), { -1, 0 })) {
-								auto& testInis = GetCurrentTestInis();
-								if (RestoreOriginalState(testInis)) {
-									logger::info("Successfully restored original state");
-								} else {
-									logger::warn("Some restoration operations failed");
-								}
-							}
-						}
-
-						if (auto _tt = Util::HoverTooltipWrapper()) {
-							ImGui::Text("%s", T("menu.issues.test.restore_tooltip",
-												  "Removes all test INI files and restores any modified INI files to their original state.\n"
-												  "This undoes all changes made by 'Create Test Inis'.\n"
-												  "Restart CS after restoring to see normal operation."));
+					if (Util::Button(T("menu.issues.test.restore", "Restore"), { -1, 0 })) {
+						auto& testInis = GetCurrentTestInis();
+						if (RestoreOriginalState(testInis)) {
+							logger::info("Successfully restored original state");
+						} else {
+							logger::warn("Some restoration operations failed");
 						}
 					}
+				}
+
+				if (auto _tt = Util::HoverTooltipWrapper()) {
+					ImGui::Text("%s", T("menu.issues.test.restore_tooltip",
+										  "Removes all test INI files and restores any modified INI files to their original state.\n"
+										  "This undoes all changes made by 'Create Test INIs'.\n"
+										  "Restart {brand} after restoring to see normal operation."));
 				}
 			}
 		}

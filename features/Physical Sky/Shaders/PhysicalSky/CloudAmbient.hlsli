@@ -76,7 +76,7 @@ namespace CloudAmbientTransport
 		if (CloudStormCount() > 0u || info.voxelCount > 0u)
 			verticalExtent = max(verticalExtent, (altitude.y - altitude.x) / (1.0 - 4.0 / grid.size.z));
 		grid.spacing = float3(extent / grid.size.xy, verticalExtent / grid.size.z);
-		const float3 center = float3(FrameBuffer::CameraPosAdjust.xy * GAME_UNIT_TO_M, 0.5 * (altitude.x + altitude.y));
+		const float3 center = float3(FrameBuffer::CameraPosAdjust[0].xy * GAME_UNIT_TO_M, 0.5 * (altitude.x + altitude.y));
 		grid.origin = floor(center / grid.spacing) * grid.spacing - 0.5 * float3(grid.size) * grid.spacing;
 		return grid;
 	}
@@ -107,13 +107,16 @@ namespace CloudAmbientTransport
 		const float rescale = moment == 0u ? 1.0 : (moment < 4u ? CloudAmbientPhase.z / max(previousPhase.z, 1e-6) : CloudAmbientPhase.w / max(previousPhase.w, 1e-6));
 		uvw = clamp(uvw, 0.5 / float3(grid.size), 1.0 - 0.5 / float3(grid.size));
 		uvw.z = (uvw.z + moment) / 9.0;
+		float3 value;
 		if (cascade == 0u)
-			return rescale * TexCloudAmbientSource0.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
-		if (cascade == 1u)
-			return rescale * TexCloudAmbientSource1.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
-		if (cascade == 2u)
-			return rescale * TexCloudAmbientSource2.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
-		return rescale * TexCloudAmbientSource3.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
+			value = TexCloudAmbientSource0.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
+		else if (cascade == 1u)
+			value = TexCloudAmbientSource1.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
+		else if (cascade == 2u)
+			value = TexCloudAmbientSource2.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
+		else
+			value = TexCloudAmbientSource3.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
+		return rescale * value;
 	}
 
 	float MomentBasis(uint index, float3 d)
@@ -148,12 +151,14 @@ namespace CloudAmbientTransport
 		[branch] if (CloudAmbientSHOnly != 0u)
 		{
 			SHSources(sky, lower);
-			return;
 		}
-		const float2 range = AltitudeRange();
-		const float row = 4.0 * sqrt(saturate((altitude - range.x) / max(range.y - range.x, 1.0)));
-		sky = TexCloudAmbientLighting.SampleLevel(TransmittanceSampler, float2((5.5 + row) / 512.0, 0.5 / 7.0), 0).rgb;
-		lower = TexCloudAmbientLighting.SampleLevel(TransmittanceSampler, float2((10.5 + row) / 512.0, 0.5 / 7.0), 0).rgb;
+		else
+		{
+			const float2 range = AltitudeRange();
+			const float row = 4.0 * sqrt(saturate((altitude - range.x) / max(range.y - range.x, 1.0)));
+			sky = TexCloudAmbientLighting.SampleLevel(TransmittanceSampler, float2((5.5 + row) / 512.0, 0.5 / 7.0), 0).rgb;
+			lower = TexCloudAmbientLighting.SampleLevel(TransmittanceSampler, float2((10.5 + row) / 512.0, 0.5 / 7.0), 0).rgb;
+		}
 	}
 
 	float3 MiddleSource(float3 pos, float2 opticalDepth)
@@ -177,13 +182,15 @@ namespace CloudAmbientTransport
 	{
 		MiddleEnvironment env = (MiddleEnvironment)0;
 		const VolumetricCloudData info = VolumetricCloudBuffer[0];
-		[branch] if (info.middleLayer.z <= 0.0) return env;
-		const float4 column = MiddleCloudColumn(pos.xy);
-		if (column.z <= 0.0)
-			return env;
-		env.depth = MiddleColumnDepths(column, pos);
-		env.bottom = MiddleBoundaryRadiance(float3(pos.xy, column.x - CloudCurvatureOffset(pos.xy - FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius)), float3(0, 0, 1), float2(env.depth.x + env.depth.y, 0));
-		env.top = MiddleBoundaryRadiance(float3(pos.xy, column.y - CloudCurvatureOffset(pos.xy - FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius)), float3(0, 0, -1), float2(0, env.depth.x + env.depth.y));
+		[branch] if (info.middleLayer.z > 0.0)
+		{
+			const float4 column = MiddleCloudColumn(pos.xy);
+			if (column.z > 0.0) {
+				env.depth = MiddleColumnDepths(column, pos);
+				env.bottom = MiddleBoundaryRadiance(float3(pos.xy, column.x - CloudCurvatureOffset(pos.xy - FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius)), float3(0, 0, 1), float2(env.depth.x + env.depth.y, 0));
+				env.top = MiddleBoundaryRadiance(float3(pos.xy, column.y - CloudCurvatureOffset(pos.xy - FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius)), float3(0, 0, -1), float2(0, env.depth.x + env.depth.y));
+			}
+		}
 		return env;
 	}
 
@@ -223,6 +230,7 @@ namespace CloudAmbientTransport
 
 	float3 ViewSource(float3 pos, float height, float extinction, float3 sky, float3 lower)
 	{
+		float3 source = 0.0;
 		[branch] if (CloudAmbientSHOnly != 0u)
 		{
 			// Estimate local optical depth toward each hemisphere. Limit the
@@ -230,36 +238,38 @@ namespace CloudAmbientTransport
 			const float transport = VolumetricCloudBuffer[0].msTransportExtinction;
 			const float2 depth = 64.0 * max(extinction, 0.0) * transport * float2(1.0 - saturate(height), saturate(height));
 			const float2 visibility = rcp(1.0 + depth);
-			return sky * visibility.x + lower * visibility.y;
+			source = sky * visibility.x + lower * visibility.y;
 		}
-		float3 source = 0.0;
-		float remaining = 1.0;
-		[loop] for (uint cascade = 0u; cascade < 4u && remaining > 0.001; ++cascade)
+		else
 		{
-			if (TexCloudAmbientLayout[uint2(1, cascade)].w == 0.0)
-				continue;
-			const Grid grid = StoredGrid(cascade, false);
-			const float3 uvw = (Coordinate(pos, cascade, false) - grid.origin) / (grid.spacing * float3(grid.size));
-			const float3 edge = min(uvw, 1.0 - uvw) * float3(grid.size);
-			const float blend = smoothstep(0.5, 3.5, min(edge.x, edge.y)) * smoothstep(0.0, 1.0, edge.z);
-			if (blend <= 0.0)
-				continue;
-			float3 value;
-			if (cascade == 0u)
-				value = TexCloudAmbientView0.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
-			else if (cascade == 1u)
-				value = TexCloudAmbientView1.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
-			else if (cascade == 2u)
-				value = TexCloudAmbientView2.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
-			else
-				value = TexCloudAmbientView3.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
-			source += remaining * blend * value;
-			remaining *= 1.0 - blend;
-		}
-		if (remaining > 0.001) {
-			const float3 eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, VolumetricCloudBuffer[0].bottomZ);
-			const float3 delta = pos - eye;
-			source += remaining * BoundarySource(delta * rsqrt(max(dot(delta, delta), 1e-8)), pos.z);
+			float remaining = 1.0;
+			[loop] for (uint cascade = 0u; cascade < 4u && remaining > 0.001; ++cascade)
+			{
+				if (TexCloudAmbientLayout[uint2(1, cascade)].w == 0.0)
+					continue;
+				const Grid grid = StoredGrid(cascade, false);
+				const float3 uvw = (Coordinate(pos, cascade, false) - grid.origin) / (grid.spacing * float3(grid.size));
+				const float3 edge = min(uvw, 1.0 - uvw) * float3(grid.size);
+				const float blend = smoothstep(0.5, 3.5, min(edge.x, edge.y)) * smoothstep(0.0, 1.0, edge.z);
+				if (blend <= 0.0)
+					continue;
+				float3 value;
+				if (cascade == 0u)
+					value = TexCloudAmbientView0.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
+				else if (cascade == 1u)
+					value = TexCloudAmbientView1.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
+				else if (cascade == 2u)
+					value = TexCloudAmbientView2.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
+				else
+					value = TexCloudAmbientView3.SampleLevel(TransmittanceSampler, uvw, 0).rgb;
+				source += remaining * blend * value;
+				remaining *= 1.0 - blend;
+			}
+			if (remaining > 0.001) {
+				const float3 eye = FrameBuffer::CameraPosAdjust[0].xyz - float3(0, 0, VolumetricCloudBuffer[0].bottomZ);
+				const float3 delta = pos - eye;
+				source += remaining * BoundarySource(delta * rsqrt(max(dot(delta, delta), 1e-8)), pos.z);
+			}
 		}
 		return source;
 	}
@@ -405,7 +415,7 @@ namespace CloudAmbientTransport
 		float3 pos = (grid.origin + (float3(index) + 0.5) * grid.spacing) * GAME_UNITS_PER_METER;
 		pos.z -= CloudCurvatureOffset(pos.xy - windCamera.zw, radius);
 		pos.xy += info.noiseWindOffset - windCamera.xy;
-		const float3 eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ);
+		const float3 eye = FrameBuffer::CameraPosAdjust[0].xyz - float3(0, 0, info.bottomZ);
 		const float3 displacement = pos - eye;
 		const float3 ray = displacement * rsqrt(max(dot(displacement, displacement), 1e-8));
 		const float2 previousPhase = TexCloudAmbientLayout[uint2(4, cascade)].zw;
@@ -474,7 +484,7 @@ groupshared float4 gAmbientIntervals[CLOUD_AMBIENT_SWEEP_THREADS];
 		if (sigma > 0.0) {
 			const float3 coordinate = grid.origin + (cell + 0.5) * grid.spacing;
 			float3 pos = coordinate * GAME_UNITS_PER_METER;
-			pos.z -= CloudCurvatureOffset(pos.xy - FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius);
+			pos.z -= CloudCurvatureOffset(pos.xy - FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius);
 			source = (medium.y / max(sigma, 1e-8)) * (CloudAmbientReset != 0u ? CloudAmbientTransport::BoundarySource(d, pos.z) : CloudAmbientTransport::Source(pos, d, true));
 		}
 	}
@@ -505,7 +515,7 @@ groupshared float4 gAmbientIntervals[CLOUD_AMBIENT_SWEEP_THREADS];
 		return;
 	const float altitude = (grid.origin.z + (index.z + 0.5) * grid.spacing.z) * GAME_UNITS_PER_METER;
 	const float2 xy = (grid.origin.xy + (float2(index.xy) + 0.5) * grid.spacing.xy) * GAME_UNITS_PER_METER;
-	const float3 position = float3(xy, altitude - CloudCurvatureOffset(xy - FrameBuffer::CameraPosAdjust.xy, VolumetricCloudBuffer[0].cloudCurvatureRadius));
+	const float3 position = float3(xy, altitude - CloudCurvatureOffset(xy - FrameBuffer::CameraPosAdjust[0].xy, VolumetricCloudBuffer[0].cloudCurvatureRadius));
 	const CloudAmbientTransport::MiddleEnvironment middle = CloudAmbientTransport::MiddleEnvironmentAt(position);
 	float3 q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0, q4 = 0.0;
 	float3 q5 = 0.0, q6 = 0.0, q7 = 0.0, q8 = 0.0;
@@ -551,24 +561,31 @@ groupshared float3 gAmbientReduction[512];
 groupshared uint3 gAmbientBins[512];
 groupshared float3 gAmbientWeights[512];
 groupshared float gAmbientBinWeight[512];
-[numthreads(512, 1, 1)] void buildCloudAmbientBoundary(uint lane : SV_GroupIndex, uint3 group : SV_GroupID) {
+static const uint kBoundaryBinCount = 26u;
+static const uint kBoundaryBinLanes = 16u;
+static const uint kBoundaryThreadCount = kBoundaryBinCount * kBoundaryBinLanes;
+
+[numthreads(kBoundaryThreadCount, 1, 1)] void buildCloudAmbientBoundary(uint lane : SV_GroupIndex, uint3 group : SV_GroupID) {
 	float weight = 0.0;
 	float3 selected = 0.0;
-	if (lane < 26u) {
+	if (lane < kBoundaryBinCount) {
 		selected = CloudAmbientTransport::OrientedDirection(lane, weight);
 		gAmbientDirections[lane] = selected;
 	}
 	GroupMemoryBarrierWithGroupSync();
-	float sampleWeight;
-	const float3 sampleDirection = CloudAmbientTransport::Direction(lane, sampleWeight);
-	const float3 radiance = TexCloudAmbientLighting[uint2(lane, group.y + 1u)].rgb;
-	uint3 bins;
-	float3 weights;
-	CloudAmbientTransport::BoundaryWeights(sampleDirection, bins, weights);
-	gAmbientBins[lane] = bins;
-	gAmbientWeights[lane] = sampleWeight * weights;
-	gAmbientColors[lane] = radiance;
-	gAmbientReduction[lane] = sampleWeight * radiance;
+	[unroll] for (uint sampleIndex = lane; sampleIndex < 512u; sampleIndex += kBoundaryThreadCount)
+	{
+		float sampleWeight;
+		const float3 sampleDirection = CloudAmbientTransport::Direction(sampleIndex, sampleWeight);
+		const float3 radiance = TexCloudAmbientLighting[uint2(sampleIndex, group.y + 1u)].rgb;
+		uint3 bins;
+		float3 weights;
+		CloudAmbientTransport::BoundaryWeights(sampleDirection, bins, weights);
+		gAmbientBins[sampleIndex] = bins;
+		gAmbientWeights[sampleIndex] = sampleWeight * weights;
+		gAmbientColors[sampleIndex] = radiance;
+		gAmbientReduction[sampleIndex] = sampleWeight * radiance;
+	}
 	GroupMemoryBarrierWithGroupSync();
 	[unroll] for (uint stride = 256u; stride > 0u; stride >>= 1u)
 	{
@@ -579,12 +596,12 @@ groupshared float gAmbientBinWeight[512];
 	if (lane == 0u)
 		gAmbientDirections[30] = gAmbientReduction[0];
 	GroupMemoryBarrierWithGroupSync();
-	const uint bin = lane / 16u;
-	const uint binLane = lane % 16u;
+	const uint bin = lane / kBoundaryBinLanes;
+	const uint binLane = lane % kBoundaryBinLanes;
 	float3 boundary = 0.0;
 	float solidAngle = 0.0;
-	if (bin < 26u) {
-		[loop] for (uint sampleIndex = binLane; sampleIndex < 512u; sampleIndex += 16u)
+	if (bin < kBoundaryBinCount) {
+		[loop] for (uint sampleIndex = binLane; sampleIndex < 512u; sampleIndex += kBoundaryBinLanes)
 		{
 			const float binWeight = dot(float3(gAmbientBins[sampleIndex] == bin), gAmbientWeights[sampleIndex]);
 			boundary += binWeight * gAmbientColors[sampleIndex];
@@ -594,7 +611,7 @@ groupshared float gAmbientBinWeight[512];
 	gAmbientReduction[lane] = boundary;
 	gAmbientBinWeight[lane] = solidAngle;
 	GroupMemoryBarrierWithGroupSync();
-	[unroll] for (uint binStride = 8u; binStride > 0u; binStride >>= 1u)
+	[unroll] for (uint binStride = kBoundaryBinLanes / 2u; binStride > 0u; binStride >>= 1u)
 	{
 		if (binLane < binStride) {
 			gAmbientReduction[lane] += gAmbientReduction[lane + binStride];
@@ -602,19 +619,19 @@ groupshared float gAmbientBinWeight[512];
 		}
 		GroupMemoryBarrierWithGroupSync();
 	}
-	if (lane < 26u) {
-		boundary = gAmbientReduction[lane * 16u] / max(gAmbientBinWeight[lane * 16u], 1e-8);
+	if (lane < kBoundaryBinCount) {
+		boundary = gAmbientReduction[lane * kBoundaryBinLanes] / max(gAmbientBinWeight[lane * kBoundaryBinLanes], 1e-8);
 		gAmbientBoundary[lane] = weight * boundary;
 	}
 	GroupMemoryBarrierWithGroupSync();
 	if (lane == 0u) {
 		float3 average = 0.0;
-		[unroll] for (uint averageDirection = 0u; averageDirection < 26u; ++averageDirection)
+		[unroll] for (uint averageDirection = 0u; averageDirection < kBoundaryBinCount; ++averageDirection)
 			average += gAmbientBoundary[averageDirection];
 		gAmbientDirections[31] = gAmbientDirections[30] / max(average, 1e-8);
 	}
 	GroupMemoryBarrierWithGroupSync();
-	if (lane < 26u) {
+	if (lane < kBoundaryBinCount) {
 		boundary *= gAmbientDirections[31];
 		gAmbientBoundary[lane] = weight * boundary;
 		RWCloudAmbientBoundary[uint2(lane, group.y + 1u)] = float4(boundary, 0.0);
@@ -624,7 +641,7 @@ groupshared float gAmbientBinWeight[512];
 		const float2 range = CloudAmbientTransport::AltitudeRange();
 		const float fraction = group.y * 0.25;
 		const float altitude = lerp(range.x, range.y, fraction * fraction);
-		const float3 position = float3(FrameBuffer::CameraPosAdjust.xy, altitude);
+		const float3 position = float3(FrameBuffer::CameraPosAdjust[0].xy, altitude);
 		const CloudAmbientTransport::MiddleEnvironment middle = CloudAmbientTransport::MiddleEnvironmentAt(position);
 		gAmbientBoundary[lane] = weight * CloudAmbientTransport::MiddleBoundary(middle, selected, boundary);
 		if (group.y == 0u)
@@ -633,7 +650,7 @@ groupshared float gAmbientBinWeight[512];
 	GroupMemoryBarrierWithGroupSync();
 	if (lane < 9u) {
 		float3 coefficient = 0.0;
-		[unroll] for (uint momentDirection = 0u; momentDirection < 26u; ++momentDirection)
+		[unroll] for (uint momentDirection = 0u; momentDirection < kBoundaryBinCount; ++momentDirection)
 			coefficient += CloudAmbientTransport::MomentBasis(lane, gAmbientDirections[momentDirection]) * gAmbientBoundary[momentDirection];
 		RWCloudAmbientBoundary[uint2(group.y, 6u + lane)] = float4(coefficient, 0.0);
 	}
@@ -645,7 +662,7 @@ groupshared float gAmbientBinWeight[512];
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	RWCloudAmbientLayout[uint2(0, CloudAmbientCascade)] = float4(grid.origin, grid.spacing.x);
 	RWCloudAmbientLayout[uint2(1, CloudAmbientCascade)] = float4(grid.spacing.z, grid.size.x, grid.size.z, 1.0);
-	RWCloudAmbientLayout[uint2(2, CloudAmbientCascade)] = float4(info.noiseWindOffset, FrameBuffer::CameraPosAdjust.xy);
+	RWCloudAmbientLayout[uint2(2, CloudAmbientCascade)] = float4(info.noiseWindOffset, FrameBuffer::CameraPosAdjust[0].xy);
 	RWCloudAmbientLayout[uint2(3, CloudAmbientCascade)] = float4(info.cloudCurvatureRadius, CloudAmbientIterations, 0, 0);
 	RWCloudAmbientLayout[uint2(4, CloudAmbientCascade)] = CloudAmbientPhase;
 }
@@ -682,7 +699,7 @@ groupshared float gAmbientBinWeight[512];
 		const float top = min(center.z + 0.5 * grid.spacing.z, heights.y);
 		if (top > bottom) {
 			const float profileAltitude = lerp(bottom, top, 0.5 + offset.z) * GAME_UNITS_PER_METER;
-			const float3 pos = float3(anchored, profileAltitude - CloudCurvatureOffset(anchored - FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius));
+			const float3 pos = float3(anchored, profileAltitude - CloudCurvatureOffset(anchored - FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius));
 			CloudDensityContext context;
 			// Middle cloud has an analytic ambient response and an external boundary
 			// filter. Exclude it here even where the altitude bands overlap.
@@ -704,7 +721,7 @@ groupshared float3 gAmbientHemispheres[512];
 	const float altitude = lerp(range.x, range.y, fraction * fraction);
 	const float3 atmosphere = d.z > 0.0 ? CloudAmbientSky(d, altitude) :
 	                                      CloudAmbientGround(d, TexCloudAmbientSH[int2(5, 0)].rgb, altitude);
-	const float3 radiance = CirrusBoundaryRadiance(float3(FrameBuffer::CameraPosAdjust.xy, altitude), d, atmosphere);
+	const float3 radiance = CirrusBoundaryRadiance(float3(FrameBuffer::CameraPosAdjust[0].xy, altitude), d, atmosphere);
 	RWCloudAmbientLighting[uint2(lane, group.y + 1u)] = float4(radiance, 0.0);
 	gAmbientReduction[lane] = weight * radiance;
 	gAmbientHemispheres[lane] = weight * radiance;

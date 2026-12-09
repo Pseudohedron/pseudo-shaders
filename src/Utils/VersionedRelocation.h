@@ -48,7 +48,8 @@ namespace Util::VersionedRelocation
 	/** @brief True if a_callSite holds a rel32 CALL to a_target, i.e. no other plugin or runtime change owns it. */
 	[[nodiscard]] inline bool IsCallTo(std::uintptr_t a_callSite, std::uintptr_t a_target) noexcept
 	{
-		return GetCallTarget(a_callSite) == a_target;
+		const auto target = GetCallTarget(a_callSite);
+		return target && target == a_target;
 	}
 
 	/** @brief True if the rel32 CALL at a_callSite targets code outside the game's executable segment, i.e. another plugin's hook. */

@@ -7,7 +7,7 @@
 /**
  * @brief Wind sway for DynDOLOD tree LOD.
  *
- * Keeps a wind clock that follows the weather and binds it to the vertex shader (b3) for Lighting and
+ * Keeps a wind clock that follows the weather and binds it to the vertex shader (b8) for Lighting and
  * Utility draws. The TREE_WIND define adds the matching vertex offset to Lighting.hlsl and Utility.hlsl,
  * so the colour, depth and shadow passes move together. The object LOD vertex shaders cannot tell tree
  * LOD apart at compile time, so each draw gets either the swaying (on) or the still (off) buffer.
@@ -20,7 +20,7 @@ private:
 public:
 	struct Settings
 	{
-		bool Enabled = true;
+		bool Enabled = false;
 		float Amplitude = 40.0f;
 		float BaseSpeed = 0.2f;
 		float WindSpeedGain = 0.7f;
@@ -67,6 +67,7 @@ public:
 	virtual inline std::string GetName() override { return "Tree Wind"; }
 	virtual inline std::string GetDisplayName() override { return T("feature.tree_wind.name", "Tree Wind"); }
 	virtual inline std::string GetShortName() override { return "TreeWind"; }
+	virtual bool SupportsVR() override { return true; }
 	virtual inline std::string_view GetShaderDefineName() override { return "TREE_WIND"; }
 	virtual inline bool HasShaderDefine(RE::BSShader::Type t) override
 	{
@@ -112,6 +113,8 @@ private:
 	std::unique_ptr<ConstantBuffer> windOnCB;
 	std::unique_ptr<ConstantBuffer> windOffCB;
 
+	bool canStreamWeights = false;
+	std::atomic_bool prepareModdedCrowns{ false };
 	TreeShapes::BendWeights bendWeights;
 	// Bend data of the tree LOD shape being drawn, nullptr for every other draw
 	ID3D11ShaderResourceView* drawBendWeights = nullptr;

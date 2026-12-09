@@ -18,9 +18,8 @@ foreach(
     ffx_frameinterpolation_x64
     ffx_opticalflow_x64
 )
-    # Frame interpolation and optical flow targets only exist when the SDK builds them, and each
-    # config needs its own folder: a multi-config generator (Visual Studio) would otherwise
-    # overwrite one config's lib with the other's.
+    # ffx_frameinterpolation_x64/ffx_opticalflow_x64 only exist when FFX_FI/FFX_OF are
+    # ON (Linux-ClangCL leaves them OFF), so guard on the target actually existing.
     if(TARGET ${_ffx_lib})
         set_target_properties(
             ${_ffx_lib}
@@ -61,5 +60,66 @@ if(NOT CMAKE_GENERATOR MATCHES "Visual Studio")
         endif()
     endforeach()
 endif()
+
+# The vendored SDK hardcodes its static libs' output to a single shared
+# ${CMAKE_HOME_DIRECTORY}/bin/ffx_sdk directory (see its CMakeLists.txt),
+# reused across every preset's separate build tree. Non-LTO presets
+# (Dev-Fast, PR) compile these objects without /GL, but Ninja's staleness
+# check only looks at its own object mtimes, not the flags baked into an
+# existing output; if a shipping preset (IPO ON, /GL) links to that shared
+# path afterward, a later non-LTO build can see its own (older) objects as
+# up to date and silently reuse the shipping /GL archive -> LNK4075
+# ("restarting link with /LTCG") -> LNK1218 under /WX. Give non-LTO presets
+# a build-tree-local output so they never share the shipping archive.
+if(MSVC AND NOT CMAKE_INTERPROCEDURAL_OPTIMIZATION)
+    foreach(
+        _ffx_target
+        ffx_backend_dx11_x64
+        ffx_fsr3_x64
+        ffx_fsr3upscaler_x64
+        ffx_frameinterpolation_x64
+        ffx_opticalflow_x64
+    )
+        if(TARGET ${_ffx_target})
+            set_target_properties(
+                ${_ffx_target}
+                PROPERTIES
+                    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/ffx_sdk"
+                    ARCHIVE_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/ffx_sdk"
+                    ARCHIVE_OUTPUT_DIRECTORY_RELEASE
+                        "${CMAKE_BINARY_DIR}/ffx_sdk"
+                    ARCHIVE_OUTPUT_DIRECTORY_RELWITHDEBINFO
+                        "${CMAKE_BINARY_DIR}/ffx_sdk"
+            )
+        endif()
+    endforeach()
+endif()
+
+# The vendored SDK's own headers/sources aren't held to this project's warning
+# policy: SYSTEM marks each target's include dirs so warnings in its headers
+# don't surface while compiling OUR sources that include them, and disabling
+# warnings-as-errors + dropping the level covers its own .cpp files (compiled
+# as part of these targets, not ours). No effect on the FFX-SDK repo itself.
+foreach(
+    _ffx_target
+    ffx_backend_dx11_x64
+    ffx_fsr3_x64
+    ffx_fsr3upscaler_x64
+    ffx_frameinterpolation_x64
+    ffx_opticalflow_x64
+)
+    if(TARGET ${_ffx_target})
+        set_target_properties(
+            ${_ffx_target}
+            PROPERTIES SYSTEM TRUE COMPILE_WARNING_AS_ERROR OFF
+        )
+        target_compile_options(
+            ${_ffx_target}
+            PRIVATE
+                "$<$<CXX_COMPILER_ID:MSVC>:/W0>"
+                "$<$<CXX_COMPILER_ID:Clang>:-w>"
+        )
+    endif()
+endforeach()
 
 target_link_libraries(${PROJECT_NAME} PRIVATE ffx_backend_dx11_x64 ffx_fsr3_x64)

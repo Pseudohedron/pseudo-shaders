@@ -1,18 +1,32 @@
 #include "BokehResources.h"
 #include "I18n/I18n.h"
 #include "Util.h"
+#include "Utils/FileSystem.h"
+#include "Utils/StringUtils.h"
 
 #include <DirectXTex.h>
 
 namespace
 {
-	constexpr float GOLDEN_RATIO_FRACTION = 0.61803398875f;
+	constexpr float GOLDEN_RATIO_FRACTION = 1.0f / std::numbers::phi_v<float>;
 	constexpr size_t APERTURE_DIRECTION_BINS = 256;
+	constexpr size_t MAX_BOKEH_SHAPE_DIMENSION = 1024;
 
 	float Fract(float value)
 	{
 		return value - std::floor(value);
 	}
+}
+
+void BokehResources::ClearShapeSlot(int index)
+{
+	if (index < 0 || index >= MAX_SHAPES)
+		return;
+
+	texBokehShapes[index].reset();
+	shapeSampleBuffers[index].reset();
+	shapeSampleRadiusScales[index] = 1.0f;
+	shapeSampleMaxRadii[index] = 1.0f;
 }
 
 void BokehResources::Setup()
@@ -47,6 +61,7 @@ void BokehResources::Setup()
 			.MaxLOD = D3D11_FLOAT32_MAX
 		};
 		DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, bokehSampler.put()));
+		Util::SetResourceName(bokehSampler.get(), "PostProcessing::Bokeh::Sampler");
 	}
 }
 
@@ -55,12 +70,13 @@ bool BokehResources::LoadTextureFromFile(const std::filesystem::path& path, int 
 	if (index < 0 || index >= MAX_SHAPES)
 		return false;
 
+	ClearShapeSlot(index);
+
 	auto device = globals::d3d::device;
 
 	DirectX::ScratchImage image;
 	try {
-		auto extension = path.extension().string();
-		std::transform(extension.begin(), extension.end(), extension.begin(), ::tolower);
+		const auto extension = Util::ToLowerAscii(path.extension().string());
 		if (extension == ".dds")
 			DX::ThrowIfFailed(DirectX::LoadFromDDSFile(path.c_str(), DirectX::DDS_FLAGS_NONE, nullptr, image));
 		else if (extension == ".tga")
@@ -72,27 +88,65 @@ bool BokehResources::LoadTextureFromFile(const std::filesystem::path& path, int 
 		return false;
 	}
 
-	ID3D11Resource* pRsrc = nullptr;
+	const auto& metadata = image.GetMetadata();
+	if (metadata.dimension != DirectX::TEX_DIMENSION_TEXTURE2D || metadata.arraySize != 1) {
+		logger::warn("BokehResources: Bokeh shape must be a single 2D texture: {}", path.string());
+		return false;
+	}
+	if (metadata.width > MAX_BOKEH_SHAPE_DIMENSION || metadata.height > MAX_BOKEH_SHAPE_DIMENSION) {
+		logger::warn(
+			"BokehResources: Bokeh shape exceeds the maximum {}x{} dimensions: {}",
+			MAX_BOKEH_SHAPE_DIMENSION,
+			MAX_BOKEH_SHAPE_DIMENSION,
+			path.string());
+		return false;
+	}
+	if (DirectX::IsPlanar(metadata.format)) {
+		logger::warn("BokehResources: Planar bokeh shape formats are not supported: {}", path.string());
+		return false;
+	}
+
+	winrt::com_ptr<ID3D11Resource> resource;
 	try {
-		DX::ThrowIfFailed(CreateTexture(device, image.GetImages(), image.GetImageCount(), image.GetMetadata(), &pRsrc));
+		DX::ThrowIfFailed(CreateTexture(device, image.GetImages(), image.GetImageCount(), metadata, resource.put()));
 	} catch (std::runtime_error& e) {
 		logger::warn("BokehResources: Error creating texture for bokeh shape {}: {}", path.string(), e.what());
 		return false;
 	}
 
-	texBokehShapes[index] = eastl::make_unique<Texture2D>(reinterpret_cast<ID3D11Texture2D*>(pRsrc));
+	winrt::com_ptr<ID3D11Texture2D> texture;
+	if (FAILED(resource->QueryInterface(IID_PPV_ARGS(texture.put())))) {
+		logger::warn("BokehResources: Bokeh shape is not a 2D texture: {}", path.string());
+		return false;
+	}
 
-	D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
-		.Format = texBokehShapes[index]->desc.Format,
-		.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
-		.Texture2D = {
-			.MostDetailedMip = 0,
-			.MipLevels = 1 }
-	};
-	texBokehShapes[index]->CreateSRV(srvDesc);
-	if (!BuildShapeSamples(image, index)) {
-		logger::warn("BokehResources: Failed to generate gather samples for bokeh shape {}", path.string());
-		texBokehShapes[index].reset();
+	auto resourceName = std::format("PostProcessing::Bokeh::Shape{}", index);
+	try {
+		texBokehShapes[index] = eastl::make_unique<Texture2D>(texture.detach(), resourceName.c_str());
+
+		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
+			.Format = texBokehShapes[index]->desc.Format,
+			.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+			.Texture2D = {
+				.MostDetailedMip = 0,
+				.MipLevels = 1 }
+		};
+		texBokehShapes[index]->CreateSRV(srvDesc);
+	} catch (std::runtime_error& e) {
+		logger::warn("BokehResources: Error creating texture view for bokeh shape {}: {}", path.string(), e.what());
+		ClearShapeSlot(index);
+		return false;
+	}
+
+	try {
+		if (!BuildShapeSamples(image, index)) {
+			logger::warn("BokehResources: Failed to generate gather samples for bokeh shape {}", path.string());
+			ClearShapeSlot(index);
+			return false;
+		}
+	} catch (std::runtime_error& e) {
+		logger::warn("BokehResources: Error generating gather samples for bokeh shape {}: {}", path.string(), e.what());
+		ClearShapeSlot(index);
 		return false;
 	}
 	return true;
@@ -201,7 +255,7 @@ bool BokehResources::BuildShapeSamples(const DirectX::ScratchImage& image, int i
 		samples[i] = { x, y, std::clamp((normalizedRadius - 0.2f) * 1.25f, 0.0f, 1.0f), normalizedRadius };
 	}
 
-	auto bufferName = std::format("BokehResources::ShapeSamples{}", index);
+	auto bufferName = std::format("PostProcessing::Bokeh::ShapeSamples{}", index);
 	shapeSampleBuffers[index] = eastl::make_unique<StructuredBuffer>(
 		StructuredBufferDesc<ShapeSample>((uint64_t)GATHER_SAMPLE_COUNT, false, true), GATHER_SAMPLE_COUNT, bufferName.c_str());
 	shapeSampleBuffers[index]->CreateSRV();
@@ -219,16 +273,15 @@ bool BokehResources::LoadCustomShape(const std::string& filePath, int slotIndex)
 		return false;
 
 	// Validate file extension
-	auto ext = std::filesystem::path(filePath).extension().string();
-	std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+	const auto ext = Util::ToLowerAscii(std::filesystem::path(filePath).extension().string());
 	if (ext != ".png" && ext != ".dds" && ext != ".jpg" && ext != ".jpeg" && ext != ".bmp" && ext != ".tga") {
 		logger::warn("BokehResources: Unsupported file format: {}", ext);
 		return false;
 	}
 
 	// Validate that path doesn't traverse outside expected directories
-	auto absPath = std::filesystem::absolute(filePath);
-	if (!std::filesystem::exists(absPath)) {
+	auto absPath = Util::PathHelpers::SafeAbsolute(filePath);
+	if (!Util::PathHelpers::SafeExists(absPath)) {
 		logger::warn("BokehResources: File does not exist: {}", absPath.string());
 		return false;
 	}

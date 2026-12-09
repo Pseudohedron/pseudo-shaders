@@ -1,14 +1,26 @@
 #ifndef __IBL_HLSLI__
 #define __IBL_HLSLI__
 
-#include "Common/ColorManagement.hlsli"
+#include "Common/Color.hlsli"
 #include "Common/Math.hlsli"
+#if defined(LIGHTING) && !defined(DEFERRED)
+#	include "Common/Permutation.hlsli"
+#endif
 #include "Common/Random.hlsli"
 #include "Common/SharedData.hlsli"
 #include "Common/Spherical Harmonics/SphericalHarmonics.hlsli"
 
 namespace ImageBasedLighting
 {
+	bool UseForDraw()
+	{
+#if defined(LIGHTING) && !defined(DEFERRED)
+		if (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::MenuItem)
+			return false;
+#endif
+		return SharedData::iblSettings.EnableIBL != 0;
+	}
+
 #if defined(IBL_DEFERRED)
 	Texture2D<sh2> EnvIBLTexture : register(t14);
 	Texture2D<sh2> SkyIBLTexture : register(t15);
@@ -35,7 +47,7 @@ namespace ImageBasedLighting
 		return float3(colorR, colorG, colorB) / Math::PI;
 	}
 
-	/// Get Sky-only IBL color from game's native reflections cubemap SH
+	/// Get sky IBL from the full, unshadowed reflection radiance.
 	float3 GetSkyIBL(float3 rayDir)
 	{
 		sh2 shR = SkyIBLTexture.Load(int3(0, 0, 0));
@@ -44,7 +56,7 @@ namespace ImageBasedLighting
 		float colorR = SphericalHarmonics::SHHallucinateZH3Irradiance(shR, rayDir);
 		float colorG = SphericalHarmonics::SHHallucinateZH3Irradiance(shG, rayDir);
 		float colorB = SphericalHarmonics::SHHallucinateZH3Irradiance(shB, rayDir);
-		return float3(colorR, colorG, colorB) / Math::PI;
+		return max(0, float3(colorR, colorG, colorB) / Math::PI);
 	}
 
 	// ============================================================================
@@ -88,12 +100,15 @@ namespace ImageBasedLighting
 	/// DALC-to-IBL matching ratio. Modes 2-3 skip the env dispatch that caches it, so compute it live.
 	float3 GetCachedIBLRatio()
 	{
+		if (SharedData::iblSettings.DALCAmount == 0.0f)
+			return 1.0f.xxx;
+
 		float3 iblRatio;
 
 		[branch] if (SharedData::iblSettings.DALCMode >= 2)
 		{
 			float dalcLuminance = Color::RGBToLuminance(Color::Ambient(SharedData::GetAmbient(0.0f)));
-			float iblLuminance = Color::RGBToLuminance(GetEnvIBL(0.0f));
+			float iblLuminance = Color::RGBToLuminance(max(0, GetEnvIBL(0.0f)));
 			float ratio = iblLuminance > 0.001f ? dalcLuminance / iblLuminance : 1.0f;
 			iblRatio = lerp(1.0f, ratio, SharedData::iblSettings.DALCAmount);
 		}
@@ -117,10 +132,12 @@ namespace ImageBasedLighting
 
 	float3 GetSkyIBLColor(float3 rayDir)
 	{
-		if (SharedData::InInterior) {
-			return 0;
+		float3 skyColor = 0;
+		[branch] if (!SharedData::InInterior)
+		{
+			skyColor = Color::Saturation(GetSkyIBL(rayDir), SharedData::iblSettings.SkyIBLSaturation) * SharedData::iblSettings.SkyIBLScale;
 		}
-		return Color::Saturation(GetSkyIBL(rayDir), SharedData::iblSettings.SkyIBLSaturation) * SharedData::iblSettings.SkyIBLScale;
+		return skyColor;
 	}
 
 	// ============================================================================
@@ -140,10 +157,14 @@ namespace ImageBasedLighting
 	DiffuseIBLTerms GetDiffuseIBLTerms(float3 vanillaDALC, float3 rayDir)
 	{
 		DiffuseIBLTerms terms;
-		if (SharedData::iblSettings.DALCMode >= 2)
-			terms.env = vanillaDALC * SharedData::iblSettings.DALCAmount;
+		[branch] if (SharedData::iblSettings.DALCMode >= 2)
+		{
+			terms.env = Color::IrradianceToLinear(vanillaDALC * SharedData::iblSettings.DALCAmount);
+		}
 		else
+		{
 			terms.env = GetEnvIBLColor(rayDir);
+		}
 		terms.sky = GetSkyIBLColor(rayDir);
 #if defined(EFFECTS11)
 		terms.skyFalloff = SharedData::iblSettings.ENBSkyFalloff ? saturate(-rayDir.z * 0.65 + 0.35) : 1.0;
@@ -159,7 +180,7 @@ namespace ImageBasedLighting
 #if defined(EFFECTS11)
 		linSky *= terms.skyFalloff;
 #endif
-		return ApplyAmbientReflectionFallback(terms.env, linSky, positionMS);
+		return Color::IrradianceToGamma(ApplyAmbientReflectionFallback(terms.env, linSky, positionMS));
 	}
 
 	float3 GetDiffuseIBL(float3 vanillaDALC, float3 rayDir, float3 positionMS = float3(0, 0, 0))
@@ -174,12 +195,60 @@ namespace ImageBasedLighting
 		float3 linEnv = terms.env;
 		if (SharedData::iblSettings.DALCMode == 3)
 			linEnv *= visibility;
-		return ApplyAmbientReflectionFallback(linEnv, terms.sky * visibility, positionMS);
+		return Color::IrradianceToGamma(ApplyAmbientReflectionFallback(linEnv, terms.sky * visibility, positionMS));
 	}
 
 	float3 GetDiffuseIBLOccluded(float3 vanillaDALC, float3 rayDir, float visibility, float3 positionMS = float3(0, 0, 0))
 	{
 		return GetDiffuseIBLOccluded(GetDiffuseIBLTerms(vanillaDALC, rayDir), visibility, positionMS);
+	}
+
+	void ComputeSpecularIBL(
+		TextureCube<float3> envTexture,
+		TextureCube<float3> fullTexture,
+		SamplerState samp,
+		float3 rayDir,
+		float level,
+		float directionalAmbientColorSpecular,
+		float skylightingSpecular,
+		float skylightingVisibility,
+		out float3 envSpecular,
+		out float3 skySpecular)
+	{
+		float3 linEnvSample = Color::IrradianceToLinear(envTexture.SampleLevel(samp, rayDir, level));
+		float3 linFullSample = Color::IrradianceToLinear(fullTexture.SampleLevel(samp, rayDir, level));
+		float envLum = Color::RGBToLuminance(Color::IrradianceToLinear(envTexture.SampleLevel(samp, rayDir, 15)));
+
+		[branch] if (SharedData::iblSettings.DALCMode >= 2)
+		{
+			envSpecular = (linEnvSample / max(envLum, 0.001)) * Color::IrradianceToLinear(directionalAmbientColorSpecular) * SharedData::iblSettings.DALCAmount;
+#if defined(SKYLIGHTING)
+			if (SharedData::iblSettings.DALCMode == 3)
+				envSpecular *= skylightingVisibility;
+#endif
+		}
+		else
+		{
+			float envTargetLum = Color::RGBToLuminance(GetEnvIBLColor(-rayDir));
+			envSpecular = (linEnvSample / max(envLum, 0.001)) * envTargetLum;
+		}
+		skySpecular = max(0, linFullSample - linEnvSample) * SharedData::iblSettings.SkyIBLScale;
+#if defined(SKYLIGHTING)
+		skySpecular *= skylightingSpecular;
+#endif
+
+		if (SharedData::InInterior) {
+			skySpecular = 0;
+		}
+	}
+
+	// ============================================================================
+	// Convenience: combined IBL (for simple contexts)
+	// ============================================================================
+
+	float3 GetIBLColor(float3 rayDir)
+	{
+		return GetEnvIBLColor(rayDir) + GetSkyIBLColor(rayDir);
 	}
 
 	/// Combined env + sky IBL color with a visibility factor applied to the sky term.
@@ -220,10 +289,15 @@ namespace ImageBasedLighting
 	float3 GetFogIBLColorBlend(float3 fogColor, float3 positionMS)
 	{
 		float3 linEnv;
-		if (SharedData::iblSettings.DALCMode >= 2)
-			linEnv = Color::Ambient(SharedData::GetAmbient(0.f)) * SharedData::iblSettings.DALCAmount;
+		[branch] if (SharedData::iblSettings.DALCMode >= 2)
+		{
+			float3 dalc0 = Color::Ambient(SharedData::GetAmbient(0.f));
+			linEnv = Color::IrradianceToLinear(dalc0 * SharedData::iblSettings.DALCAmount);
+		}
 		else
+		{
 			linEnv = GetEnvIBLColor(float3(0, 0, 0));
+		}
 		float3 iblColor = ApplyAmbientReflectionFallback(linEnv, GetSkyIBLColor(float3(0, 0, 0)), positionMS);
 		if (SharedData::iblSettings.PreserveFogLuminance) {
 			const float fogLuminance = Color::RGBToLuminance(fogColor);

@@ -8,7 +8,7 @@ float CirrusSunDepth(float3 position)
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	if (info.cirrusEnabled == 0u)
 		return 0.0;
-	const float3 origin = position + float3(-FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius);
+	const float3 origin = position + float3(-FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius);
 	const float2 roots = IntersectSpherePair(origin, info.dirlightDir, info.cloudCurvatureRadius + info.cirrusAltitude);
 	const float distance = roots.x >= 0.0 ? roots.x : roots.y;
 	if (distance <= 0.0)
@@ -24,7 +24,7 @@ RWTexture2D<float2> RWUpperSunDepth : register(u0);
 [numthreads(8, 8, 1)] void buildUpperSunDepth(uint2 pixel : SV_DispatchThreadID) {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	const float2 xy = UpperSunGridCenter() + ((float2(pixel) + 0.5) / 256.0 - 0.5) * (2.0 * info.rayMarchRange);
-	const float curve = CloudCurvatureOffset(xy - FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius);
+	const float curve = CloudCurvatureOffset(xy - FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius);
 	const float3 bottom = float3(xy, info.lowCloudTraceBottomAltitude - curve);
 	const float3 top = float3(xy, info.lowCloudTraceTopAltitude - curve);
 	RWUpperSunDepth[pixel] = min(float2(MiddleRayDepth(bottom, info.dirlightDir).x + CirrusSunDepth(bottom),
@@ -38,7 +38,7 @@ float3 CirrusBoundaryRadiance(float3 position, float3 direction, float3 incoming
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	if (info.cirrusEnabled == 0u)
 		return incoming;
-	const float3 origin = position + float3(-FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius);
+	const float3 origin = position + float3(-FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius);
 	const float2 roots = IntersectSpherePair(origin, direction, info.cloudCurvatureRadius + info.cirrusAltitude);
 	const float distance = roots.x >= 0.0 ? roots.x : roots.y;
 	if (distance <= 0.0)
@@ -115,7 +115,7 @@ float MiddleViewStepSize(float3 direction, float3 origin, float2 interval)
 float UpperCloudFirstDistance(float3 eye, float3 direction, float sceneDistance)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	const float3 origin = float3(eye.xy - FrameBuffer::CameraPosAdjust.xy, eye.z);
+	const float3 origin = float3(eye.xy - FrameBuffer::CameraPosAdjust[0].xy, eye.z);
 	CloudRaySegments segments = (CloudRaySegments)0;
 	bool middle = false;
 	float first = 1e30;
@@ -163,7 +163,7 @@ VolumetricCloudResult RenderUpperCloudRay(float3 direction, float3 eye, float sc
 #ifdef CLOUD_REFLECTION
 	result.rawTransmission = 1.0;
 #endif
-	const float3 origin = float3(eye.xy - FrameBuffer::CameraPosAdjust.xy, eye.z);
+	const float3 origin = float3(eye.xy - FrameBuffer::CameraPosAdjust[0].xy, eye.z);
 	CloudRaySegments segments = (CloudRaySegments)0;
 	if (info.middleLayer.z > 0.0) {
 		// Middle clouds can first enter the ray beyond the entire low-cloud

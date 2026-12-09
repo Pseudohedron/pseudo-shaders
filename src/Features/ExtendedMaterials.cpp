@@ -1,5 +1,6 @@
 #include "ExtendedMaterials.h"
 #include "../I18n/I18n.h"
+#include "../Utils/UI.h"
 
 #define I18N_KEY_PREFIX "feature.extended_materials."
 
@@ -26,7 +27,7 @@ void ExtendedMaterials::DataLoaded()
 
 void ExtendedMaterials::DrawSettings()
 {
-	ImGui::Checkbox(T(TKEY("enable_complex_material"), "Enable Complex Material"), (bool*)&settings.EnableComplexMaterial);
+	Util::CheckboxFlag(T(TKEY("enable_complex_material"), "Enable Complex Material"), settings.EnableComplexMaterial);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("enable_complex_material_tooltip"),
 							  "Enables support for the Complex Material specification which makes use of the environment mask. "
@@ -35,12 +36,12 @@ void ExtendedMaterials::DrawSettings()
 	}
 
 	ImGui::SeparatorText(T(TKEY("parallax"), "Parallax"));
-	ImGui::Checkbox(T(TKEY("enable_parallax"), "Enable Parallax"), (bool*)&settings.EnableParallax);
+	Util::CheckboxFlag(T(TKEY("enable_parallax"), "Enable Parallax"), settings.EnableParallax);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("enable_parallax_tooltip"), "Enables parallax on standard meshes made for parallax."));
 	}
 
-	if (ImGui::Checkbox(T(TKEY("enable_legacy_terrain"), "Enable Legacy Terrain"), (bool*)&settings.EnableTerrain)) {
+	if (Util::CheckboxFlag(T(TKEY("enable_legacy_terrain"), "Enable Legacy Terrain"), settings.EnableTerrain)) {
 		if (settings.EnableTerrain) {
 			DataLoaded();
 		}
@@ -50,16 +51,16 @@ void ExtendedMaterials::DrawSettings()
 							  "Enables terrain parallax using the alpha channel of each landscape texture. "
 							  "Therefore, all landscape textures must support parallax for this effect to work properly. "));
 	}
-	ImGui::Checkbox(T(TKEY("enable_height_blending"), "Enable Terrain Height Blending"), (bool*)&settings.EnableHeightBlending);
+	Util::CheckboxFlag(T(TKEY("enable_height_blending"), "Enable Terrain Height Blending"), settings.EnableHeightBlending);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("enable_height_blending_tooltip"), "Enables landscape texture blending based on parallax. "));
 	}
-	ImGui::Checkbox(T(TKEY("enable_parallax_warping_fix"), "Enable Parallax Warping Fix"), (bool*)&settings.EnableParallaxWarpingFix);
+	Util::CheckboxFlag(T(TKEY("enable_parallax_warping_fix"), "Enable Parallax Warping Fix"), settings.EnableParallaxWarpingFix);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("enable_parallax_warping_fix_tooltip"), "Enables a fix reducing parallax scale on curved and smooth normal triangles."));
 	}
 
-	ImGui::Checkbox(T(TKEY("enable_shadows"), "Enable Soft Shadows"), (bool*)&settings.EnableShadows);
+	Util::CheckboxFlag(T(TKEY("enable_shadows"), "Enable Soft Shadows"), settings.EnableShadows);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("enable_shadows_tooltip"),
 							  "Enables cheap soft shadows when using parallax. "

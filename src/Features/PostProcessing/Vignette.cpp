@@ -1,13 +1,15 @@
 #include "Vignette.h"
 
-#include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
+#include "Utils/SettingsControl.h"
 
 #include "Features/PostProcessing.h"
+#include "GpuPass.h"
 #include "I18n/I18n.h"
 #include "RasterPass.h"
 #include "ShaderCache.h"
 #include "State.h"
 #include "Util.h"
+#include "Utils/Game.h"
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Vignette::Settings,
@@ -28,11 +30,11 @@ void Vignette::DrawSettings()
 
 	ImGui::BeginDisabled(cam != nullptr);
 	{
-		const SceneWidgetInterceptor::ProxyScope proxy(&settings.FocalLength, 1.0f);
+		const SettingsControl::ProxyScope proxy(&settings.FocalLength, 1.0f);
 		ImGui::SliderFloat(T("feature.post_processing.vignette.focal_length", "Focal Length"), &focalLength, 0.1f, 2.f, "%.2f");
 	}
 	ImGui::EndDisabled();
-	if (!cam && !SceneWidgetInterceptor::IsArmed())
+	if (!cam && !SettingsControl::IsReplicating())
 		settings.FocalLength = focalLength;
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::TextUnformatted(T("feature.post_processing.vignette.the_focal_length_of_the_lens_relative_to", "The focal length of the lens, relative to image width."));
@@ -43,7 +45,7 @@ void Vignette::DrawSettings()
 
 	ImGui::SliderFloat(T("feature.post_processing.vignette.power", "Power"), &settings.Power, 0.f, 4.f, "%.2f");
 	if (auto _tt = Util::HoverTooltipWrapper())
-		ImGui::Text(
+		ImGui::TextUnformatted(
 			T("feature.post_processing.vignette.the_natural_vignetting_of_a_camera_follows_the",
 				"The natural vignetting of a camera follows the fourth law, where the vignette is proportional to the fourth power of the incident angle. "
 				"The actual power in a camera is usually lower due to designed compensation."));
@@ -68,7 +70,7 @@ void Vignette::SetupResources()
 {
 	logger::debug("Creating buffers...");
 	{
-		vignetteCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<VignetteCB>());
+		vignetteCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<VignetteCB>(), "Post Processing Vignette CB");
 	}
 
 	CompileRasterShaders();
@@ -77,19 +79,12 @@ void Vignette::SetupResources()
 void Vignette::ClearShaderCache()
 {
 	BumpShaderGeneration();
-	const auto shaderPtrs = std::array{
-		&vignettePS
-	};
-
 	{
 		std::lock_guard lock(shaderMutex);
-		for (auto shader : shaderPtrs)
-			if ((*shader)) {
-				(*shader)->Release();
-				shader->detach();
-			}
+		Util::ClearShaders<ID3D11PixelShader>({ vignettePS });
 	}
 
+	globals::shaderCache->ClearStandaloneComputeCache(L"PostProcessing/Vignette");
 	CompileRasterShaders();
 }
 
@@ -113,7 +108,7 @@ void Vignette::Draw(TextureInfo& inout_tex)
 	if (!texOutput)
 		return;
 
-	globals::profiler->BeginPass("PostProcessing::Vignette");
+	CS_GPU_PASS("PostProcessing::Vignette");
 	auto context = globals::d3d::context;
 
 	Settings effective = settings;
@@ -123,9 +118,11 @@ void Vignette::Draw(TextureInfo& inout_tex)
 
 	float2 res = { (float)texOutput->desc.Width, (float)texOutput->desc.Height };
 	res = Util::ConvertToDynamic(res);
+	// In VR, res.x spans both packed eyes; the ellipse shape must use one eye's width.
+	float eyeWidth = Util::EyeWidth(res.x);
 	VignetteCB data = {
 		.settings = effective,
-		.AspectRatio = res.y / res.x / effective.Anamorphism,
+		.AspectRatio = res.y / eyeWidth / effective.Anamorphism,
 		.RcpDynRes = float2(1.f) / res
 	};
 	vignetteCB->Update(data);
@@ -150,5 +147,4 @@ void Vignette::Draw(TextureInfo& inout_tex)
 	}
 
 	inout_tex = { texOutput->resource.get(), texOutput->srv.get() };
-	globals::profiler->EndPass();
 }

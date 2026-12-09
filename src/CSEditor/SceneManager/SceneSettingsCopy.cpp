@@ -6,10 +6,12 @@
 #include "SceneSettingsLocationTargets.h"
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <ranges>
 #include <set>
 #include <tuple>
+#include <unordered_set>
 
 using namespace SceneSettingsInternal;
 using namespace SceneSettingsLocationTargets;
@@ -40,6 +42,14 @@ namespace
 		return std::format("{} / {}", name, GetCopyPeriodName(period));
 	}
 
+	SceneSettingsManager::SceneContextId CopySourceForDestination(SceneSettingsManager::SceneContextId source,
+		const SceneSettingsManager::SceneContextId& destination, bool allSourcePeriods)
+	{
+		if (allSourcePeriods)
+			source.period = destination.period;
+		return source;
+	}
+
 	/** @brief Compatible candidates, total and per feature; removals carry nothing over, so they do not count. */
 	template <class Candidates>
 	std::pair<size_t, std::map<std::string, size_t>> CountCompatible(const Candidates& candidates)
@@ -55,7 +65,7 @@ namespace
 }
 
 std::vector<SceneSettingsManager::CopyCandidate> SceneSettingsManager::BuildCopyCandidates(
-	const SceneContextId& source, const SceneContextId& destination) const
+	const SceneContextId& source, const SceneContextId& destination, std::string_view featureShortName, std::optional<EntrySource> sourceLayer) const
 {
 	std::vector<CopyCandidate> candidates;
 	if (!IsValidSceneContext(source) || !IsValidSceneContext(destination))
@@ -63,7 +73,7 @@ std::vector<SceneSettingsManager::CopyCandidate> SceneSettingsManager::BuildCopy
 	if (destination.type == SceneContextType::Location &&
 		ResolveLocationTargetChain(destination.locationType, destination.locationFormKey).empty())
 		return candidates;
-	if (IsSameSceneContext(source, destination))
+	if (sourceLayer != EntrySource::Overwrite && IsSameSceneContext(source, destination))
 		return candidates;
 	const auto* sourceEntries = GetCopyContextEntries(source);
 	if (!sourceEntries)
@@ -89,11 +99,12 @@ std::vector<SceneSettingsManager::CopyCandidate> SceneSettingsManager::BuildCopy
 			destinationUserSettings.try_emplace(std::move(identity), &entry);
 	}
 
-	auto effectiveEntries = BuildEffectiveContextEntries(*sourceEntries, source, true);
+	auto effectiveEntries = BuildEffectiveContextEntries(*sourceEntries, source, true, sourceLayer);
+	const bool copiesUserLayer = sourceLayer != EntrySource::Overwrite;
 	std::set<SettingIdentity> sourcePaused;
 	// A disabled user entry copies as disabled over an enabled destination one, outranking any mod value beneath it.
 	for (const auto& entry : *sourceEntries) {
-		if (entry.source != EntrySource::User || !entry.paused || entry.deleted || !EntryBelongsToContext(entry, source))
+		if (!copiesUserLayer || entry.source != EntrySource::User || !entry.paused || entry.deleted || !EntryBelongsToContext(entry, source))
 			continue;
 		SettingIdentity identity{ entry.featureShortName, entry.settingPath, entry.settingKey };
 		sourcePaused.insert(identity);
@@ -109,11 +120,13 @@ std::vector<SceneSettingsManager::CopyCandidate> SceneSettingsManager::BuildCopy
 	};
 	const auto destinationRules = GetSceneContextRules(destination);
 	for (const auto& [identity, entry] : effectiveEntries) {
+		if (!featureShortName.empty() && identity.featureShortName != featureShortName)
+			continue;
 		// A tombstone only lands where a mod value is left to suppress.
 		if (entry->deleted && (!destinationOverwrites.contains(identity) || destinationTombstones.contains(identity)))
 			continue;
 		const auto destinationIt = destinationUserSettings.find(identity);
-		const bool conflicts = destinationIt != destinationUserSettings.end();
+		const bool conflicts = destinationIt != destinationUserSettings.end() || destinationTombstones.contains(identity);
 		auto* setting = FindAllowedCatalogSetting(
 			identity.featureShortName, identity.settingPath, identity.settingKey, destinationRules.requireNumeric);
 		auto rejection = CopyRejection::None;
@@ -133,19 +146,22 @@ std::vector<SceneSettingsManager::CopyCandidate> SceneSettingsManager::BuildCopy
 			.setting = identity,
 			.displayName = displayName(identity, *entry),
 			.value = entry->value,
-			.destinationValue = conflicts ? std::optional{ destinationIt->second->value } : std::nullopt,
+			.destinationValue = destinationIt != destinationUserSettings.end() ? std::optional{ destinationIt->second->value } : std::nullopt,
 			.rejection = rejection,
 			.compatible = compatible,
 			.conflicts = compatible && conflicts,
 			.deleted = entry->deleted,
 			.paused = entry->paused,
+			.transitionSeconds = entry->transitionSeconds,
+			.source = source,
 		});
 	}
 
 	// An overwrite mirrors the source's user layer, so a destination entry the source could hold but leaves unset goes.
 	const auto sourceRules = GetSceneContextRules(source);
 	const auto addRemoval = [&](const SettingIdentity& identity, const SettingEntry& entry) {
-		if (sourcePaused.contains(identity) || std::ranges::contains(candidates, identity, &CopyCandidate::setting) ||
+		if ((!featureShortName.empty() && identity.featureShortName != featureShortName) ||
+			sourcePaused.contains(identity) || std::ranges::contains(candidates, identity, &CopyCandidate::setting) ||
 			!IsSettingAllowedForType(sourceRules.sceneType, identity.featureShortName, identity.settingPath,
 				identity.settingKey, sourceRules.requireNumeric))
 			return;
@@ -158,14 +174,17 @@ std::vector<SceneSettingsManager::CopyCandidate> SceneSettingsManager::BuildCopy
 			.compatible = true,
 			.conflicts = true,
 			.removes = true,
+			.source = source,
 		});
 	};
-	for (const auto& [identity, entry] : destinationUserSettings)
-		addRemoval(identity, *entry);
-	// A source tombstone matching the destination's is no candidate, so presence is checked on the source itself.
-	for (const auto& [identity, entry] : destinationTombstones)
-		if (!effectiveEntries.contains(identity))
+	if (copiesUserLayer) {
+		for (const auto& [identity, entry] : destinationUserSettings)
 			addRemoval(identity, *entry);
+		// A source tombstone matching the destination's is no candidate, so presence is checked on the source itself.
+		for (const auto& [identity, entry] : destinationTombstones)
+			if (!effectiveEntries.contains(identity))
+				addRemoval(identity, *entry);
+	}
 
 	// An aggregate is all-or-nothing: one unusable component disqualifies the whole control.
 	std::map<CopyGroupKey, std::vector<size_t>> candidateGroups;
@@ -189,40 +208,53 @@ std::vector<SceneSettingsManager::CopyCandidate> SceneSettingsManager::BuildCopy
 }
 
 std::vector<SceneSettingsManager::CopyCandidate> SceneSettingsManager::GetCopyCandidates(
-	const SceneContextId& source, const SceneContextId& destination) const
+	const SceneContextId& source, const SceneContextId& destination, std::string_view featureShortName, const SettingSelection& selection,
+	std::optional<EntrySource> sourceLayer, bool allSourcePeriods) const
 {
-	return BuildCopyCandidates(source, destination);
+	if (allSourcePeriods && (source.period == TimeOfDayPeriod::Count || destination.period == TimeOfDayPeriod::Count))
+		return {};
+	auto candidates = BuildCopyCandidates(CopySourceForDestination(source, destination, allSourcePeriods), destination, featureShortName, sourceLayer);
+	if (selection)
+		std::erase_if(candidates, [&](const CopyCandidate& candidate) { return !selection->contains(candidate.setting); });
+	return candidates;
 }
 
 std::vector<SceneSettingsManager::CopySource> SceneSettingsManager::GetCopySources(
-	const SceneContextId& destination) const
+	const std::optional<SceneContextId>& destination, std::string_view featureShortName, std::optional<EntrySource> sourceLayer) const
 {
-	if (!IsValidSceneContext(destination))
-		return {};
-	if (destination.type == SceneContextType::Location &&
-		ResolveLocationTargetChain(destination.locationType, destination.locationFormKey).empty())
+	if (destination && (!IsValidSceneContext(*destination) ||
+						   (destination->type == SceneContextType::Location &&
+							   ResolveLocationTargetChain(destination->locationType, destination->locationFormKey).empty())))
 		return {};
 
 	std::vector<CopySource> sources;
 	// Count via the real copy path so a listed source always copies.
 	const auto addSource = [&](const SceneContextId& context) {
-		auto [settingCount, featureCounts] = CountCompatible(BuildCopyCandidates(context, destination));
-		if (settingCount != 0)
-			sources.push_back({ context, GetSceneContextDisplayName(context), settingCount, true,
-				IsCurrentSceneContext(context), std::move(featureCounts) });
+		std::pair<size_t, std::map<std::string, size_t>> counts;
+		if (destination) {
+			counts = CountCompatible(BuildCopyCandidates(context, *destination, featureShortName, sourceLayer));
+		} else if (const auto* entries = GetCopyContextEntries(context)) {
+			for (const auto& [identity, entry] : BuildEffectiveContextEntries(*entries, context, true, sourceLayer, sourceLayer == EntrySource::User))
+				if (featureShortName.empty() || identity.featureShortName == featureShortName) {
+					++counts.first;
+					++counts.second[identity.featureShortName];
+				}
+		}
+		if (counts.first != 0)
+			sources.push_back({ context, GetSceneContextDisplayName(context), counts.first, true,
+				IsCurrentSceneContext(context), std::move(counts.second) });
 	};
-	const auto addActiveSetSources = [&](const SceneContextId& context, bool timeOfDayEnabled) {
-		ForEachActiveSetContext(context, timeOfDayEnabled, addSource);
+	const auto addPeriodicSceneSources = [&](const SceneContextId& context) {
+		addSource(context);
+		ForEachActiveSetContext(context, true, addSource);
 	};
 
 	addSource({ .type = SceneContextType::Interior, .period = TimeOfDayPeriod::Count });
-	addActiveSetSources({ .type = SceneContextType::TimeOfDay }, true);
-	for (const auto& [weatherId, config] : weatherSceneConfigs)
-		addActiveSetSources({ .type = SceneContextType::Weather, .weatherId = weatherId }, config.timeOfDayEnabled);
-	for (const auto& [configKey, config] : locationSceneConfigs)
-		addActiveSetSources(
-			{ .type = SceneContextType::Location, .locationType = config.type, .locationFormKey = config.formKey },
-			config.timeOfDayEnabled);
+	ForEachActiveSetContext({ .type = SceneContextType::TimeOfDay }, true, addSource);
+	for (const auto weatherId : weatherSceneConfigs | std::views::keys)
+		addPeriodicSceneSources({ .type = SceneContextType::Weather, .weatherId = weatherId });
+	for (const auto& config : locationSceneConfigs | std::views::values)
+		addPeriodicSceneSources({ .type = SceneContextType::Location, .locationType = config.type, .locationFormKey = config.formKey });
 	std::sort(sources.begin(), sources.end(), [](const auto& lhs, const auto& rhs) {
 		return std::tie(lhs.context.type, lhs.displayName, lhs.context) <
 		       std::tie(rhs.context.type, rhs.displayName, rhs.context);
@@ -230,8 +262,40 @@ std::vector<SceneSettingsManager::CopySource> SceneSettingsManager::GetCopySourc
 	return sources;
 }
 
+std::vector<SceneSettingsManager::CopyCandidate> SceneSettingsManager::GetCopySourceSettings(
+	const SceneContextId& source, EntrySource sourceLayer, bool allSourcePeriods) const
+{
+	std::vector<CopyCandidate> settings;
+	if (const auto* sourceEntries = GetCopyContextEntries(source)) {
+		std::set<SettingIdentity> included;
+		const auto append = [&](const SceneContextId& context) {
+			for (const auto& [identity, entry] : BuildEffectiveContextEntries(*sourceEntries, context, true, sourceLayer, sourceLayer == EntrySource::User)) {
+				if (allSourcePeriods && !included.insert(identity).second)
+					continue;
+				settings.push_back({ .setting = identity,
+					.displayName = entry->displayName.empty() ?
+					                   GetSceneSettingDisplayName(identity.featureShortName, identity.settingPath, identity.settingKey) :
+					                   entry->displayName,
+					.value = entry->value,
+					.deleted = entry->deleted,
+					.paused = entry->paused });
+			}
+		};
+		if (allSourcePeriods && source.period != TimeOfDayPeriod::Count)
+			ForEachActiveSetContext(source, true, append);
+		else
+			append(source);
+	}
+	std::ranges::sort(settings, [](const CopyCandidate& lhs, const CopyCandidate& rhs) {
+		return std::tie(lhs.setting.featureShortName, lhs.displayName, lhs.setting) <
+		       std::tie(rhs.setting.featureShortName, rhs.displayName, rhs.setting);
+	});
+	return settings;
+}
+
 std::vector<SceneSettingsManager::CopySource> SceneSettingsManager::GetCopyDestinations(
-	const SceneContextId& source) const
+	const SceneContextId& source, std::string_view featureShortName, std::optional<EntrySource> sourceLayer, const SettingSelection& selection,
+	bool allSourcePeriods, bool initializeEmptyModes) const
 {
 	if (!IsValidSceneContext(source) || !GetCopyContextEntries(source))
 		return {};
@@ -239,19 +303,33 @@ std::vector<SceneSettingsManager::CopySource> SceneSettingsManager::GetCopyDesti
 	std::vector<CopySource> destinations;
 	// Every candidate is validated through BuildCopyCandidates, the same path a real copy takes, so a
 	// destination is only offered when it would actually accept something.
-	const auto addDestination = [&](const SceneContextId& context, std::string displayName) {
-		auto [compatibleCount, featureCounts] = CountCompatible(BuildCopyCandidates(source, context));
+	const auto countCompatible = [&](const SceneContextId& context) {
+		const auto candidates = GetCopyCandidates(source, context, featureShortName, selection, sourceLayer, allSourcePeriods);
+		return CountCompatible(candidates);
+	};
+	const auto addDestination = [&](const SceneContextId& context, std::string displayName,
+									std::pair<size_t, std::map<std::string, size_t>> counts) {
+		auto& [compatibleCount, featureCounts] = counts;
 		if (compatibleCount != 0)
 			destinations.push_back({ context, std::move(displayName), compatibleCount,
 				IsSceneContextAuthored(context), IsCurrentSceneContext(context), std::move(featureCounts) });
 	};
 
 	const SceneContextId interiorContext{ .type = SceneContextType::Interior, .period = TimeOfDayPeriod::Count };
-	addDestination(interiorContext, GetSceneContextDisplayName(interiorContext));
+	addDestination(interiorContext, GetSceneContextDisplayName(interiorContext), countCompatible(interiorContext));
 
+	const auto forEachDestinationSet = [&](const SceneContextId& context, const auto& visit) {
+		if ((initializeEmptyModes && CanInitializeCopyMode(context)) || IsNormalSourceScene(source, context)) {
+			if (!allSourcePeriods)
+				visit(context);
+			ForEachActiveSetContext(context, true, visit);
+		} else {
+			ForEachActiveSetContext(context, IsSceneTimeOfDayEnabled(context), visit);
+		}
+	};
 	const auto addActiveSetDestinations = [&](const SceneContextId& context) {
-		ForEachActiveSetContext(context, IsSceneTimeOfDayEnabled(context), [&](const SceneContextId& setContext) {
-			addDestination(setContext, GetSceneContextDisplayName(setContext));
+		forEachDestinationSet(context, [&](const SceneContextId& setContext) {
+			addDestination(setContext, GetSceneContextDisplayName(setContext), countCompatible(setContext));
 		});
 	};
 	addActiveSetDestinations({ .type = SceneContextType::TimeOfDay });
@@ -265,24 +343,36 @@ std::vector<SceneSettingsManager::CopySource> SceneSettingsManager::GetCopyDesti
 		}
 	}
 
-	// The current chain plus everything already authored covers every location this session can
-	// navigate to, the same universe the location browser offers.
-	std::vector<LocationTarget> locationTargets = GetCurrentLocationTargets();
-	for (auto& target : GetAuthoredLocationTargets())
-		if (std::none_of(locationTargets.begin(), locationTargets.end(), [&](const auto& existing) {
-				return existing.type == target.type &&
-				       NormalizeLocationFormKey(existing.formKey) == NormalizeLocationFormKey(target.formKey);
-			}))
-			locationTargets.push_back(std::move(target));
-	for (const auto& target : locationTargets) {
+	// An empty location has the same compatibility as any other empty location in that period.
+	std::array<std::optional<std::pair<size_t, std::map<std::string, size_t>>>, kPeriodCount + 1> emptyLocationCounts;
+	std::unordered_set<std::string> seenLocations;
+	const auto addLocation = [&](const LocationTarget& target, bool fromCatalog) {
+		const auto key = GetLocationConfigKey(target.type, target.formKey);
+		if (!seenLocations.insert(key).second)
+			return;
 		const SceneContextId context{ .type = SceneContextType::Location,
 			.locationType = target.type,
 			.locationFormKey = target.formKey };
-		ForEachActiveSetContext(context, IsSceneTimeOfDayEnabled(context), [&](const SceneContextId& setContext) {
-			addDestination(setContext, AppendPeriodName(
-										   std::format("{} / {}", GetCopyLocationTypeName(target.type), target.name), setContext.period));
+		forEachDestinationSet(context, [&](const SceneContextId& setContext) {
+			std::pair<size_t, std::map<std::string, size_t>> compatible;
+			if (fromCatalog && !locationSceneConfigs.contains(key)) {
+				auto& cached = emptyLocationCounts[static_cast<size_t>(setContext.period)];
+				if (!cached)
+					cached = countCompatible(setContext);
+				compatible = *cached;
+			} else {
+				compatible = countCompatible(setContext);
+			}
+			if (compatible.first)
+				addDestination(setContext, AppendPeriodName(std::format("{} / {}", GetCopyLocationTypeName(target.type), target.name), setContext.period), std::move(compatible));
 		});
-	}
+	};
+	for (const auto& target : GetCurrentLocationTargets())
+		addLocation(target, false);
+	for (const auto& target : GetLocationCatalog())
+		addLocation(target, true);
+	for (const auto& target : GetAuthoredLocationTargets())
+		addLocation(target, false);
 
 	std::sort(destinations.begin(), destinations.end(), [](const auto& lhs, const auto& rhs) {
 		return std::tie(lhs.context.type, lhs.displayName, lhs.context) <
@@ -315,24 +405,32 @@ std::string SceneSettingsManager::GetSceneContextDisplayName(const SceneContextI
 	}
 }
 
-SceneSettingsManager::CopyResult SceneSettingsManager::CopySettingsToContext(const SceneContextId& source,
-	const SceneContextId& destination, CopyConflictPolicy conflictPolicy, bool deferCommit, const CopyFeatureFilter& features)
+bool SceneSettingsManager::CopyTouchesPendingEdit(const SceneContextId& destination,
+	std::span<const CopyCandidate> candidates, CopyConflictPolicy policy) const
+{
+	if (!HasAnyPendingContextEdit())
+		return false;
+	if (policy == CopyConflictPolicy::Cancel && std::ranges::any_of(candidates, [](const auto& candidate) {
+			return candidate.compatible && candidate.conflicts;
+		}))
+		return false;
+	std::set<CopyGroupKey> skippedGroups;
+	if (policy == CopyConflictPolicy::SkipExisting)
+		for (const auto& candidate : candidates)
+			if (candidate.conflicts)
+				skippedGroups.insert(GetCopyGroupKey(candidate.setting));
+	return std::ranges::any_of(candidates, [&](const CopyCandidate& candidate) {
+		const auto& feature = candidate.setting.featureShortName;
+		return candidate.compatible &&
+		       (IsContextEditTarget(destination, feature) || (PreviewOwns(candidate.source, feature) && HasPendingContextEdit())) &&
+		       !skippedGroups.contains(GetCopyGroupKey(candidate.setting));
+	});
+}
+
+SceneSettingsManager::CopyResult SceneSettingsManager::ApplyCopyCandidates(const SceneContextId& destination,
+	std::span<const CopyCandidate> candidates, CopyConflictPolicy conflictPolicy)
 {
 	CopyResult result;
-	if (!IsValidSceneContext(source) || !IsValidSceneContext(destination) ||
-		!IsValidCopyConflictPolicy(conflictPolicy))
-		return result;
-	if ((source.type == SceneContextType::Weather || destination.type == SceneContextType::Weather) &&
-		!TryEnsureWeatherDataLoaded())
-		return result;
-	if ((source.type == SceneContextType::Location || destination.type == SceneContextType::Location) &&
-		!TryEnsureLocationDataLoaded())
-		return result;
-
-	auto candidates = BuildCopyCandidates(source, destination);
-	std::erase_if(candidates, [&](const auto& candidate) { return !features.Allows(candidate.setting.featureShortName); });
-	if (candidates.empty())
-		return result;
 	std::map<CopyGroupKey, std::vector<CopyCandidate>> groups;
 	for (const auto& candidate : candidates)
 		groups[GetCopyGroupKey(candidate.setting)].push_back(candidate);
@@ -433,11 +531,6 @@ SceneSettingsManager::CopyResult SceneSettingsManager::CopySettingsToContext(con
 	const auto timeOfDayPeriod = static_cast<int>(
 		destination.period == TimeOfDayPeriod::Count ? GetCurrentPeriod() : destination.period);
 
-	std::map<SettingIdentity, std::optional<float>> sourceTransitions;
-	if (const auto* sourceEntries = GetCopyContextEntries(source))
-		for (const auto& [identity, entry] : BuildEffectiveContextEntries(*sourceEntries, source))
-			sourceTransitions[identity] = entry->transitionSeconds;
-
 	struct PendingCopy
 	{
 		const CopyCandidate* candidate = nullptr;
@@ -468,9 +561,8 @@ SceneSettingsManager::CopyResult SceneSettingsManager::CopySettingsToContext(con
 			}
 			if (!selected)
 				for (const auto& candidate : group) {
-					if (auto transitionIt = sourceTransitions.find(candidate.setting);
-						transitionIt != sourceTransitions.end()) {
-						groupTransitionSeconds = transitionIt->second;
+					if (!candidate.removes) {
+						groupTransitionSeconds = candidate.transitionSeconds;
 						break;
 					}
 				}
@@ -542,7 +634,6 @@ SceneSettingsManager::CopyResult SceneSettingsManager::CopySettingsToContext(con
 		if (copy.destinationIndex) {
 			auto& destinationEntry = (*destinationEntries)[*copy.destinationIndex];
 			// The copy carries the source's state: value, tombstone and disabled flag alike.
-			const bool wasDeleted = destinationEntry.deleted;
 			destinationEntry.value = copy.candidate->value;
 			destinationEntry.deleted = copy.candidate->deleted;
 			destinationEntry.paused = copy.candidate->paused;
@@ -550,7 +641,7 @@ SceneSettingsManager::CopyResult SceneSettingsManager::CopySettingsToContext(con
 				destinationEntry.transitionSeconds = copy.transitionSeconds;
 				destinationEntry.retainSerializedTransition = false;
 			}
-			wasDeleted ? ++result.copied : ++result.overwritten;
+			++result.overwritten;
 			continue;
 		}
 		assert(!copy.candidate->paused);
@@ -573,27 +664,121 @@ SceneSettingsManager::CopyResult SceneSettingsManager::CopySettingsToContext(con
 	std::ranges::sort(removedIndices, std::greater{});
 	for (const auto index : removedIndices)
 		destinationEntries->erase(destinationEntries->begin() + static_cast<ptrdiff_t>(index));
-	if (!result.Changed() || deferCommit)
-		return result;
-
-	CommitContextUserEntryMutation(destination);
 	return result;
 }
 
+SceneSettingsManager::CopyResult SceneSettingsManager::CopySettings(const SceneContextId& source,
+	const SceneContextId& destination, CopyConflictPolicy conflictPolicy, std::string_view featureShortName)
+{
+	if (!IsValidSceneContext(source) || !IsValidSceneContext(destination) || !IsValidCopyConflictPolicy(conflictPolicy))
+		return {};
+	if ((source.type == SceneContextType::Weather || destination.type == SceneContextType::Weather) && !TryEnsureWeatherDataLoaded())
+		return {};
+	if ((source.type == SceneContextType::Location || destination.type == SceneContextType::Location) && !TryEnsureLocationDataLoaded())
+		return {};
+	PreparedCopy copy{ .destination = destination, .candidates = GetCopyCandidates(source, destination, featureShortName) };
+	if (copy.candidates.empty())
+		return {};
+	return ApplyCopyBatch(std::span{ &copy, 1 }, conflictPolicy);
+}
+
 SceneSettingsManager::CopyResult SceneSettingsManager::CopySettingsBatch(const SceneContextId& source,
-	std::span<const SceneContextId> destinations, CopyConflictPolicy conflictPolicy, const CopyFeatureFilter& features)
+	std::span<const SceneContextId> destinations, CopyConflictPolicy conflictPolicy, std::string_view featureShortName, const SettingSelection& selection,
+	std::optional<EntrySource> sourceLayer, bool allSourcePeriods, bool initializeEmptyModes, const CopyFeatureFilter& features)
+{
+	std::vector<CopyRequest> requests;
+	for (const auto& destination : destinations)
+		requests.push_back({ source, destination, selection, allSourcePeriods, initializeEmptyModes });
+	return ApplyCopyBatch(PrepareCopyBatch(requests, sourceLayer, featureShortName, features), conflictPolicy);
+}
+
+std::vector<SceneSettingsManager::PreparedCopy> SceneSettingsManager::PrepareCopyBatch(std::span<const CopyRequest> requests,
+	std::optional<EntrySource> layer, std::string_view featureShortName, const CopyFeatureFilter& features) const
+{
+	struct DestinationPlan
+	{
+		size_t index;
+		std::map<SettingIdentity, size_t> settings;
+	};
+	std::map<SceneContextId, DestinationPlan> destinations;
+	std::vector<PreparedCopy> copies;
+	for (const auto& request : requests) {
+		const auto& destination = request.destination;
+		const auto source = CopySourceForDestination(request.source, destination, request.allSourcePeriods);
+		const bool ownPreset = layer == EntrySource::Overwrite && IsSameSceneContext(source, destination);
+		const bool periodic = destination.period != TimeOfDayPeriod::Count;
+		const bool initialize = request.initializeEmptyModes && CanInitializeCopyMode(destination);
+		if (!initialize && !ownPreset && periodic != IsSceneTimeOfDayEnabled(destination) && !IsNormalSourceScene(request.source, destination))
+			continue;
+		auto candidates = GetCopyCandidates(request.source, destination, featureShortName, request.selection, layer, request.allSourcePeriods);
+		std::erase_if(candidates, [&](const auto& candidate) { return !features.Allows(candidate.setting.featureShortName); });
+		if (candidates.empty())
+			continue;
+		auto [it, inserted] = destinations.try_emplace(destination, copies.size());
+		auto& plan = it->second;
+		if (inserted)
+			copies.push_back({ .destination = destination });
+		auto& copy = copies[plan.index];
+		copy.initializeMode |= initialize;
+		for (auto& candidate : candidates) {
+			auto [slot, first] = plan.settings.try_emplace(candidate.setting, copy.candidates.size());
+			if (first) {
+				copy.candidates.push_back(std::move(candidate));
+			} else {
+				auto& previous = copy.candidates[slot->second];
+				if (candidate.compatible && (!previous.compatible || (previous.removes && !candidate.removes)))
+					previous = std::move(candidate);
+			}
+		}
+	}
+	return copies;
+}
+
+SceneSettingsManager::CopyResult SceneSettingsManager::ApplyCopyBatch(std::span<const PreparedCopy> copies, CopyConflictPolicy conflictPolicy)
 {
 	CopyResult total;
-	for (const auto& destination : destinations) {
-		const auto result = CopySettingsToContext(source, destination, conflictPolicy, true, features);
+	if (!IsValidCopyConflictPolicy(conflictPolicy))
+		return total;
+	const auto includesType = [&](SceneContextType type) {
+		return std::ranges::any_of(copies, [type](const auto& copy) {
+			return copy.destination.type == type || std::ranges::any_of(copy.candidates, [type](const auto& candidate) { return candidate.source.type == type; });
+		});
+	};
+	if ((includesType(SceneContextType::Weather) && !TryEnsureWeatherDataLoaded()) ||
+		(includesType(SceneContextType::Location) && !TryEnsureLocationDataLoaded()))
+		return total;
+	for (const auto& copy : copies) {
+		if (CopyTouchesPendingEdit(copy.destination, copy.candidates, conflictPolicy) || (copy.initializeMode && IsContextEditModeTarget(copy.destination))) {
+			total.cancelled = true;
+			total.blockedByPendingEdit = true;
+			return total;
+		}
+		if (conflictPolicy == CopyConflictPolicy::Cancel && std::ranges::any_of(copy.candidates, &CopyCandidate::conflicts)) {
+			total.cancelled = total.hadConflicts = true;
+			return total;
+		}
+	}
+	const bool cleanDraft = contextEdit && !HasPendingContextEdit();
+	bool refreshDraft = false;
+	for (const auto& copy : copies) {
+		const auto& destination = copy.destination;
+		const auto result = ApplyCopyCandidates(destination, copy.candidates, conflictPolicy);
 		total.copied += result.copied;
 		total.skipped += result.skipped;
 		total.overwritten += result.overwritten;
 		total.incompatible += result.incompatible;
 		total.hadConflicts |= result.hadConflicts;
 		total.cancelled |= result.cancelled;
+		total.blockedByPendingEdit |= result.blockedByPendingEdit;
 		if (!result.Changed())
 			continue;
+		if (cleanDraft) {
+			auto scene = destination;
+			scene.period = contextEdit->context.period;
+			refreshDraft |= IsSameSceneContext(scene, contextEdit->context);
+		}
+		if (copy.initializeMode)
+			RestoreContextUserMode(destination, destination.period != TimeOfDayPeriod::Count);
 		MarkContextUserSettingsModified(destination, true);
 		// Later destinations derive originalValue from caches keyed on the scene value revision.
 		MarkSceneValuesDirty();
@@ -602,8 +787,34 @@ SceneSettingsManager::CopyResult SceneSettingsManager::CopySettingsBatch(const S
 		return total;
 
 	BumpEntryPresentationRevision();
+	// A clean toolbar would serialize its pre-copy snapshot over the new destination entries.
+	auto previousDraft = refreshDraft ? std::exchange(contextEdit, std::nullopt) : std::nullopt;
 	CommitSceneSettingChanges();
+	if (previousDraft && BeginContextEdit(previousDraft->feature, previousDraft->context) && !previousDraft->entries.IsActive())
+		SuspendContextEdit();
 	return total;
+}
+
+bool SceneSettingsManager::IsNormalSourceScene(const SceneContextId& source, SceneContextId target)
+{
+	if (source.period != TimeOfDayPeriod::Count || (source.type != SceneContextType::Weather && source.type != SceneContextType::Location))
+		return false;
+	target.period = TimeOfDayPeriod::Count;
+	return IsSameSceneContext(source, target);
+}
+
+bool SceneSettingsManager::CanInitializeCopyMode(const SceneContextId& context) const
+{
+	const PeriodicSceneConfig* config = nullptr;
+	if (context.type == SceneContextType::Weather) {
+		if (const auto it = weatherSceneConfigs.find(context.weatherId); it != weatherSceneConfigs.end())
+			config = &it->second;
+	} else if (context.type == SceneContextType::Location) {
+		config = FindLocationConfig(context.locationType, context.locationFormKey);
+	} else {
+		return false;
+	}
+	return !config || (config->entries.empty() && !config->userTimeOfDayEnabled && !config->overwriteTimeOfDayEnabled);
 }
 
 bool SceneSettingsManager::IsSceneContextAuthored(const SceneContextId& context) const

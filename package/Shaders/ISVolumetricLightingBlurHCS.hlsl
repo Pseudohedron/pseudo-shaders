@@ -24,6 +24,11 @@ cbuffer VLData : register(b1)
 {
 	int2 screenSize;
 	int2 screenSizeMin1;
+#if defined(VR)
+	int eyeWidth;
+	int horizontalGroupsPerEye;
+	uint2 pad;
+#endif
 }
 
 // The input carries ISApplyVolumetricLighting's 8x8 Bayer dither. Taps at even offsets all see
@@ -45,9 +50,18 @@ groupshared float depth[TG_DIM];
 	int x = groupId.x * (TG_DIM - WINDOW * 2) + base;
 	int y = groupId.y;
 
+#if defined(VR)
+	int eyeIndex = int(min(groupId.x / uint(horizontalGroupsPerEye), 1u));
+	int eyeGroup = int(groupId.x) - eyeIndex * horizontalGroupsPerEye;
+	int eyeStart = eyeIndex * eyeWidth;
+	int eyeEnd = eyeIndex == 0 ? eyeWidth : screenSize.x;
+	x = eyeStart + eyeGroup * (TG_DIM - WINDOW * 2) + base;
+	int2 pix = int2(clamp(x, eyeStart, eyeEnd - 1), clamp(y, 0, screenSizeMin1.y));
+#else
 	// screenSize bounds the dynamic resolution render area; clamp to it so the halo lanes
 	// replicate the edge instead of reading stale pixels from outside it.
 	int2 pix = clamp(int2(x, y), 0, screenSizeMin1.xy);
+#endif
 	float vlValue = InVLTexture[pix];
 	vl[idx] = vlValue;
 	float depthValue = SharedData::GetScreenDepth(DepthTexture[pix]);
@@ -55,7 +69,11 @@ groupshared float depth[TG_DIM];
 
 	GroupMemoryBarrierWithGroupSync();
 
+#if defined(VR)
+	if (base >= 0 && base < TG_DIM - WINDOW * 2 && x < eyeEnd && y <= screenSizeMin1.y) {
+#else
 	if (base >= 0 && base < TG_DIM - WINDOW * 2 && all(int2(x, y) <= screenSizeMin1.xy)) {
+#endif
 		float rcpCenterDepth = rcp(max(depthValue, 1e-4));
 
 		// The center tap always has full weight, so weightSum is never zero.

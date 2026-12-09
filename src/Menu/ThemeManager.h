@@ -12,7 +12,7 @@
 using json = nlohmann::json;
 
 /**
- * @brief Manages hot-swappable theme system for Community Shaders menu
+ * @brief Manages hot-swappable theme system for the Open Shaders menu
  *
  * THEME JSON SCHEMA:
  * ==================
@@ -37,7 +37,6 @@ using json = nlohmann::json;
  *     ],
  *
  *     "TooltipHoverDelay": 0.5,            // Seconds before tooltip appears
- *     "ShowActionIcons": true,             // Obsolete: still read, ignored (header icons always show)
  *     "UseCustomCursor": false,
  *     "Cursor": {
  *       "Scale": 1.0,
@@ -115,7 +114,7 @@ using json = nlohmann::json;
  * BLUR SHADER SYSTEM:
  * ===================
  * Separable Gaussian blur (horizontal + vertical passes) rendered at eighth resolution.
- * Hardcoded intensity (0.04) for consistent appearance. Toggle via BackgroundBlurEnabled.
+ * Rounded window compositing. Toggle via BackgroundBlurEnabled.
  * Based on Unrimp rendering engine: https://github.com/cofenberg/unrimp
  *
  * MIGRATION FROM OLD CONFIGS:
@@ -153,10 +152,16 @@ public:
 	static void SetupImGuiStyle(const class Menu& menu);
 	static void InitDefaultFontConfig(ImFontConfig& config);
 	static bool ReloadFont(const class Menu& menu, float& cachedFontSize);
+
+	/// Loads the Body-role font into the current ImGui context's own atlas and
+	/// sets io.FontDefault. Unlike ReloadFont, never touches menu.loadedFontRoles.
+	static ImFont* LoadStandaloneFont(const class Menu& menu);
 	static void ForceApplyDefaultTheme();  // Force Default.json colors to ImGui (bypass hardcoded defaults)
 
 	struct Constants
 	{
+		static constexpr ImVec4 SHADER_CACHE_NOTICE_COLOR{ 1.0f, 1.0f, 0.0f, 1.0f };
+
 		// Font size constants
 		static constexpr float DEFAULT_SCREEN_HEIGHT = 1080.0f;       // Default screen resolution to use for subsequent calculations
 		static constexpr float DEFAULT_FONT_RATIO = (7.0f / 360.0f);  // 21px @ 1080p, 28px @ 1440p, 42px @ 4K
@@ -176,6 +181,20 @@ public:
 		// Header rendering constants
 		static constexpr float HEADER_BASE_TEXT_SCALE = 1.7f;
 		static constexpr float HEADER_BASE_ICON_MULTIPLIER = 1.85f;
+		static constexpr float CATEGORY_LABEL_GAP = 10.0f;
+		static constexpr float CATEGORY_ROW_PADDING = 4.0f;
+		static constexpr float CATEGORY_ROW_GAP = 8.0f;
+		static constexpr float CATEGORY_ICON_OFFSET = 2.0f;
+		static constexpr float FEATURE_SCENE_TOGGLE_HEIGHT_RATIO = 0.5f;
+		static constexpr float FEATURE_ACTION_HINT_WIDTH_EM = 24.0f;
+		static constexpr float FEATURE_ACTION_HINT_PADDING_X = 12.0f;
+		static constexpr float FEATURE_ACTION_HINT_PADDING_Y = 8.0f;
+		static constexpr float FEATURE_ACTION_HINT_GAP = 3.0f;
+		static constexpr float FEATURE_ACTION_HINT_ROUNDING = 8.0f;
+		static constexpr float FEATURE_ACTION_HINT_SLIDE = 3.0f;
+		static constexpr float FEATURE_ACTION_HINT_FADE_SECONDS = 0.08f;
+		static constexpr float SIDEBAR_ICON_SIZE_MULTIPLIER = 1.6f;
+		static constexpr float HEADER_FALLBACK_TEXT_SCALE = 1.5f;
 		static constexpr float DOCKED_ICON_SIZE_MULTIPLIER = 1.5f;
 		static constexpr float DOCKED_ICON_SPACING = 8.0f;
 		static constexpr float DOCKED_RIGHT_MARGIN = 45.0f;
@@ -186,42 +205,120 @@ public:
 		static constexpr float STATUS_BAR_SEGMENT_GAP_SCALE = 3.0f;  // Gap between status bar parts, in item spacings
 
 		// Menu UX: header Home button, status bar, Home card rhythm
-		static constexpr float HEADER_ICON_SCALE = 0.92f;                              // Shrinks every header icon button (actions, Home, issues, Go to) alike; the logo keeps its size
-		static constexpr float ICON_MIP_SELECT_BIAS = 0.3f;                            // Added to log2(downscale) when picking an icon mip: higher keeps a larger, crisper level
-		static constexpr float HEADER_UNSAVED_BOX_FILL_ALPHA = 0.22f;                  // Fill of the box behind the save icon while changes are unsaved
-		static constexpr float HEADER_UNSAVED_BOX_BORDER_ALPHA = 0.55f;                // Its border
-		static constexpr float WATERMARK_MONO_ALPHA = 0.18f;                           // Monochrome watermark logo opacity
-		static constexpr ImU32 HEADER_COLOR_ICON_IDLE = IM_COL32(220, 220, 220, 220);  // Docked colour icon tint while not hovered
-		static constexpr ImU32 WATERMARK_COLOR = IM_COL32(255, 255, 255, 45);          // Full-colour watermark logo tint
-		static constexpr float HEADER_ICON_IDLE_ALPHA = 0.85f;                         // Header icon opacity while neither hovered nor current (docked monochrome icons, Home button)
-		static constexpr float STATUS_BAR_NAV_BUTTON_FONT_RATIO = 2.2f;                // Settings / Profiling button edge in the status bar, in font sizes
-		static constexpr float STATUS_BAR_DIVIDER_FONT_RATIO = 1.0f;                   // Height of the thin dividers between status bar groups, in font sizes
-		static constexpr float GLYPH_BUTTON_CAPTION_FONT_RATIO = 0.7f;                 // Caption under a glyph button's icon (the Profiling button's overlay hotkey), in font sizes
-		static constexpr float HOME_CARD_PADDING = 12.0f;                              // Inner padding on every side of a Home card (1080p baseline)
-		static constexpr float HOME_CARD_SPACING = 8.0f;                               // Vertical gap below each Home card (1080p baseline)
-		static constexpr float ATTENTION_FOCUS_SECONDS = 2.5f;                         // How long the Needs Attention card stays outlined after a click-through
-		static constexpr float ATTENTION_FOCUS_FADE_SECONDS = 0.8f;                    // Outline fade-out time at the end of that window
-		static constexpr float ATTENTION_FOCUS_THICKNESS = 2.0f;                       // Outline thickness (1080p baseline)
-		static constexpr float HOME_CARD_ICON_BOX_SCALE = 1.2f;                        // Card icon button glyph box, in font sizes
-		static constexpr float UNDO_TOAST_SECONDS = 2.0f;                              // How long the main menu's undo / redo toast stays
+		static constexpr float HEADER_ICON_SCALE = 0.92f;                                // Shrinks every header icon button (actions, Home, issues, Go to) alike; the logo keeps its size
+		static constexpr float ICON_MIP_SELECT_BIAS = 0.3f;                              // Added to log2(downscale) when picking an icon mip: higher keeps a larger, crisper level
+		static constexpr float HEADER_UNSAVED_BOX_FILL_ALPHA = 0.22f;                    // Fill of the box behind the save icon while changes are unsaved
+		static constexpr float HEADER_UNSAVED_BOX_BORDER_ALPHA = 0.55f;                  // Its border
+		static constexpr float HEADER_ICON_HOVER_ALPHA = 0.6f;                           // Hover fill strength of header glyph buttons at full blend
+		static constexpr ImVec4 HEADER_UNDOCKED_HOVER_COLOR{ 0.8f, 0.8f, 0.8f, 0.25f };  // Undocked action icon hover fill
+		static constexpr float WATERMARK_MONO_ALPHA = 0.18f;                             // Monochrome watermark logo opacity
+		static constexpr ImU32 HEADER_COLOR_ICON_IDLE = IM_COL32(220, 220, 220, 220);    // Docked colour icon tint while not hovered
+		static constexpr ImU32 WATERMARK_COLOR = IM_COL32(255, 255, 255, 45);            // Full-colour watermark logo tint
+		static constexpr float HEADER_ICON_IDLE_ALPHA = 0.85f;                           // Header icon opacity while neither hovered nor current (docked monochrome icons, Home button)
+		static constexpr float STATUS_BAR_NAV_BUTTON_FONT_RATIO = 1.8f;                  // Settings / Profiling button edge in the status bar, in font sizes
+		static constexpr float STATUS_BAR_NAV_GLYPH_FONT_RATIO = 1.35f;                  // Their glyph size, in font sizes (the save glyph is 1.0)
+		static constexpr float STATUS_BAR_DIVIDER_FONT_RATIO = 1.0f;                     // Height of the thin dividers between status bar groups, in font sizes
+		static constexpr float HOME_DETAIL_WIDTH_EM = 42.0f;
+		static constexpr float HOME_DETAIL_HEIGHT_RATIO = 0.65f;
+
+		static constexpr float HOME_CARD_PADDING = 12.0f;            // Inner padding on every side of a Home card (1080p baseline)
+		static constexpr float HOME_CARD_SPACING = 8.0f;             // Vertical gap below each Home card (1080p baseline)
+		static constexpr float ATTENTION_FOCUS_SECONDS = 2.5f;       // How long the Needs Attention card stays outlined after a click-through
+		static constexpr float ATTENTION_FOCUS_FADE_SECONDS = 0.8f;  // Outline fade-out time at the end of that window
+		static constexpr float ATTENTION_FOCUS_THICKNESS = 2.0f;     // Outline thickness (1080p baseline)
+		static constexpr float HOME_CARD_ICON_BOX_SCALE = 1.2f;      // Card icon button glyph box, in font sizes
+		static constexpr float UNDO_TOAST_SECONDS = 2.0f;            // How long the main menu's undo / redo toast stays
 
 		// UI Layout constants
 		static constexpr float BUTTON_SPACING = 8.0f;
+		static constexpr float WIND_MESH_MIN_NAME_WIDTH_EM = 6.0f;
+		static constexpr float WIND_MESH_MIN_CONTROL_WIDTH_EM = 5.0f;
+		static constexpr float PRESET_BROWSER_MIN_WIDTH = 720.0f;
+		static constexpr float PRESET_DIALOG_WIDTH = 900.0f;
+		static constexpr float PRESET_CREATE_DIALOG_WIDTH = 960.0f;
+		static constexpr float PRESET_DIALOG_HEIGHT = 720.0f;
+		static constexpr float PRESET_EXPORT_LIST_HEIGHT_RATIO = 0.55f;
+		static constexpr float PRESET_STACKED_LIST_RATIO = 0.5f;
+		static constexpr float PALETTE_SWATCH_SIZE = 24.0f;
+		static constexpr float PALETTE_SWATCH_SPACING = 4.0f;
+		static constexpr float BUTTON_PADDING = 16.0f;
+		static constexpr float PILL_TAB_MIN_INSET = 2.0f;
+		static constexpr float PILL_TAB_MIN_HORIZONTAL_PADDING = 8.0f;
+		static constexpr float PILL_TAB_SCROLL_STEP = 40.0f;
+		static constexpr float CONTROL_OUTLINE_WIDTH = 1.0f;
+		static constexpr float DIALOG_CLOSE_MIN_EXTENT = 3.0f;
+		static constexpr float DIALOG_CLOSE_MIN_STROKE = 2.0f;
+		static constexpr float SUBRECT_SLIDER_WIDTH = 250.0f;
+		static constexpr float SUBRECT_PREVIEW_WIDTH = 400.0f;
+		static constexpr float SUBRECT_OUTLINE_WIDTH = 2.0f;
 		static constexpr float OVERLAY_WINDOW_POSITION = 10.0f;
+		static constexpr float LIGHT_LIMIT_OVERLAY_WIDTH = 640.0f;
+		static constexpr float LIGHT_LIMIT_OVERLAY_HEIGHT = 480.0f;
+		static constexpr float LIGHT_LIMIT_OVERLAY_MIN_WIDTH = 440.0f;
+		static constexpr float LIGHT_LIMIT_OVERLAY_MIN_HEIGHT = 320.0f;
+		static constexpr float SHADOW_LIGHT_FILTER_WIDTH = 180.0f;
+		static constexpr float SHADOW_LIGHT_SWATCH_WIDTH = 22.0f;
+		static constexpr float SHADOW_LIGHT_SWATCH_HEIGHT = 16.0f;
+		static constexpr float SHADOW_VRAM_OUTLINE_WIDTH = 2.0f;
+		static constexpr int SHADOW_FORMULA_VISIBLE_ROWS = 12;
 		static constexpr float FONT_CACHE_EPSILON = 0.01f;
+		static constexpr float FONT_SELECTOR_WIDTH_EM = 18.0f;
 		static constexpr float CURSOR_POSITION_PADDING = 14.0f;
-		static constexpr float SEPARATOR_THICKNESS = 3.0f;
+		static constexpr float SEPARATOR_THICKNESS = 1.0f;
 		static constexpr float UNDOCKED_ICON_ITEM_SPACING = 6.0f;
 		static constexpr float POPUP_BUTTON_WIDTH = 180.0f;
+		static constexpr float WINDOW_BORDER_MIN = 1.0f;
+		static constexpr float DIALOG_RESIZE_RESPONSE = 20.0f;
 		static constexpr float EDITOR_VIEWPORT_BACKGROUND_DIM_ALPHA = 0.35f;  // Extra backdrop dim while the CS Editor viewport is open
-		static constexpr float UI_FADE_SECONDS = 0.15f;                       // Time for a menu or editor widgets fade to run end to end
+		static constexpr float EDITOR_BROWSER_SIDEBAR_WIDTH = 180.0f;
+		static constexpr float EDITOR_MENU_SIDEBAR_WIDTH = 198.0f;
+		static constexpr float EDITOR_BROWSER_HEADER_PADDING = 8.0f;
+		static constexpr float EDITOR_BROWSER_CHEVRON_SCALE = 0.85f;
+		static constexpr float EFFECTS_EDITOR_WINDOW_MARGIN = 12.0f;
+		static constexpr float EFFECTS_EDITOR_PANEL_WIDTH_RATIO = 0.26f;
+		static constexpr float EFFECTS_EDITOR_PANEL_MIN_WIDTH = 340.0f;
+		static constexpr float EFFECTS_EDITOR_PANEL_MAX_WIDTH = 620.0f;
+		static constexpr float EFFECTS_EDITOR_PANEL_MAX_SCREEN_SHARE = 0.45f;
+		static constexpr float EFFECTS_EDITOR_INACTIVE_ALPHA = 0.45f;
+		static constexpr float EFFECTS_EDITOR_WEIGHT_BAR_HEIGHT = 3.0f;
+		static constexpr float UI_FADE_SECONDS = 0.15f;  // Time for a menu or editor widgets fade to run end to end
+		static constexpr float PEEK_CONTROL_OPACITY = 0.5f;
+		static constexpr float PEEK_TEXT_OPACITY = 0.95f;
 
 		// Feature header constants
-		static constexpr float DEFAULT_FEATURE_TITLE_SCALE = 1.5f;         // Default scale for feature title text
+		static constexpr float DEFAULT_FEATURE_TITLE_SCALE = 1.5f;  // Default scale for feature title text
+		static constexpr float FEATURE_VERSION_TEXT_SCALE = 0.75f;
+		static constexpr float QUICK_LINK_WIDTH_EM = 7.5f;
+		static constexpr float VERSION_TEXT_OPACITY = 0.6f;  // Opacity for version text next to feature title
+		static constexpr float FEATURE_PAGE_BOTTOM_TOLERANCE = 1.0f;
+		static constexpr float FEATURE_PAGE_LAYOUT_EPSILON = 0.5f;
+
+		// Auto-hide feature list constants
+		static constexpr float AUTOHIDE_ACTIVATION_ZONE_WIDTH = 50.0f;  // Width of hover zone at left edge (px)
+		static constexpr float AUTOHIDE_EXPAND_DELAY = 0.25f;           // Delay before expanding panel (seconds)
+		static constexpr float AUTOHIDE_PANEL_WIDTH_RATIO = 0.2f;       // Ratio of window width for panel (2/10)
+		static constexpr float SIDEBAR_SLIDE_DURATION = 0.15f;
+		static constexpr float SIDEBAR_ROW_FADE_DURATION = 0.15f;
+
+		// Scene settings panel constants (multipliers of ImGui::GetFontSize())
+		static constexpr float SCENE_TOD_PARAM_COL_EM = 5.0f;            // Parameter column width (TOD table)
+		static constexpr float SCENE_TOD_PERIOD_COL_EM = 2.6f;           // Per-period column width (TOD table)
+		static constexpr float SCENE_ENTRY_INDENT_EM = 0.4f;             // Indent for setting entries under feature headers
+		static constexpr float SCENE_TOD_FEATURE_TEXT_SCALE = 0.85f;     // Smaller text scale for feature names in TOD table
+		static constexpr int SCENE_SETTING_MAX_LINES = 2;                // Max visible lines for setting names in table rows
+		static constexpr float SCENE_SECTION_HEADER_TARGET_COLS = 4.3f;  // Header width measured in value columns
+		static constexpr float SCENE_ADD_PERIOD_BTN_EM = 1.2f;           // Size of + button in empty period cells
+		static constexpr float SCENE_ADD_DIALOG_WIDTH_EM = 22.0f;        // Width of add-setting dialog
+		static constexpr float SCENE_ADD_LIST_HEIGHT_EM = 12.0f;         // Height of scrollable setting list in dialog
+		static constexpr float FLYOUT_BUTTON_SCALE = 0.8f;               // Button size relative to frame height
+		static constexpr float FLYOUT_TOGGLE_SCALE = 0.7f;               // Toggle icon scale within flyout
+		static constexpr float FLYOUT_REVERT_PAD_SCALE = 0.08f;          // Revert icon inner padding ratio
+
+		static float Em(float multiplier) { return multiplier * ImGui::GetFontSize(); }
 		static constexpr float OPTION_CARD_TITLE_SCALE = 1.25f;            // Option card titles, on the Heading font role
 		static constexpr float COLORS_PAGE_CELL_WIDTH_FONT_SIZES = 14.0f;  // Narrowest colour cell on the Colours page, in font sizes
 		static constexpr float FONTS_PAGE_ROLE_LIST_FONT_SIZES = 12.0f;    // Width of the Fonts page's role list, in font sizes
-		static constexpr float VERSION_TEXT_OPACITY = 0.6f;                // Opacity for version text next to feature title
+		static constexpr float NAV_PILL_MIN_CONTENT_SCALE = 0.7f;          // Smallest a narrow nav pill shrinks its icon and label; below it the label hides
 		static constexpr float FEATURE_DESCRIPTION_OPACITY = 0.7f;         // Opacity for the description under a feature title
 
 		// Main menu feature list pane (sizes are 1080p baseline, scaled by Util::GetUIScale())
@@ -240,14 +337,15 @@ public:
 		static constexpr float LIST_HIGHLIGHT_PRESS_DARKEN = 0.85f;      // Extra colour multiplier while the row is pressed
 		static constexpr float LIST_HIGHLIGHT_PRESS_BOOST = 1.5f;        // Strength multiplier while pressed
 		static constexpr float LIST_HIGHLIGHT_SNAP_ROWS = 6.0f;          // A move of more rows than this appears at the target instead of gliding
+		static constexpr float SEGMENT_SELECTED_FILL_ALPHA = 0.22f;      // ... selected pill accent fill alpha (page switcher and palette scope pill)
+		static constexpr float SEGMENT_SELECTED_OUTLINE_ALPHA = 0.7f;    // ... selected pill accent outline alpha
+		static constexpr float SORT_FILTER_DOT_RATIO = 0.12f;            // Radius of the sort button's active-filter dot relative to the button height
 		static constexpr float LIST_HIGHLIGHT_BAR_INSET = 0.2f;          // Accent bar inset from the row's top and bottom, as a share of its height
 		static constexpr float SELECTED_FILL_ALPHA = 0.2f;               // Fill alpha of a selected pill or chip
 		static constexpr float SELECTED_OUTLINE_ALPHA = 0.7f;            // ... its outline alpha
 		static constexpr float HOVER_FILL_ALPHA = 0.06f;                 // Hovered row fill, as a share of the text colour
 		static constexpr float STATUS_DOT_RATIO = 0.12f;                 // Radius of an accent status dot, per frame height
-		static constexpr float AUTOHIDE_PANEL_WIDTH_RATIO = 0.2f;        // Auto-hide list width as a share of the pane (the pinned list's column ratio)
 		static constexpr float AUTOHIDE_PANEL_MIN_WIDTH = 240.0f;        // ... never narrower than this
-		static constexpr float AUTOHIDE_ACTIVATION_ZONE_WIDTH = 28.0f;   // Width of the left edge strip that reveals the auto-hide list
 		static constexpr float AUTOHIDE_OPEN_DELAY = 0.12f;              // Seconds the cursor must rest on the edge before the list opens
 		static constexpr float AUTOHIDE_CLOSE_DELAY = 0.4f;              // Seconds the cursor must be away before the list closes
 		static constexpr float AUTOHIDE_ANIM_SPEED = 16.0f;              // Slide smoothing rate per second (higher is snappier)
@@ -257,6 +355,8 @@ public:
 		static constexpr float FEATURE_ROW_CATEGORY_ICON_SCALE = 0.95f;  // Category icon edge in the Alphabetical list, relative to the line height
 		static constexpr float FEATURE_ROW_CATEGORY_ICON_ALPHA = 0.55f;  // ... and its dimming
 		static constexpr float FEATURE_ROW_PIN_SCALE = 0.75f;            // Pin glyph beside a pinned feature's name, as a share of the font size
+		static constexpr float FEATURE_ROW_EDIT_ALPHA = 0.38f;
+		static constexpr float FEATURE_ROW_EDIT_FADE_LIMIT = 0.20f;
 
 		// Settings page constants (sizes are 1080p baseline, scaled by Util::GetUIScale())
 		static constexpr float SETTINGS_NAV_GROUP_SPACING = 6.0f;  // Gap above each group label after the first
@@ -293,7 +393,11 @@ public:
 		static constexpr float REVEAL_OUTLINE_PADDING = 3.0f;       // Reveal outline margin around the control
 
 		// Home dashboard (sizes are 1080p baseline, scaled by Util::GetUIScale())
-		static constexpr float HOME_TWO_COLUMN_MIN_CHARS = 60.0f;                           // Content width, in average character widths, for two card columns
+		static constexpr float HOME_CARD_MIN_WIDTH_EM = 16.0f;
+		static constexpr float HOME_GRAPH_LINES = 3.0f;
+		static constexpr float HOME_CARD_HEIGHT_FRAMES = 7.0f;
+		static constexpr float HOME_PROFILE_REFRESH_SECONDS = 0.5f;
+		static constexpr float HOME_STATUS_TEXT_OFFSET_PIXELS = 1.0f;
 		static constexpr float HOME_CARD_ACTION_GAP = 4.0f;                                 // Extra gap above a card's action buttons
 		static constexpr float HOME_PRESET_THUMB_SIZE = 64.0f;                              // Active preset thumbnail edge
 		static constexpr float HOME_DISCORD_BANNER_MAX_HEIGHT = 110.0f;                     // Discord banner height cap; its width follows the aspect ratio
@@ -309,6 +413,7 @@ public:
 		// Icon drawing constants
 		static constexpr int ICON_CIRCLE_SEGMENTS = 16;        // Segments for small icon circles
 		static constexpr float ICON_OUTLINE_THICKNESS = 1.5f;  // Outline stroke for hollow icons, before UI scale
+		static constexpr float EDITOR_CHROME_STROKE_WIDTH = 1.0f;
 		static constexpr float DESTRUCTIVE_ICON_ALPHA = 0.8f;  // Error-colour opacity of delete/remove icon glyphs
 
 		// Search input constants
@@ -333,24 +438,23 @@ public:
 		static constexpr float TOAST_FADE_OUT_SECONDS = 0.55f;              // Fade-out time before a card expires
 		static constexpr float TOAST_ROUNDING_SCALE = 1.25f;                // Card corner radius relative to FrameRounding
 		static constexpr float TOAST_ACCENT_ALPHA = 0.65f;                  // Alpha of the message-coloured border and stripe
-		static constexpr float TOAST_BORDER_THICKNESS = 1.15f;              // Card outline thickness
-		static constexpr float TOAST_STRIPE_WIDTH = 3.0f;                   // Accent stripe on the card's left edge
+		static constexpr float TOAST_BORDER_THICKNESS = 1.15f;
 
 		// UI animation (Util::Anim): rates are per second for 1 - exp(-rate * dt) approach, durations in seconds
-		static constexpr float ANIM_HOVER_RATE = 18.0f;                   // Hover / press colour blend speed
-		static constexpr float ANIM_SELECT_RATE = 14.0f;                  // Selection highlight blend speed
+		static constexpr float ANIM_HOVER_RATE = 30.0f;                   // Hover / press colour blend speed
+		static constexpr float ANIM_SELECT_RATE = 36.0f;                  // Selection highlight blend speed
 		static constexpr float ANIM_EPSILON = 0.002f;                     // Blend within this of its target snaps to it
 		static constexpr float ANIM_POPUP_SECONDS = 0.14f;                // Popup and palette fade / scale-in time
 		static constexpr float ANIM_POPUP_MIN_VISIBILITY = 0.002f;        // Floor for a fading popup's alpha, so it is still submitted on the frame that closes it
 		static constexpr float ANIM_POPUP_GHOST_MAX_GAP_SECONDS = 0.15f;  // A closed popup only fades out if it was open this recently, so hiding the whole menu leaves no ghost
 		static constexpr float ANIM_POPUP_SCALE_FROM = 0.97f;             // Palette panel scale at the start of its fade-in
-		static constexpr float ANIM_PAGE_ENTER_SECONDS = 0.18f;           // Page, feature page and Home card fade-in time
-		static constexpr float ANIM_CARD_STAGGER_SECONDS = 0.04f;         // Delay added per Home card
-		static constexpr float ANIM_PAGE_FADE_FROM = 0.4f;                // Page alpha at the start of that fade (never fully hidden, so there is no flash)
+		static constexpr float ANIM_PAGE_ENTER_SECONDS = 0.12f;           // Page, feature page and Home card fade-in time
+		static constexpr float ANIM_CARD_STAGGER_SECONDS = 0.0f;          // Delay added per Home card
+		static constexpr float ANIM_PAGE_FADE_FROM = 0.7f;                // Page alpha at the start of that fade (never fully hidden, so there is no flash)
 		static constexpr float ANIM_GLIDE_RATE = 26.0f;                   // How fast a selection highlight glides to the newly selected item (nav, palette rows), per second
 		static constexpr float ANIM_SLIDER_RATE = 22.0f;                  // How fast a slider's grab glides to its value when not held, per second
 		static constexpr float ANIM_SLIDER_DRAG_RATE = 50.0f;             // The same while the slider is held, so a drag still feels direct
-		static constexpr float ANIM_TOGGLE_RATE = 14.0f;                  // How fast a toggle's knob slides, per second
+		static constexpr float ANIM_TOGGLE_RATE = 30.0f;                  // How fast a toggle's knob slides, per second
 		static constexpr float ANIM_CHECK_RATE = 50.0f;                   // How fast a check mark fades in and out, per second
 		static constexpr float ANIM_CHECK_POP_FROM = 0.7f;                // Check mark size, as a share of full, at the start of its fade-in
 		static constexpr float TOGGLE_TRACK_HEIGHT_RATIO = 0.62f;         // Toggle track thickness, as a share of the knob's diameter (Material: 16 of 21)
@@ -496,20 +600,22 @@ public:
 		static constexpr float CSE_PICKER_ITEM_SPACING = 4.0f;                                 // Weather picker item spacing, before UI scale
 		static constexpr float CSE_PICKER_FRAME_PADDING_Y = 2.0f;                              // Weather picker vertical frame padding, before UI scale
 		static constexpr float CSE_PICKER_COMBO_WIDTH = 180.0f;                                // Weather picker combo and list width, before UI scale
-		static constexpr float CSE_PICKER_LIST_ROWS = 12.0f;                                   // Rows the weather picker list shows before scrolling
-		static constexpr float CSE_PICKER_CHIP_PAD = 6.0f;                                     // Padding around a weather filter chip label, before UI scale
-		static constexpr float CSE_PICKER_CHIP_GAP = 3.0f;                                     // Gap between the two filter chip columns, before UI scale
-		static constexpr float CSE_PICKER_GROUP_GAP = 2.0f;                                    // Gap between the picker list and its filter chips, before UI scale
-		static constexpr float CSE_SETTINGS_WINDOW_RATIO = 0.25f;                              // First-use size of the editor settings window vs the display
-		static constexpr float CSE_TIME_SCALE_SYNC_EPSILON = 0.01f;                            // Time scale drift before the slider re-reads the game value
-		static constexpr float CSE_BROWSER_MAX_WIDTH = 960.0f;                                 // Widest the first-use Browser window gets, before UI scale, so ultrawide gives the rest to the viewport
-		static constexpr float CSE_EDITOR_HEIGHT_RATIO = 0.85f;                                // First-use height of the Browser window as a share of the space under the action bar
-		static constexpr float CSE_ACTION_BAR_BG_ALPHA_RATIO = 0.7f;                           // Action bar fill alpha relative to overlapping windows
-		static constexpr float CSE_ACTION_BAR_SLIDER_WIDTH = 300.0f;                           // Game time plus time speed sliders in the action bar, before UI scale
-		static constexpr float CSE_ACTION_BAR_DIVIDER_INSET_RATIO = 0.2f;                      // Vertical inset of the action bar dividers, as a share of its height
-		static constexpr float CSE_DISABLED_ICON_ALPHA = 0.5f;                                 // Glyph alpha of a disabled action bar icon
-		static constexpr float CSE_UI_SCALE_MIN = 0.5f;                                        // Editor UI scale slider range
+		static constexpr float CSE_PICKER_LIST_ROWS = 12.0f;                                   // Row budget for the teleport destination popup
+		static constexpr int WEATHER_PICKER_VISIBLE_ROWS = 11;
+		static constexpr float CSE_PICKER_CHIP_PAD = 6.0f;                 // Padding around a weather filter chip label, before UI scale
+		static constexpr float CSE_PICKER_CHIP_GAP = 3.0f;                 // Gap between the two filter chip columns, before UI scale
+		static constexpr float CSE_PICKER_GROUP_GAP = 2.0f;                // Gap between the picker list and its filter chips, before UI scale
+		static constexpr float CSE_SETTINGS_WINDOW_RATIO = 0.25f;          // First-use size of the editor settings window vs the display
+		static constexpr float CSE_TIME_SCALE_SYNC_EPSILON = 0.01f;        // Time scale drift before the slider re-reads the game value
+		static constexpr float CSE_BROWSER_MAX_WIDTH = 960.0f;             // Widest the first-use Browser window gets, before UI scale, so ultrawide gives the rest to the viewport
+		static constexpr float CSE_EDITOR_HEIGHT_RATIO = 0.85f;            // First-use height of the Browser window as a share of the space under the action bar
+		static constexpr float CSE_ACTION_BAR_BG_ALPHA_RATIO = 0.7f;       // Action bar fill alpha relative to overlapping windows
+		static constexpr float CSE_ACTION_BAR_SLIDER_WIDTH = 300.0f;       // Game time plus time speed sliders in the action bar, before UI scale
+		static constexpr float CSE_ACTION_BAR_DIVIDER_INSET_RATIO = 0.2f;  // Vertical inset of the action bar dividers, as a share of its height
+		static constexpr float CSE_DISABLED_ICON_ALPHA = 0.5f;             // Glyph alpha of a disabled action bar icon
+		static constexpr float CSE_UI_SCALE_MIN = 0.5f;                    // Editor UI scale slider range
 		static constexpr float CSE_UI_SCALE_MAX = 2.0f;
+		static constexpr float CSE_TIME_SLIDER_WIDTH = 400.0f;
 		static constexpr float CSE_TIME_SLIDER_MIN_WIDTH = 40.0f;       // Narrowest a time control slider shrinks to, before UI scale
 		static constexpr float CSE_ADD_LIGHT_POPUP_WIDTH = 520.0f;      // Add-light dialog width, before UI scale
 		static constexpr float CSE_RECORD_TOD_LABEL_OFFSET = 100.0f;    // Records tab: time-of-day label column offset, before UI scale

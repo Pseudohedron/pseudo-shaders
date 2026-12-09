@@ -49,10 +49,8 @@ namespace LegacyGraphicsCompatibility
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
 
-		// BSUtilityShader's shadow-mask pass scissors to BSShadowLight::projectedBoundingBox.
-		// 1.7.99 builds that rect from screen dimensions already multiplied by the dynamic
-		// resolution ratio, then passes extents; older runtimes pass unscaled bounds. The rect
-		// has no other consumer, so scaling here is equivalent to scaling it at the source.
+		// VR's call site already multiplies by the dynamic-resolution ratio (like 1.7.99+), so
+		// scaling it again here would double-scale the shadow-mask scissor rect.
 		struct ShadowBounds_SetViewport
 		{
 			static void thunk(
@@ -62,15 +60,17 @@ namespace LegacyGraphicsCompatibility
 				std::int32_t a_right,
 				std::int32_t a_bottom)
 			{
-				auto& runtimeData = globals::game::graphicsState->GetRuntimeData();
-				const float widthRatio = runtimeData.dynamicResolutionLock ? 1.0f : runtimeData.dynamicResolutionWidthRatio;
-				const float heightRatio = runtimeData.dynamicResolutionLock ? 1.0f : runtimeData.dynamicResolutionHeightRatio;
+				if (!globals::game::isVR) {
+					auto& runtimeData = globals::game::graphicsState->GetRuntimeData();
+					const float widthRatio = runtimeData.dynamicResolutionLock ? 1.0f : runtimeData.dynamicResolutionWidthRatio;
+					const float heightRatio = runtimeData.dynamicResolutionLock ? 1.0f : runtimeData.dynamicResolutionHeightRatio;
 
-				// Truncate each edge independently, matching the per-edge CVTTSS2SI the engine emits.
-				a_left = static_cast<std::int32_t>(static_cast<float>(a_left) * widthRatio);
-				a_right = static_cast<std::int32_t>(static_cast<float>(a_right) * widthRatio);
-				a_top = static_cast<std::int32_t>(static_cast<float>(a_top) * heightRatio);
-				a_bottom = static_cast<std::int32_t>(static_cast<float>(a_bottom) * heightRatio);
+					// Truncate each edge independently, matching the per-edge CVTTSS2SI the engine emits.
+					a_left = static_cast<std::int32_t>(static_cast<float>(a_left) * widthRatio);
+					a_right = static_cast<std::int32_t>(static_cast<float>(a_right) * widthRatio);
+					a_top = static_cast<std::int32_t>(static_cast<float>(a_top) * heightRatio);
+					a_bottom = static_cast<std::int32_t>(static_cast<float>(a_bottom) * heightRatio);
+				}
 
 				const auto width = std::bit_cast<std::int32_t>(
 					static_cast<std::uint32_t>(a_right) - static_cast<std::uint32_t>(a_left));
@@ -179,25 +179,15 @@ namespace LegacyGraphicsCompatibility
 					return;
 				}
 
-				configureSlot(
-					a_effect,
+				a_effect->SetEffectSlot(
 					dynamicFetchDisabledCopySlot,
 					a_manager->effects[effectIndex],
 					nullptr,
 					0);
-				configureInput(a_effect, dynamicFetchDisabledCopySlot, 1, 0);
+				a_effect->SetEffectInput(dynamicFetchDisabledCopySlot, 1, 0);
 			}
 
 			static inline REL::Relocation<decltype(thunk)> func;
-			static inline REL::Relocation<void(
-				RE::ImageSpaceEffect*,
-				std::uint32_t,
-				RE::ImageSpaceEffect*,
-				RE::ImageSpaceEffectParam*,
-				std::int32_t)>
-				configureSlot;
-			static inline REL::Relocation<void(RE::ImageSpaceEffect*, std::uint32_t, std::uint32_t, std::uint32_t)>
-				configureInput;
 
 		private:
 			[[nodiscard]] static bool HasElevenSlots(const RE::ImageSpaceEffect& a_effect) noexcept
@@ -383,7 +373,8 @@ namespace LegacyGraphicsCompatibility
 			{
 				auto* result = func(a_this, a_arg2, a_arg3, a_arg4, a_arg5, a_arg6, a_arg7);
 				if (result) {
-					std::memset(reinterpret_cast<std::byte*>(result) + 0x2CC, 0, 0x18);
+					const auto offset = globals::game::isVR ? 0x2F4 : 0x2CC;
+					std::memset(reinterpret_cast<std::byte*>(result) + offset, 0, 0x18);
 				}
 				return result;
 			}
@@ -464,10 +455,10 @@ namespace LegacyGraphicsCompatibility
 
 		void InstallAlphaBlendExtentsAdapter()
 		{
-			const auto callSite = REL::RelocationID(100950, 107732).address() + REL::Relocate(0x151, 0x148);
+			const auto callSite = REL::RelocationID(100950, 107732).address() + REL::Relocate(0x151, 0x148, 0x16B);
 			const auto expectedTarget = REL::RelocationID(75564, 77365).address();
 			if (!Util::VersionedRelocation::IsCallTo(callSite, expectedTarget)) {
-				logger::error("Legacy AlphaBlend viewport call does not match the verified 1.5.97/1.6.1170 binary; adapter not installed");
+				logger::error("Legacy AlphaBlend viewport call does not match the verified 1.5.97/1.6.1170/1.4.15 binary; adapter not installed");
 				return;
 			}
 
@@ -478,10 +469,10 @@ namespace LegacyGraphicsCompatibility
 
 		void InstallShadowBoundsExtentsAdapter()
 		{
-			const auto callSite = REL::RelocationID(100979, 107762).address() + REL::Relocate(0x3B5, 0x360);
+			const auto callSite = REL::RelocationID(100979, 107762).address() + REL::Relocate(0x3B5, 0x360, 0x49B);
 			const auto expectedTarget = REL::RelocationID(75564, 77365).address();
 			if (!Util::VersionedRelocation::IsCallTo(callSite, expectedTarget)) {
-				logger::error("Legacy shadow bounds viewport call does not match the verified 1.5.97/1.6.1170 binary; adapter not installed");
+				logger::error("Legacy shadow bounds viewport call does not match the verified 1.5.97/1.6.1170/1.4.15 binary; adapter not installed");
 				return;
 			}
 
@@ -494,13 +485,18 @@ namespace LegacyGraphicsCompatibility
 		{
 			const auto updateJitter = REL::RelocationID(75709, 77518).address();
 			// `UpdateJitter` starts with a RIP-relative load that a Detours trampoline may be too far to reach, so hook its only call instead
-			const auto updateJitterCallSite = REL::RelocationID(75460, 77245).address() + REL::Relocate(0xE5, 0xE2);
+			const auto updateJitterCallSite = REL::RelocationID(75460, 77245).address() + REL::Relocate(0xE5, 0xE2, 0x104);
 			const auto setCameraData = REL::RelocationID(75694, 77503).address();
 			const bool updateJitterVerified = REL::Module::IsSE() ?
 			                                      REL::verify_code(
 													  updateJitter,
 													  REL::make_pattern<
 														  "48 8B 05 ?? ?? ?? ?? 48 8B 90 F0 01 00 00 80 7A 18 00 74 7A 8B 81 B8 00 00 00">()) :
+			                                  globals::game::isVR ?
+			                                      REL::verify_code(
+													  updateJitter,
+													  REL::make_pattern<
+														  "40 53 48 83 EC 20 48 8B 05 53 23 65 02 48 8B D9 48 8B 90 18 02 00 00">()) :
 			                                      REL::verify_code(
 													  updateJitter,
 													  REL::make_pattern<
@@ -510,12 +506,17 @@ namespace LegacyGraphicsCompatibility
 													   setCameraData,
 													   REL::make_pattern<
 														   "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20">()) :
+			                                   globals::game::isVR ?
+			                                       REL::verify_code(
+													   setCameraData,
+													   REL::make_pattern<
+														   "40 57 48 83 EC 30 48 C7 44 24 20 FE FF FF FF 48 89 5C 24 40 48 89 6C 24">()) :
 			                                       REL::verify_code(
 													   setCameraData,
 													   REL::make_pattern<
 														   "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20">());
 			if (!updateJitterVerified || !setCameraDataVerified || !Util::VersionedRelocation::IsCallTo(updateJitterCallSite, updateJitter)) {
-				logger::error("Legacy jitter/SetCameraData functions do not match the verified 1.5.97/1.6.1170 binaries; camera-projection adapters not installed");
+				logger::error("Legacy jitter/SetCameraData functions do not match the verified 1.5.97/1.6.1170/1.4.15 binaries; camera-projection adapters not installed");
 				return;
 			}
 
@@ -566,8 +567,6 @@ namespace LegacyGraphicsCompatibility
 			FullScreenBlur_Setup::func = patches[0].original;
 			FullScreenBlur_Render::func = patches[1].original;
 			FullScreenBlur_UpdateParams::func = patches[2].original;
-			FullScreenBlur_Setup::configureSlot = REL::RelocationID(100668, 107449);
-			FullScreenBlur_Setup::configureInput = REL::RelocationID(100669, 107450);
 
 			constexpr std::uint8_t legacyCount = 0x0A;
 			constexpr std::uint8_t latestCount = 0x0B;
@@ -591,6 +590,11 @@ namespace LegacyGraphicsCompatibility
 				return restored;
 			};
 			for (std::size_t i = 0; i < countAddresses.size(); ++i) {
+				if (i > 0 && countAddresses[i] == countAddresses[i - 1]) {
+					// Already patched by the prior entry; re-writing would fail
+					// safe_write's expected-old-value precondition.
+					continue;
+				}
 				if (REL::safe_write(countAddresses[i], latestCount, std::array{ legacyCount })) {
 					countWritten[i] = true;
 					continue;
@@ -626,7 +630,7 @@ namespace LegacyGraphicsCompatibility
 		void InstallShadowSceneNodeInitialization()
 		{
 			const auto constructor = REL::RelocationID(99686, 106320).address();
-			const bool verified = REL::Module::IsSE() ?
+			const bool verified = (REL::Module::IsSE() || globals::game::isVR) ?
 			                          REL::verify_code(
 										  constructor,
 										  REL::make_pattern<"48 8B C4 48 89 48 08 57 41 54 41 55 41 56 41 57 48 83 EC 50">()) :
@@ -634,7 +638,7 @@ namespace LegacyGraphicsCompatibility
 										  constructor,
 										  REL::make_pattern<"48 8B C4 48 89 48 08 57 41 54 41 55 41 56 41 57 48 83 EC 60">());
 			if (!verified) {
-				logger::error("Legacy ShadowSceneNode constructor does not match the verified 1.5.97/1.6.1170 binary; initialization fix not installed");
+				logger::error("Legacy ShadowSceneNode constructor does not match the verified 1.5.97/1.6.1170/1.4.15 binary; initialization fix not installed");
 				return;
 			}
 

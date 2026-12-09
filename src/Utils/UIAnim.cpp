@@ -3,6 +3,7 @@
 #include "Globals.h"
 #include "Menu.h"
 #include "Menu/ThemeManager.h"
+#include "Utils/ImGuiLayout.h"
 #include "Utils/UI.h"
 #include "Utils/UISurface.h"
 
@@ -11,12 +12,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
 namespace Util::Anim
 {
 	using Constants = ThemeManager::Constants;
+	static int g_noListHighlight = 0;
 
 	namespace
 	{
@@ -59,6 +62,14 @@ namespace Util::Anim
 		if (ReducedMotion() || std::abs(target - current) < Constants::ANIM_EPSILON)
 			return target;
 		return current + (target - current) * (1.0f - std::exp(-ImGui::GetIO().DeltaTime * rate * Speed()));
+	}
+
+	float AdvanceSidebarSlide(float progress, bool expanded)
+	{
+		if (progress < 0.0f || ReducedMotion())
+			return expanded ? 1.0f : 0.0f;
+		const float step = ImGui::GetIO().DeltaTime * Speed() / Constants::SIDEBAR_SLIDE_DURATION;
+		return std::clamp(progress + (expanded ? step : -step), 0.0f, 1.0f);
 	}
 
 	float Approach(ImGuiID id, float target, float rate, float initial)
@@ -171,6 +182,11 @@ namespace Util::Anim
 		FillLayer(drawList, min, max, rounding, selectedColor, blend.selected);
 	}
 
+	bool Button(const char* label, const ImVec2& size)
+	{
+		return Util::Button(label, size);
+	}
+
 	float BeginFadeIn(ImGuiID key, float duration, float fromAlpha)
 	{
 		const float t = EnterProgress(key, 0.0f, duration > 0.0f ? duration : Constants::ANIM_POPUP_SECONDS);
@@ -211,7 +227,7 @@ namespace Util::Anim
 		ImGuiContext& context = *ImGui::GetCurrentContext();
 		const ImGuiID id = ImGui::GetID(label);
 		// Logarithmic sliders map value to position differently, and the text-entry mode has no grab: leave both to ImGui
-		if (ReducedMotion() || (!isFloat && !isInt) || (flags & ImGuiSliderFlags_Logarithmic) || context.TempInputId == id)
+		if ((!isFloat && !isInt) || (flags & ImGuiSliderFlags_Logarithmic) || context.TempInputId == id)
 			return real(label, dataType, data, min, max, format, flags);
 
 		const auto read = [&](const void* value) {
@@ -298,7 +314,7 @@ namespace Util::Anim
 	{
 		ImGuiWindow* window = ImGui::GetCurrentWindow();
 		const ImGuiContext& context = *ImGui::GetCurrentContext();
-		if (ReducedMotion() || window->SkipItems || (context.CurrentItemFlags & ImGuiItemFlags_MixedValue))
+		if (window->SkipItems || (context.CurrentItemFlags & ImGuiItemFlags_MixedValue))
 			return real(label, value);
 
 		const ImGuiID id = window->GetID(label);
@@ -351,6 +367,7 @@ namespace Util::Anim
 		// Salts that separate one list's state keys; the list key is its window's id
 		constexpr ImGuiID kHoverIdSalt = 0x1B873593u;
 		constexpr ImGuiID kHoverFrameSalt = 0x2C4F8E15u;
+		constexpr ImGuiID kSuppressHoverFrameSalt = 0x2C4F8E16u;
 		constexpr ImGuiID kDrawnFrameSalt = 0x4E27B5D9u;
 		constexpr ImGuiID kLastDrawSalt = 0x5F6A93E1u;
 		constexpr ImGuiID kVisSalt = 0x6A09E667u;
@@ -359,27 +376,24 @@ namespace Util::Anim
 		constexpr ImGuiID kRectSalt = 0x9D7F4B63u;     // + 0..3
 		constexpr ImGuiID kSelRectSalt = 0xAE1C5F27u;  // + 0..3: the selected row's fill, relative to the list origin
 		constexpr ImGuiID kSelRectFrameSalt = 0xBF4D2A91u;
+
+	}
+
+	NoListHighlight::NoListHighlight()
+	{
+		++g_noListHighlight;
+	}
+
+	NoListHighlight::~NoListHighlight()
+	{
+		--g_noListHighlight;
 	}
 
 	bool GlideSelectable(SelectableFn real, const char* label, bool selected, ImGuiSelectableFlags flags, const ImVec2& size)
 	{
 		ImGuiWindow* window = ImGui::GetCurrentWindow();
-		if (window->SkipItems)
+		if (g_noListHighlight > 0 || window->SkipItems)
 			return real(label, selected, flags, size);
-
-		// Text rows get the list text inset; rows without a label place their own content
-		const bool textRow = ImGui::FindRenderedTextEnd(label) != label && !ImGui::GetCurrentTable() &&
-		                     (size.x <= 0.0f || (flags & ImGuiSelectableFlags_SpanAvailWidth)) && window->DC.CursorPos.x <= window->WorkRect.Min.x + 0.5f;
-		if (textRow) {
-			window->DC.CursorPos.x = std::max(window->DC.CursorPos.x, window->InnerRect.Min.x + Surface::ListHighlightTextInset());
-			flags |= ImGuiSelectableFlags_SpanAllColumns;
-		}
-
-		if (ReducedMotion()) {
-			const bool clicked = real(label, selected, flags, size);
-			HoverCursor(false);
-			return clicked;
-		}
 
 		const ImGuiID id = window->GetID(label);
 		const ImGuiID list = window->ID;
@@ -390,7 +404,13 @@ namespace Util::Anim
 		ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32_BLACK_TRANS);
 		ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32_BLACK_TRANS);
 		ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32_BLACK_TRANS);
-		const bool clicked = real(label, selected, flags, size);
+		const auto& surface = Surface::Get(Surface::Role::ListHighlight);
+		const auto& style = ImGui::GetStyle();
+		float textInset = 0.0f;
+		if (window->DC.LayoutType != ImGuiLayoutType_Horizontal && surface.enabled && surface.accentBar && label[0] != '#') {
+			textInset = std::max(0.0f, surface.accentBarWidth * GetUIScale() + style.ItemInnerSpacing.x - style.ItemSpacing.x * 0.5f);
+		}
+		const bool clicked = ImGuiLayout::SelectableWithTextInset(real, label, selected, flags, size, textInset);
 		ImGui::PopStyleColor(3);
 		HoverCursor(false);
 		if (!ImGui::IsItemVisible())
@@ -398,8 +418,14 @@ namespace Util::Anim
 
 		const int frame = ImGui::GetFrameCount();
 		const bool disabled = (flags & ImGuiSelectableFlags_Disabled) != 0;
-		const bool hovered = !disabled && ImGui::IsItemHovered();
+		const bool hovered = !disabled && IsListItemHovered();
 		const bool held = hovered && ImGui::IsItemActive();
+		if (window->DC.LayoutType == ImGuiLayoutType_Horizontal) {
+			const auto blend = ItemBlend(id, hovered, held, selected && !disabled);
+			FillBlend(underlay.Background(), ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), ImGui::GetStyle().FrameRounding, blend,
+				ImGuiCol_HeaderHovered, ImGuiCol_HeaderActive);
+			return clicked;
+		}
 		const auto key = [list](ImGuiID salt) { return list ^ salt; };
 
 		if (hovered) {
@@ -412,7 +438,8 @@ namespace Util::Anim
 		// Selectable's item rect already includes its half item spacing pad, which is the area ImGui fills
 		ImRect rect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
 		// Full-width rows highlight edge to edge
-		const bool fullRow = !ImGui::GetCurrentTable() && rect.Min.x <= window->WorkRect.Min.x && rect.Max.x >= window->WorkRect.Max.x;
+		const bool fullRow = !(window->Flags & ImGuiWindowFlags_Popup) && !ImGui::GetCurrentTable() &&
+		                     rect.Min.x <= window->WorkRect.Min.x && rect.Max.x >= window->WorkRect.Max.x;
 		if (fullRow) {
 			rect.Min.x = window->InnerRect.Min.x + window->WindowBorderSize;
 			rect.Max.x = window->InnerRect.Max.x - window->WindowBorderSize;
@@ -494,12 +521,34 @@ namespace Util::Anim
 		return clicked;
 	}
 
+	void SuppressListHoverForFrame()
+	{
+		auto* storage = ImGui::GetStateStorage();
+		const ImGuiID list = ImGui::GetCurrentWindow()->ID;
+		const int frame = ImGui::GetFrameCount();
+		storage->SetInt(list ^ kSuppressHoverFrameSalt, frame);
+		storage->SetInt(list ^ kHoverIdSalt, 0);
+		storage->SetInt(list ^ kLastDrawSalt, frame - 2);
+	}
+
+	bool IsListItemHovered(ImGuiHoveredFlags flags)
+	{
+		return ImGui::IsItemHovered(flags) &&
+		       ImGui::GetStateStorage()->GetInt(ImGui::GetCurrentWindow()->ID ^ kSuppressHoverFrameSalt, -1) != ImGui::GetFrameCount();
+	}
+
 	namespace
 	{
 		/// What a popup drew while it was open, and when it closed, so it can fade out over the screen.
+		struct DrawListDeleter
+		{
+			void operator()(ImDrawList* list) const { IM_DELETE(list); }
+		};
+
 		struct PopupSnapshot
 		{
-			ImDrawList* list = nullptr;
+			std::unique_ptr<ImDrawList, DrawListDeleter> list;
+			std::vector<winrt::com_ptr<ID3D11ShaderResourceView>> textures;
 			bool wasOpen = false;
 			double lastOpenTime = 0.0;
 			double closedAt = -1.0;
@@ -569,10 +618,29 @@ namespace Util::Anim
 				return;
 			PopupSnapshot& snapshot = g_popupSnapshots[id];
 			if (!snapshot.list)
-				snapshot.list = IM_NEW(ImDrawList)(ImGui::GetDrawListSharedData());
+				snapshot.list.reset(IM_NEW(ImDrawList)(ImGui::GetDrawListSharedData()));
 			snapshot.list->CmdBuffer = window->DrawList->CmdBuffer;
 			snapshot.list->IdxBuffer = window->DrawList->IdxBuffer;
 			snapshot.list->VtxBuffer = window->DrawList->VtxBuffer;
+			snapshot.textures.clear();
+			for (auto& command : snapshot.list->CmdBuffer) {
+				if (command.UserCallback || command.ElemCount == 0)
+					continue;
+				const auto textureId = command.TexRef.GetTexID();
+				if (textureId == ImTextureID_Invalid) {
+					snapshot.list.reset();
+					snapshot.textures.clear();
+					return;
+				}
+				// A font atlas rebuild or preset switch can release textures before the closing animation finishes.
+				command.TexRef = ImTextureRef(textureId);
+				auto* texture = reinterpret_cast<ID3D11ShaderResourceView*>(textureId);
+				if (std::ranges::none_of(snapshot.textures, [texture](const auto& owned) { return owned.get() == texture; })) {
+					winrt::com_ptr<ID3D11ShaderResourceView> owned;
+					owned.copy_from(texture);
+					snapshot.textures.push_back(std::move(owned));
+				}
+			}
 		}
 
 		/// A popup the universal hooks faded in, so EndPopup knows to unwind it.
@@ -588,6 +656,15 @@ namespace Util::Anim
 		template <class BeginFn>
 		bool FadeInPopup(ImGuiID id, bool ghost, BeginFn begin)
 		{
+			static int lastPruneFrame = -1;
+			if (lastPruneFrame != ImGui::GetFrameCount()) {
+				lastPruneFrame = ImGui::GetFrameCount();
+				const double now = ImGui::GetTime();
+				const double lifetime = Constants::ANIM_POPUP_GHOST_MAX_GAP_SECONDS + Constants::ANIM_POPUP_SECONDS / Speed();
+				std::erase_if(g_popupSnapshots, [now, lifetime](const auto& entry) {
+					return ReducedMotion() || now - entry.second.lastOpenTime > lifetime;
+				});
+			}
 			if (ReducedMotion())
 				return begin();
 			const bool open = ImGui::IsPopupOpen(id, ImGuiPopupFlags_None);

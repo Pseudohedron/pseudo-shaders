@@ -21,8 +21,8 @@ namespace NvPerf::Host
 	/// Whether perf events are emitted; a capture forces this on for its duration.
 	bool FrameAnnotations();
 	void SetFrameAnnotations(bool enabled);
-	/// The directory of the plugin's log; the CSV is written there.
-	std::filesystem::path LogDirectory();
+	/// The host's profiler CSV path.
+	std::filesystem::path CsvPath();
 	/// The plugin's data directory; nvperf_grfx_host.dll is loaded from its NvPerf folder.
 	std::filesystem::path DataDirectory();
 	/// How to build the plugin with Nsight Perf, reported by a build without it.

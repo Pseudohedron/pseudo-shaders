@@ -7,43 +7,36 @@
 #include "RE/B/BSCoreTypes.h"  // RE::FormID
 #include "SceneSettingsManager.h"
 
-/// Scene Manager authoring UI. The panels are wired into the CS Editor; the entry
-/// authoring controls are built on top of them.
+/// Scene authoring shared by the standalone menu page and feature top bars.
+struct Feature;
+
 namespace SceneSettingsUI
 {
-	/** @brief Draws the Scene Manager tab body inside a weather widget. */
-	void DrawWeatherSceneTab(RE::FormID weatherId);
+	/** @brief Draws the standalone Scene Manager page. */
+	void DrawStandalonePage();
+	/** @brief Draws scene authoring controls above a feature page. */
+	bool DrawFeaturePageControls(Feature* feature, bool enabled);
+	bool CanEditFeaturePage(Feature* feature);
+	bool BeginFeaturePageEditing(Feature* feature);
+	bool IsFeaturePageEditing(Feature* feature);
+	/** @brief Whether this feature's toolbar is open, including while another page is visible. */
+	bool IsFeatureToolbarOpen(std::string_view feature);
+	/** @brief Maps a feature tab's serialized keys to its scene setting identities. */
+	SceneSettingsManager::SettingSelection ResolvePageSelection(
+		std::string_view feature, const std::optional<std::vector<std::string>>& pageKeys);
+	/** @brief Restores the feature toolbar and its preview when navigating between pages. */
+	void UpdateFeaturePage(Feature* feature);
+	void HideFeaturePageEditing(std::string_view feature = {});
+	/** @brief Describes the explicit-save requirement when a retained draft blocks a reload. */
+	const char* PendingContextEditMessage();
+	/** @brief Shows the retained-draft warning without changing any selection. */
+	void WarnPendingContextEdit();
+	/** @brief Starts or stops the selected toolbar context's environment preview. */
+	bool SetFeaturePagePreviewPlaying(bool playing);
+	/** @brief Draws the selected scene context using the feature's own controls. */
+	void DrawFeaturePageBody(Feature* feature);
 
-	/** @brief Draws the Scene Manager panel body in the CS Editor objects window. */
-	void DrawSceneManagerPanel();
-
-	/**
-	 * @brief Draws the objects window's feature list, nested under the Scene Manager category entry.
-	 *
-	 * The panel body has no room for a feature column, so the list lives with the category that owns it.
-	 * Call only while that category is selected.
-	 */
-	void DrawSceneManagerCategoryFeatures();
-
-	/**
-	 * @brief Draws the Locations category body: the live location chain to add from, and the user's list.
-	 */
-	void DrawLocationBrowser();
-
-	/**
-	 * @brief Draws one editor window per location the user opened from the browser.
-	 *
-	 * Call once per frame from the editor's window pass, alongside the other floating windows.
-	 */
-	void DrawLocationWindows();
-
-	/** @brief Pops the Scene Manager panel out of the browser into its own window, or focuses it. */
-	void OpenSceneManagerWindow();
-
-	/** @brief Draws the popped-out Scene Manager panel; call once per frame beside DrawLocationWindows. */
-	void DrawSceneManagerWindow();
-
-	/** @brief Opens the CS Editor on the page authoring a scene context, with a feature selected. */
+	/** @brief Opens the main-menu page authoring a scene context, with a feature selected. */
 	void OpenSceneContext(const SceneSettingsManager::SceneContextId& context, const std::string& featureShortName);
 
 	/**
@@ -63,10 +56,10 @@ namespace SceneSettingsUI
 	/** @brief ResolveCurrentLayer for any feature: nothing only when no weather is active or no listed place matches. */
 	std::optional<SceneSettingsManager::SceneContextId> ResolveCurrentContext(SceneSettingsManager::SceneContextType layer);
 
-	/** @brief Opens the CS Editor on its Locations page, to add a place to the list. */
+	/** @brief Opens the standalone Locations page to add a place to the list. */
 	void OpenLocationsPage();
 
-	/** @brief Opens the CS Editor on its Scene Manager page, keeping the selected feature. */
+	/** @brief Opens the standalone Scene Manager page, keeping the selected feature. */
 	void OpenSceneManagerPage();
 
 	/**
@@ -79,18 +72,18 @@ namespace SceneSettingsUI
 	bool OpenCurrentLocationForSetting(const std::string& featureShortName,
 		const std::vector<std::string>& settingPath, const std::string& settingKey);
 
-	/**
-	 * @brief Pauses game time while a panel is on screen and restores it once none are.
-	 *
-	 * Call once per frame, including while the editor is closed, so the pause is always released.
-	 */
-	void SyncTimePause();
+	/** @brief Selects a weather using the shared current/configured scene list. */
+	bool DrawWeatherTargetPicker(RE::FormID& selected, float& scroll);
+	/** @brief Selects a location using the shared current/configured scene list. */
+	bool DrawLocationTargetPicker(std::optional<SceneSettingsManager::LocationTarget>& selected, float& scroll);
 
-	/** @brief True while the current time pause belongs to a panel and will release itself. */
-	bool IsTimePausedByPanel();
+	using SceneContext = SceneSettingsManager::SceneContextId;
+	/** @brief Edits the compatible destination periods for one checked scene. */
+	bool DrawDestinationPeriods(std::span<const SceneSettingsManager::CopySource> sets,
+		std::set<SceneSettingsManager::TimeOfDayPeriod>& selected);
 
-	/** @brief Makes the current pause the user's, so a panel no longer releases it. */
-	void ClaimTimePause();
+	/** @brief Draws a scene name with the picker's current-scene emphasis. */
+	void DrawScenePickerName(const char* label, bool current, const SceneContext* destination = nullptr);
 
 	/** @brief The undo target for the user's scene settings, every context at once. */
 	UndoHistory::Target MakeUndoTarget();

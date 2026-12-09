@@ -1,13 +1,16 @@
 #pragma once
 
+#include "SceneEntryPrecedence.h"
 #include "SceneSettingsManager.h"
 
 #include "Feature.h"
 #include "SceneSettingsCatalog.generated.h"
 #include "SceneSettingsPolicy.h"
+#include "Utils/FileSystem.h"
 #include "Utils/Hash.h"
 #include "Utils/SceneBlend.h"
 #include "Utils/SettingsCatalog.h"
+#include "Utils/SettingsNumeric.h"
 
 #include <filesystem>
 #include <functional>
@@ -16,6 +19,26 @@
 /// Catalog, JSON and policy helpers shared by the SceneSettingsManager translation units.
 namespace SceneSettingsInternal
 {
+	inline SceneEntryPrecedence::Rank GetEntryRank(const SceneSettingsManager::SettingEntry& entry)
+	{
+		return SceneEntryPrecedence::GetRank(entry.source == SceneSettingsManager::EntrySource::Overwrite, entry.deleted);
+	}
+
+	/// Visits weaker entries first while retaining discovery order within each source.
+	template <class Callback>
+	void ForEachEntryByPriority(std::span<const SceneSettingsManager::SettingEntry> entries, Callback&& apply)
+	{
+		for (const auto rank : SceneEntryPrecedence::kApplyOrder)
+			for (const auto& entry : entries)
+				if (GetEntryRank(entry) == rank)
+					apply(entry);
+	}
+
+	/** @brief Lists preset payload roots before legacy installed scene files. */
+	std::vector<std::filesystem::path> GetSceneOverwriteRoots();
+	/** @brief Keeps each relative file owned by its first existing source. */
+	bool IsPrimarySceneOverwriteFile(const std::filesystem::path& path);
+
 	constexpr auto kOverwriteJsonIndent = 2;
 	constexpr auto kMaxSceneOverwriteFileSize = 1024 * 1024;
 	constexpr const char* kFeatureKey = "_feature";
@@ -56,8 +79,7 @@ namespace SceneSettingsInternal
 		SceneSettingsManager::TransitionControl control, std::string_view context);
 
 	/** @brief A directory's subdirectories or regular files in stable path order; errors are logged. */
-	std::vector<std::filesystem::path> GetSortedDirectoryPaths(
-		const std::filesystem::path& directory, bool directories, std::string_view context);
+	using Util::FileHelpers::GetSortedDirectoryPaths;
 
 	/** @brief A directory's .json files in stable path order. */
 	std::vector<std::filesystem::path> GetSortedJsonFiles(
@@ -132,26 +154,11 @@ namespace SceneSettingsInternal
 	/// Writes into a caller-owned buffer so repeated lookups can reuse one allocation.
 	void ToCatalogPath(const std::vector<std::string>& path, std::string& out);
 
-	/** @brief Localized selector path of a setting with ImGui IDs stripped. */
-	std::vector<std::string> GetCatalogSelectorPath(const SceneSettingsCatalog::SettingMetadata& setting);
-
-	/** @brief Display path of a setting minus the parts its selector already shows. */
-	std::vector<std::string> GetCatalogContextPath(const SceneSettingsCatalog::SettingMetadata& setting);
-
-	/** @brief The setting's display scale, 1 when unset or invalid. */
-	double GetCatalogNumericDisplayScale(const SceneSettingsCatalog::SettingMetadata& setting);
-
-	/** @brief Maps a stored value into the control's display space; false when it has no finite image. */
-	bool ConvertCatalogNumericStoredToDisplay(const SceneSettingsCatalog::SettingMetadata& setting,
-		double storedValue, double& displayValue);
-
-	/** @brief Inverse of ConvertCatalogNumericStoredToDisplay. */
-	bool ConvertCatalogNumericDisplayToStored(const SceneSettingsCatalog::SettingMetadata& setting,
-		double displayValue, double& storedValue);
-
-	/** @brief Clamps a value into its control's range, since applying bypasses the ImGui bound.
-	 *  @return Whether the value was changed. */
-	bool ClampCatalogNumericValue(const SceneSettingsCatalog::SettingMetadata& setting, json& value);
+	using Util::Settings::ClampCatalogNumericValue;
+	using Util::Settings::ConvertCatalogNumericDisplayToStored;
+	using Util::Settings::ConvertCatalogNumericStoredToDisplay;
+	using Util::Settings::GetCatalogNumericDisplayBounds;
+	using Util::Settings::GetCatalogNumericDisplayScale;
 
 	/// An out-of-range entry re-applies every frame its scene is active, so the report is one-shot.
 	void WarnOnceAboutClampedSceneSetting(std::string_view featureShortName,
@@ -201,60 +208,7 @@ namespace SceneSettingsInternal
 	/** @brief The object at path, or null when any level is missing or not an object. */
 	const json* GetObjectAtPath(const json& data, const std::vector<std::string>& path);
 
-	/** @brief Parses a whole segment as an array index. */
-	bool ParseCatalogArrayIndex(std::string_view value, size_t& index);
-
-	/** @brief The node at a catalog path, stepping through objects by key and arrays by index. */
-	template <class Json>
-	Json* GetCatalogNodeAtPath(Json& data, const std::vector<std::string>& path)
-	{
-		auto* node = &data;
-		for (const auto& segment : path) {
-			if (node->is_object()) {
-				auto it = node->find(segment);
-				if (it == node->end())
-					return nullptr;
-				node = &*it;
-				continue;
-			}
-
-			size_t index = 0;
-			if (!node->is_array() || !ParseCatalogArrayIndex(segment, index) || index >= node->size())
-				return nullptr;
-			node = &(*node)[index];
-		}
-		return node;
-	}
-
-	/** @brief The node a setting serializes to, narrowed to its component; null when absent. */
-	template <class Json>
-	Json* GetCatalogSerializedValue(Json& data, const SceneSettingsCatalog::SettingMetadata& setting)
-	{
-		auto* parent = GetCatalogNodeAtPath(data, SplitCatalogPath(setting.serializedPath));
-		if (!parent)
-			return nullptr;
-
-		Json* value = nullptr;
-		if (parent->is_object()) {
-			auto valueIt = parent->find(setting.serializedKey);
-			if (valueIt == parent->end())
-				return nullptr;
-			value = &*valueIt;
-		} else {
-			size_t index = 0;
-			if (!parent->is_array() || !ParseCatalogArrayIndex(setting.serializedKey, index) ||
-				index >= parent->size())
-				return nullptr;
-			value = &(*parent)[index];
-		}
-
-		if (setting.serializedComponent < 0)
-			return value;
-		const auto component = static_cast<size_t>(setting.serializedComponent);
-		if (!value->is_array() || component >= value->size())
-			return nullptr;
-		return &(*value)[component];
-	}
+	using Util::Settings::GetCatalogSerializedValue;
 
 	/** @brief Calls back with the path, key and value of every primitive leaf, skipping metadata keys. */
 	void CollectOverwriteEntries(const json& data, const std::vector<std::string>& settingPath,

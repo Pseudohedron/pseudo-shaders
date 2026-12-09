@@ -13,6 +13,7 @@ public:
 	std::string_view GetCategory() const override { return FeatureCategories::kLighting; }
 	bool IsCore() const override { return true; }
 	bool IsAlwaysEnabled() const override { return true; }
+	bool SupportsVR() override { return true; }
 	/** @brief Describes the shared volume and its quality controls. */
 	std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override;
 	/** @brief Draws shared quality controls. */
@@ -54,8 +55,6 @@ public:
 	bool CompositeEnabled();
 	/** @brief Composes the finished medium once after water and before transparency. */
 	void CompositeAfterWater();
-	/** @brief Prepares engine local-light shadow bindings for either volume renderer. */
-	std::pair<ID3D11ShaderResourceView*, ID3D11Buffer*> PrepareLocalShadows(bool enabled);
 	/** @brief Injects and integrates the prepared volume after feature prepasses. */
 	void Render();
 	/** @brief Builds and binds a small omnidirectional medium before the six reflection faces. */
@@ -87,15 +86,14 @@ private:
 		DirectX::XMUINT4 atlas;
 		DirectX::XMUINT4 flags;
 		float4 history;
-		float4x4 clipToWorld;
+		float4x4 clipToWorld[2];
 	};
 	STATIC_ASSERT_ALIGNAS_16(Parameters);
-	static_assert(sizeof(Grid) == 48 && sizeof(Parameters) == 256);
+	static_assert(sizeof(Grid) == 48 && sizeof(Parameters) == 320);
 	TexturePreview preview;
 	Parameters data{};
 	std::unique_ptr<StructuredBuffer> parameters;
 	std::unique_ptr<ConstantBuffer> dispatchCB;
-	std::unique_ptr<ConstantBuffer> engineLocalShadowCB;
 	std::unique_ptr<Texture3D> source, history, integratedLum, integratedTr;
 	winrt::com_ptr<ID3D11ComputeShader> injectCS, integrateCS;
 	winrt::com_ptr<ID3D11SamplerState> linearSampler, shadowSampler;

@@ -1,5 +1,7 @@
 #include "Common/Math.hlsli"
 #include "Common/Random.hlsli"
+#include "Common/ReverseZ.hlsli"
+#include "Common/VR.hlsli"
 
 #if defined(CSHADER)
 SamplerState ShadowmapSampler : register(s0);
@@ -20,6 +22,7 @@ RWTexture3D<float> DensityRW : register(u0);
 #	include "Common/SharedData.hlsli"
 
 #	include "Common/ShadowSampling.hlsli"
+#	include "Common/WindowShadow.hlsli"
 
 #	if defined(PHYSICAL_SKY)
 #		include "PhysicalSky/Common.hlsli"
@@ -32,21 +35,87 @@ RWTexture3D<float> DensityRW : register(u0);
 
 cbuffer PerTechnique : register(b0)
 {
-	row_major float4x4 CameraViewProj : packoffset(c0);
-	row_major float4x4 CameraViewProjInverse : packoffset(c4);
-	float4x3 ShadowMapProj[3] : packoffset(c8);
+#	ifndef VR
+	row_major float4x4 CameraViewProj[1] : packoffset(c0);
+	row_major float4x4 CameraViewProjInverse[1] : packoffset(c4);
+	float4x3 ShadowMapProj[1][3] : packoffset(c8);
 	float3 EndSplitDistances : packoffset(c17.x);
 	float ShadowMapCount : packoffset(c17.w);
 	float EnableShadowCasting : packoffset(c18);
 	float3 DirLightDirection : packoffset(c19);
 	float3 TextureDimensions : packoffset(c20);
-	float3 WindInput : packoffset(c21);
+	float3 WindInput[1] : packoffset(c21);
 	float InverseDensityScale : packoffset(c21.w);
-	float3 PosAdjust : packoffset(c22);
+	float3 PosAdjust[1] : packoffset(c22);
 	float IterationIndex : packoffset(c22.w);
 	float PhaseContribution : packoffset(c23.x);
 	float PhaseScattering : packoffset(c23.y);
 	float DensityContribution : packoffset(c23.z);
+#	else
+	row_major float4x4 CameraViewProj[2] : packoffset(c0);
+	row_major float4x4 CameraViewProjInverse[2] : packoffset(c8);
+	float4x3 ShadowMapProj[2][3] : packoffset(c16);
+	float3 EndSplitDistances : packoffset(c34.x);
+	float ShadowMapCount : packoffset(c34.w);
+	float EnableShadowCasting : packoffset(c35.x);
+	float3 DirLightDirection : packoffset(c36);
+	float3 TextureDimensions : packoffset(c37);
+	float3 WindInput[2] : packoffset(c38);
+	float InverseDensityScale : packoffset(c39.w);
+	float3 PosAdjust[2] : packoffset(c40);
+	float IterationIndex : packoffset(c41.w);
+	float PhaseContribution : packoffset(c42.x);
+	float PhaseScattering : packoffset(c42.y);
+	float DensityContribution : packoffset(c42.z);
+#	endif
+}
+
+static const uint InteriorCellSampleCount = 4;
+static const float3 InteriorCellOffsets[InteriorCellSampleCount] = {
+	float3(-3, -1, -2) / 8, float3(3, 1, -2) / 8,
+	float3(1, -3, 2) / 8, float3(-1, 3, 2) / 8
+};
+
+float4 ReconstructPosition(float2 eyeUV, float standardDepth, uint eyeIndex)
+{
+	float4 clip = float4(2 * eyeUV.x - 1, 1 - 2 * eyeUV.y, FrameBuffer::ToNativeDepth(standardDepth), 1);
+	float4 world = mul(CameraViewProjInverse[eyeIndex], clip);
+	return world * rcp(world.w);
+}
+
+float SunVisibility(float3 positionWS, float shadowMapDepth, uint eyeIndex)
+{
+	bool lit = !SharedData::InInterior;
+	if (EndSplitDistances.z >= shadowMapDepth) {
+		uint cascade = ShadowMapCount >= 3.0f && shadowMapDepth > EndSplitDistances.y ? 2 : shadowMapDepth > EndSplitDistances.x ? 1 :
+		                                                                                                                           0;
+		float3 positionLS = mul(transpose(ShadowMapProj[eyeIndex][cascade]), float4(positionWS, 1)).xyz;
+		[branch] if (SharedData::InInterior)
+		{
+			lit = WindowShadow::Visibility(cascade, positionLS, false) != 0;
+		}
+		[branch] if (lit)
+		{
+			float receiver = positionLS.z - (cascade == 0 ? 0.01f : 0.0f);
+			lit = ShadowmapTex.SampleLevel(ShadowmapSampler, float3(positionLS.xy, cascade), 0) >= receiver;
+			if (EnableShadowCasting < 0.5)
+				lit = lit && ShadowmapVLTex.SampleLevel(ShadowmapVLSampler, float3(positionLS.xy, cascade), 0) >= receiver;
+		}
+	}
+	return lit;
+}
+
+float InteriorSunCoverage(float3 cellCenter, float3 cellSize, uint eyeIndex)
+{
+	float coverage = 0;
+	[unroll] for (uint i = 0; i < InteriorCellSampleCount; ++i)
+	{
+		float3 sampleUV = cellCenter + InteriorCellOffsets[i] * cellSize;
+		float2 eyeUV = saturate(Stereo::ConvertFromStereoUV(sampleUV.xy, eyeIndex));
+		float depth = InverseRepartitionTex.SampleLevel(InverseRepartitionSampler, saturate(sampleUV.z), 0);
+		coverage += SunVisibility(ReconstructPosition(eyeUV, depth, eyeIndex).xyz, depth, eyeIndex);
+	}
+	return coverage / InteriorCellSampleCount;
 }
 
 [numthreads(32, 32, 1)] void main(uint3 dispatchID : SV_DispatchThreadID) {
@@ -61,59 +130,56 @@ cbuffer PerTechnique : register(b0)
 		{ 0.001, 0.001, 0.001 }
 	};
 
-	float3 normalizedCoordinates = float3(dispatchID.xy + 0.5, dispatchID.z - 1.0) * rcp(TextureDimensions.xyz);
-	float3 depthUv = normalizedCoordinates + StepCoefficients[IterationIndex];
+	float3 cellSize = rcp(TextureDimensions.xyz);
+	float3 normalizedCoordinates = float3(dispatchID.xy + 0.5, dispatchID.z - 1.0) * cellSize;
+	float2 uv = normalizedCoordinates.xy;
+	uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(uv);
+	float3 depthUv = Stereo::ConvertFromStereoUV(normalizedCoordinates, eyeIndex) + StepCoefficients[IterationIndex];
 	float depth = InverseRepartitionTex.SampleLevel(InverseRepartitionSampler, depthUv.z, 0);
-	float4 positionCS = float4(2 * depthUv.x - 1, 1 - 2 * depthUv.y, depth, 1);
-
-	float4 positionWS = mul(CameraViewProjInverse, positionCS);
-	positionWS *= rcp(positionWS.w);
-
-	float4 positionCSShifted = mul(CameraViewProj, positionWS);
-	positionCSShifted *= rcp(positionCSShifted.w);
-
-	float shadowMapDepth = positionCSShifted.z;
-
-	bool noShadow = !SharedData::InInterior;
-	if (EndSplitDistances.z >= shadowMapDepth) {
-		uint cascadeIndex = ShadowMapCount >= 3.0f && shadowMapDepth > EndSplitDistances.y ? 2 : shadowMapDepth > EndSplitDistances.x ? 1 :
-		                                                                                                                                0;
-		float shadowMapThreshold = cascadeIndex == 0 ? 0.01f : 0.0f;
-		float4x3 lightProjectionMatrix = ShadowMapProj[cascadeIndex];
-
-		float3 positionLS = mul(transpose(lightProjectionMatrix), float4(positionWS.xyz, 1)).xyz;
-		float shadowMapValue = ShadowmapTex.SampleLevel(ShadowmapSampler, float3(positionLS.xy, cascadeIndex), 0);
-		noShadow = shadowMapValue >= positionLS.z - shadowMapThreshold;
-
-		if (EnableShadowCasting < 0.5) {
-			float shadowMapVLValue = ShadowmapVLTex.SampleLevel(ShadowmapVLSampler, float3(positionLS.xy, cascadeIndex), 0);
-			noShadow = noShadow & shadowMapVLValue >= positionLS.z - shadowMapThreshold;
+	float4 positionWS = ReconstructPosition(depthUv.xy, depth, eyeIndex);
+	float shadowContribution;
+	[branch] if (SharedData::InInterior && SharedData::HasDirectionalShadows)
+	{
+		shadowContribution = InteriorSunCoverage(normalizedCoordinates, cellSize, eyeIndex);
+		[branch] if (shadowContribution == 0.0)
+		{
+			DensityRW[dispatchID.xyz] = 0.0;
+			return;
 		}
 	}
+	else
+	{
+		float4 positionCSShifted = mul(CameraViewProj[eyeIndex], positionWS);
+		float shadowMapDepth = FrameBuffer::ToStandardDepth(positionCSShifted.z * rcp(positionCSShifted.w));
+		shadowContribution = SunVisibility(positionWS.xyz, shadowMapDepth, eyeIndex);
+	}
 
-	float3 noiseUv = 0.0125 * (InverseDensityScale * (positionWS.xyz + WindInput));
+	float3 noiseUv = 0.0125 * (InverseDensityScale * (positionWS.xyz + WindInput[eyeIndex]));
 	float noise = NoiseTex.SampleLevel(NoiseSampler, noiseUv, 0);
 	float densityFactor = noise * (1 - 0.75 * smoothstep(0, 1, saturate(2 * positionWS.z / 300)));
 	float densityContribution = lerp(1, densityFactor, DensityContribution);
 
-	float LdotN = dot(normalize(-positionWS.xyz), DirLightDirection);
+#	if defined(VR)
+	float3 viewDirection = normalize(FrameBuffer::ViewToWorld(float3(0.0, 0.0, 0.0), true, eyeIndex) - positionWS.xyz);
+#	else
+	float3 viewDirection = normalize(-positionWS.xyz);
+#	endif
+	float LdotN = dot(viewDirection, DirLightDirection);
 	float phaseFactor = (1 - PhaseScattering * PhaseScattering) * rcp(4 * Math::PI * (1 - LdotN * PhaseScattering));
 	float phaseContribution = lerp(1, phaseFactor, PhaseContribution);
 
-	float shadowContribution = noShadow;
-
-#	if defined(TERRAIN_SHADOWS) || defined(CLOUD_SHADOWS)
-	shadowContribution *= sqrt(ShadowSampling::GetWorldShadow(positionWS.xyz, PosAdjust));
+#	if defined(TERRAIN_SHADOWS) || defined(CLOUD_SHADOWS) || defined(LOD_SHADOWS)
+	shadowContribution *= sqrt(ShadowSampling::GetWorldShadow(positionWS.xyz, PosAdjust[eyeIndex], eyeIndex));
 #	endif
 
 #	if defined(EXP_HEIGHT_FOG)
 	if (SharedData::exponentialHeightFogSettings.enabled)
-		shadowContribution *= ExponentialHeightFog::GetSunlightFogAttenuation(positionWS.xyz, PosAdjust);
+		shadowContribution *= ExponentialHeightFog::GetSunlightFogAttenuation(positionWS.xyz, PosAdjust[eyeIndex]);
 #	endif
 
 #	if defined(PHYSICAL_SKY)
 	if (SharedData::physSkyData.enabled)
-		shadowContribution *= PhysSky::GetDirlightTransmittance(positionWS.xyz + PosAdjust, ShadowmapSampler, true).x;
+		shadowContribution *= PhysSky::GetDirlightTransmittance(positionWS.xyz + PosAdjust[eyeIndex], ShadowmapSampler, true).x;
 #	endif
 
 	float vl = shadowContribution * densityContribution * phaseContribution;

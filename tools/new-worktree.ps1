@@ -61,8 +61,7 @@ if (-not $NoSubmodules) {
     & git -C $Path submodule update --init --recursive
     if ($LASTEXITCODE -ne 0) {
         # The clones borrow the main checkout's submodule objects, which lag behind a pin that landed
-        # after its last update, so fetch from each submodule's own remote (and any nested submodule a
-        # fetched commit now pins, e.g. CommonLibSSE-NG's openvr) and retry once.
+        # after its last update, so fetch each submodule's remote and required nested submodules, then retry once.
         Write-Host "Submodule update failed; fetching from the submodule remotes and retrying"
         $submodules = & git -C $Path config -f .gitmodules --get-regexp '^submodule\..*\.url$'
         foreach ($entry in $submodules) {

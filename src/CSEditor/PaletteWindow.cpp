@@ -4,6 +4,7 @@
 #include "EditorWindow.h"
 #include "Menu/Fonts.h"
 #include "Menu/ThemeManager.h"
+#include "Utils/ImGuiLayout.h"
 #include "Utils/UI.h"
 
 #include <format>
@@ -38,13 +39,18 @@ void PaletteWindow::Draw()
 	const auto* editor = EditorWindow::GetSingleton();
 	const float scale = Util::GetUIScale();
 	const float pad = ThemeManager::Constants::OVERLAY_WINDOW_POSITION * scale;
-	const auto& displaySize = ImGui::GetIO().DisplaySize;
-	const float bottomY = displaySize.y - pad;
-	const auto layoutCond = editor->resetLayout ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
+	const auto* viewport = ImGui::GetMainViewport();
+	const ImRect workArea(ImVec2(viewport->WorkPos.x + pad, viewport->WorkPos.y + pad),
+		ImVec2(viewport->WorkPos.x + viewport->WorkSize.x - pad, viewport->WorkPos.y + viewport->WorkSize.y - pad));
+	const float paletteWidth = std::min(std::max(1.0f, workArea.GetWidth()), (ThemeManager::Constants::PALETTE_SWATCH_SIZE * static_cast<float>(maxFavoriteSlots) +
+																				 ThemeManager::Constants::PALETTE_SWATCH_SPACING * static_cast<float>(maxFavoriteSlots - 1)) *
+																					 scale +
+																				 ImGui::GetStyle().WindowPadding.x * 2.0f);
+	ImGui::SetNextWindowSizeConstraints(ImVec2(paletteWidth, 0.0f), ImVec2(paletteWidth, std::max(1.0f, workArea.GetHeight())));
 
-	// Bottom-right anchor. AlwaysAutoResize sizes to this frame's scaled content; no fixed
-	// pixel size, so res / UI scale changes stay proportional automatically.
-	ImGui::SetNextWindowPos(ImVec2(displaySize.x - pad, bottomY), layoutCond, ImVec2(1.0f, 1.0f));
+	static Util::ImGuiLayout::AutoResizeAnchor layout;
+	if (layout.Update(scale, workArea, editor->resetLayout, ImGui::FindWindowByName("##CSEditorPalette")))
+		ImGui::SetNextWindowPos(workArea.Max, ImGuiCond_Always, ImVec2(1.0f, 1.0f));
 
 	// No title/close chrome; toggle via the action-bar Palette checkbox.
 	if (ImGui::Begin("##CSEditorPalette", nullptr, CSEditorWindows::kFloatingPanelFlags)) {
@@ -56,8 +62,8 @@ void PaletteWindow::Draw()
 void PaletteWindow::DrawContents()
 {
 	const float scale = Util::GetUIScale();
-	const float buttonSize = ThemeManager::Constants::CSE_PALETTE_BUTTON_SIZE * scale;
-	const float spacing = ThemeManager::Constants::CSE_PALETTE_SPACING * scale;
+	const float buttonSize = ThemeManager::Constants::PALETTE_SWATCH_SIZE * scale;
+	const float spacing = ThemeManager::Constants::PALETTE_SWATCH_SPACING * scale;
 	// Favourites row is the widest fixed content; wrap / auto-size both key off this.
 	const float favouritesRowWidth = buttonSize * static_cast<float>(maxFavoriteSlots) +
 	                                 spacing * static_cast<float>(maxFavoriteSlots - 1);
@@ -78,7 +84,7 @@ void PaletteWindow::DrawContents()
 			DrawColorSwatch(id.c_str(), color, buttonSize);
 
 			if (ImGui::BeginPopupContextItem()) {
-				if (Util::Selectable(T(TKEY("clear_favourite"), "Clear favourite"))) {
+				if (Util::RoundedSelectable(T(TKEY("clear_favourite"), "Clear favourite"), false)) {
 					favoriteColors[i].reset();
 					Save();
 				}
@@ -221,9 +227,6 @@ void PaletteWindow::Save()
 		editorWindow->settings.paletteColors.push_back(e);
 	}
 
-	// Values tab was removed; drop any previously saved value entries.
-	editorWindow->settings.paletteValues.clear();
-
 	editorWindow->Save();
 }
 
@@ -243,7 +246,7 @@ void PaletteWindow::Load()
 	colorEntries.clear();
 	for (const auto& e : editorWindow->settings.paletteColors) {
 		ColorEntry entry;
-		entry.color = { e.r, e.g, e.b };
+		entry.color = float3{ e.r, e.g, e.b };
 		entry.useCount = e.useCount;
 		entry.lastUsedTime = e.lastUsedTime;
 		colorEntries.push_back(entry);

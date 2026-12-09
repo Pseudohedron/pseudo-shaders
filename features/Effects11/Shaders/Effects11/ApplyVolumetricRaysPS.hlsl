@@ -1,15 +1,13 @@
-#include "Common/ColorManagement.hlsli"
+#include "Common/Color.hlsli"
 #include "Common/SharedData.hlsli"
+#include "Common/VR.hlsli"
 
 Texture2D<float> BlurredShadowTexture : register(t0);
 Texture2D<float> RaymarchDepthTexture : register(t1);
 
-// Half-res target dimensions; same layout the blur passes use.
-cbuffer VLData : register(b1)
-{
-	int2 ScreenSize;
-	int2 ScreenSizeMin1;
-}
+#include "Effects11/VolumetricRaysCommon.hlsli"
+
+static const float UpsampleDepthBias = 0.01;
 
 struct VS_OUTPUT_POST
 {
@@ -17,9 +15,8 @@ struct VS_OUTPUT_POST
 	float2 txcoord0: TEXCOORD0;
 };
 
-// Joint bilateral upsample of the half-res scattering: four bilinear taps weighted by
-// depth similarity, so depth discontinuities snap to the nearest-depth tap.
-float UpsampleScattering(float2 fullResPixel, float fullResDepth)
+// Depth weighting keeps the half-resolution scattering from bleeding across depth edges.
+float UpsampleScattering(float2 fullResPixel, float fullResDepth, uint eyeIndex)
 {
 	float2 halfPixel = fullResPixel * 0.5 - 0.5;
 	int2 basePixel = int2(floor(halfPixel));
@@ -38,10 +35,10 @@ float UpsampleScattering(float2 fullResPixel, float fullResDepth)
 	float weightSum = 0.0;
 	[unroll] for (uint i = 0; i < 4; i++)
 	{
-		int2 tap = clamp(basePixel + offsets[i], int2(0, 0), ScreenSizeMin1);
+		int2 tap = Stereo::ClampToEyeBounds(basePixel + offsets[i], eyeIndex, ScreenSize);
 		float tapDepth = RaymarchDepthTexture[tap];
-		float relativeDelta = abs(referenceDepth - tapDepth) / max(referenceDepth, 1e-4);
-		float weight = bilinearWeights[i] * rcp(0.01 + relativeDelta);
+		float relativeDelta = abs(referenceDepth - tapDepth) / max(referenceDepth, VolumetricRays::DepthEpsilon);
+		float weight = bilinearWeights[i] * rcp(UpsampleDepthBias + relativeDelta);
 		weightedSum += weight * BlurredShadowTexture[tap];
 		weightSum += weight;
 	}
@@ -59,8 +56,9 @@ float ApplyDensity(float visibility)
 
 float4 main(VS_OUTPUT_POST input) : SV_Target0
 {
-	float depth = SharedData::GetDepth(input.txcoord0);
-	float rays = ApplyDensity(saturate(UpsampleScattering(input.pos.xy, depth)));
+	Stereo::EyeUV eye = Stereo::UnpackEyeUV(input.txcoord0);
+	float depth = SharedData::GetDepth(eye.uv, eye.index);
+	float rays = ApplyDensity(saturate(UpsampleScattering(input.pos.xy, depth, eye.index)));
 
 	// SunColor is already premultiplied by the sun's visibility
 	float3 sunColor = max(SharedData::SunColor.xyz, 0.0);
@@ -68,6 +66,6 @@ float4 main(VS_OUTPUT_POST input) : SV_Target0
 	float3 skyColor = max(SharedData::enbSettings.VolumetricRaysSkyColor, 0.0) * (sunColor + 1e-5) / sunPeak;
 	float skyAmount = SharedData::enbSettings.VolumetricRaysSkyColorAmount * saturate(dot(sunColor, 1.0) * 3.0);
 
-	float3 lightColor = sunColor + ColorManagement::SRGBToWorking(skyColor) * skyAmount;
+	float3 lightColor = Color::Sky(sunColor) + Color::Sky(skyColor) * skyAmount;
 	return float4(rays * lightColor * SharedData::enbSettings.VolumetricRaysIntensity, 0);
 }

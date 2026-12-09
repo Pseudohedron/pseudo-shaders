@@ -1,24 +1,19 @@
-// Separable depth-aware blur of the half-res volumetric ray scattering.
-// Compile with HORIZONTAL for the horizontal pass; the vertical pass is the default.
-// Taps are rejected by relative linear-depth difference, so the kernel behaves the
-// same near and far instead of depending on raw depth-buffer precision.
+#include "Common/VR.hlsli"
 
 Texture2D<float> InputTexture : register(t0);
 Texture2D<float> LinearDepthTexture : register(t1);
 RWTexture2D<float> OutputTexture : register(u0);
 
-// Half-res target dimensions (dynamic resolution area).
-cbuffer VLData : register(b1)
-{
-	int2 ScreenSize;
-	int2 ScreenSizeMin1;
-}
+#include "Effects11/VolumetricRaysCommon.hlsli"
 
 #define TG_DIM 256
 #define WINDOW 12
 
 groupshared float scattering[TG_DIM];
 groupshared float linearDepth[TG_DIM];
+
+static const float DepthFalloffStart = 0.1;
+static const float DepthFalloffEnd = 0.3;
 
 static const int TapOffsets[5] = { -12, -6, 0, 6, 12 };
 static const float TapWeights[5] = { 0.178400, 0.210431, 0.222338, 0.210431, 0.178400 };
@@ -35,7 +30,6 @@ static const float TapWeights[5] = { 0.178400, 0.210431, 0.222338, 0.210431, 0.1
 	int2 pixel = int2(groupId.x, groupId.y * (TG_DIM - WINDOW * 2) + base);
 #endif
 
-	// Clamp so the halo lanes replicate the edge instead of reading outside the render area.
 	int2 clampedPixel = clamp(pixel, 0, ScreenSizeMin1);
 	scattering[idx] = InputTexture[clampedPixel];
 	linearDepth[idx] = LinearDepthTexture[clampedPixel];
@@ -46,16 +40,20 @@ static const float TapWeights[5] = { 0.178400, 0.210431, 0.222338, 0.210431, 0.1
 		return;
 
 	float centerDepth = linearDepth[idx];
-	float rcpCenterDepth = rcp(max(centerDepth, 1e-4));
+	float rcpCenterDepth = rcp(max(centerDepth, VolumetricRays::DepthEpsilon));
 
-	// The center tap always has full weight, so weightSum is never zero.
 	float weightedSum = 0.0;
 	float weightSum = 0.0;
 	[unroll] for (uint i = 0; i < 5; i++)
 	{
 		int tap = idx + TapOffsets[i];
+#if defined(VR) && defined(HORIZONTAL)
+		uint eyeIndex = (uint)pixel.x >= ((uint)ScreenSize.x >> 1);
+		int2 tapPixel = Stereo::ClampToEyeBounds(pixel + int2(TapOffsets[i], 0), eyeIndex, ScreenSize);
+		tap = idx + tapPixel.x - pixel.x;
+#endif
 		float relativeDelta = abs(linearDepth[tap] - centerDepth) * rcpCenterDepth;
-		float weight = TapWeights[i] * (1.0 - smoothstep(0.1, 0.3, relativeDelta));
+		float weight = TapWeights[i] * (1.0 - smoothstep(DepthFalloffStart, DepthFalloffEnd, relativeDelta));
 		weightedSum += weight * scattering[tap];
 		weightSum += weight;
 	}

@@ -8,8 +8,6 @@
 
 void ENBEffect::Execute()
 {
-	auto renderer = globals::game::renderer;
-
 	auto& textureManager = TextureManager::GetSingleton();
 
 	auto textureSDRTemp = textureManager.GetCommonTexture("TextureSDRTemp");
@@ -19,20 +17,20 @@ void ENBEffect::Execute()
 		return;
 	}
 
-	auto textureOriginal = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+	auto& textureOriginal = EffectManager::GetSingleton().GetTextureOriginal();
 
 	if (!textureOriginal.SRV) {
 		return;
 	}
 
 	// Execute with: input (16bit HDR), output (10bit SDR), temp (10bit SDR)
-	[[maybe_unused]] auto [executed, inOutput, inTemp] = ExecuteTechniqueSequence(GetSelectedTechnique(), REX::W32::AsReal(textureOriginal.SRV), *textureSDRTemp, *textureSDRTemp2);
+	auto [executed, inOutput, inTemp] = ExecuteTechniqueSequence(GetSelectedTechnique(), Util::AsReal(textureOriginal.SRV), *textureSDRTemp, *textureSDRTemp2);
 
 	if (executed && !inOutput) {
 		textureManager.SwapTextures("TextureSDRTemp", "TextureSDRTemp2");
 	} else if (!executed) {
 		// Side-target-only sequences leave TextureSDRTemp holding an earlier frame, so fall back to this one
-		EffectManager::GetSingleton().CopyTexture(REX::W32::AsReal(textureOriginal.SRV), textureSDRTemp->rtv.get(), false);
+		EffectManager::GetSingleton().CopyTexture(Util::AsReal(textureOriginal.SRV), textureSDRTemp->rtv.get(), false, EffectManager::GetSingleton().currentEyeIndex);
 	}
 }
 
@@ -45,7 +43,7 @@ void ENBEffect::UpdateEffectVariables()
 		return;
 	}
 
-	auto& data = imageSpaceManager->GetRuntimeData().data;
+	GET_INSTANCE_MEMBER_VRPTR(data, imageSpaceManager);
 	auto& baseData = data.baseData;
 
 	auto& modAmount = data.modAmount;
@@ -61,17 +59,17 @@ void ENBEffect::UpdateEffectVariables()
 	params01[3].z = baseData.cinematic.contrast;
 	params01[3].w = baseData.cinematic.brightness;
 
-	params01[4] = { baseData.tint.color.red,
+	params01[4] = float4{ baseData.tint.color.red,
 		baseData.tint.color.green,
 		baseData.tint.color.blue,
 		baseData.tint.amount };
 
-	params01[5] = { modData.data[RE::ImageSpaceModData::kFadeR] * modAmount,
+	params01[5] = float4{ modData.data[RE::ImageSpaceModData::kFadeR] * modAmount,
 		modData.data[RE::ImageSpaceModData::kFadeG] * modAmount,
 		modData.data[RE::ImageSpaceModData::kFadeB] * modAmount,
 		modData.data[RE::ImageSpaceModData::kFadeAmount] * modAmount };
 
-	params01[6] = { 1, 1, 1, 1 };
+	params01[6] = float4{ 1, 1, 1, 1 };
 
 	SetVectorVariable("Params01", &params01, sizeof(params01));
 
@@ -93,21 +91,20 @@ void ENBEffect::UpdateEffectVariables()
 
 	SetVectorVariable("ENBParams01", &enbParams01, sizeof(enbParams01));
 
-	auto bindTextureIfEnabled = [&](uint32_t settingID, const char* shaderVar, const char* textureName) {
+	auto bindTextureIfEnabled = [&](uint32_t settingID, const char* shaderVar, const char* textureName, bool cropForEye = false) {
 		ID3D11ShaderResourceView* srv = nullptr;
 		if (settingID != 0xFFFFFFFF && settingManager.GetValue<bool>(settingID)) {
 			auto* texture = textureManager.FindCommonTexture(textureName);
-			srv = texture ? texture->srv.get() : nullptr;
+			srv = texture ? (cropForEye ? EffectManager::GetSingleton().GetEyeCroppedSRV(*texture) : texture->srv.get()) : nullptr;
 		}
 		SetShaderResourceVariable(shaderVar, srv);
 	};
 
 	auto& effectManager = EffectManager::GetSingleton();
 	bindTextureIfEnabled(effectManager.enbBloom.IsCompiled() ? idEnableBloom : 0xFFFFFFFF, "TextureBloom", "TextureBloom");
-	bindTextureIfEnabled(effectManager.enbLens.IsCompiled() ? idEnableLens : 0xFFFFFFFF, "TextureLens", "TextureLens");
+	bindTextureIfEnabled(effectManager.enbLens.IsCompiled() ? idEnableLens : 0xFFFFFFFF, "TextureLens", "TextureLens", /*cropForEye=*/true);
 
-	const char* adaptationTexName = (textureManager.GetTextureSwap() & 1) ? "TextureAdaptation" : "TextureAdaptationSwap";
-	bindTextureIfEnabled(effectManager.enbAdaptation.IsCompiled() ? idEnableAdaptation : 0xFFFFFFFF, "TextureAdaptation", adaptationTexName);
+	SetShaderResourceVariable("TextureAdaptation", settingManager.GetValue<bool>(idEnableAdaptation) ? effectManager.enbAdaptation.GetHistorySRV() : nullptr);
 
-	SetShaderResourceVariable("TextureOriginal", REX::W32::AsReal(globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN].SRV));
+	SetShaderResourceVariable("TextureOriginal", Util::AsReal(EffectManager::GetSingleton().GetTextureOriginal().SRV));
 }

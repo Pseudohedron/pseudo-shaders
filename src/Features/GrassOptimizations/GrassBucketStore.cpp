@@ -201,8 +201,8 @@ std::optional<PendingCapture> GrassBucketStore::CaptureMetadata(RE::BSMultiStrea
 	PendingCapture capture;
 	auto& drawResources = capture.drawResources;
 	auto& draw = drawResources.key.draw;
-	drawResources.vertexBuffer.copy_from(reinterpret_cast<ID3D11Buffer*>(rendererData->vertexBuffer));
-	drawResources.indexBuffer.copy_from(reinterpret_cast<ID3D11Buffer*>(rendererData->indexBuffer));
+	drawResources.vertexBuffer.copy_from(Util::AsReal(rendererData->vertexBuffer));
+	drawResources.indexBuffer.copy_from(Util::AsReal(rendererData->indexBuffer));
 
 	drawResources.material.reset(material);
 	// TruePBR marks converted grass properties with kMenuScreen; the material may since have been swapped.

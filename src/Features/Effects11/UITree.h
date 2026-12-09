@@ -80,6 +80,7 @@ namespace UITree
 		std::string fullPath;
 		std::vector<Item> items;
 
+		/** @brief Returns the named child group, creating it when absent. */
 		GroupNode* FindOrCreateChild(const std::string& segment, const std::string& fullPath);
 	};
 
@@ -90,10 +91,14 @@ namespace UITree
 		std::unordered_map<std::string, VarRef> uniqueNameMap;
 		std::unordered_map<std::string, std::unordered_map<std::string, VarRef>> fileUniqueNameMap;
 
+		/** @brief Collects matching parameters and group metadata from the compiled effects. */
 		void Build(std::span<Effect*> effects, FilterMode filter = FilterMode::All);
+		/** @brief Orders groups and parameters by annotations, with source order breaking ties. */
 		void Sort();
 	};
 
+	/** @brief Resolves a dotted group path, creating missing groups. */
 	GroupNode* TraverseGroupPath(GroupNode& root, const std::string& groupPath, const MetaMap& meta = {});
+	/** @brief Finds the earliest parameter source position in a group. */
 	int ComputeMinSourceOrder(const GroupNode& node);
 }

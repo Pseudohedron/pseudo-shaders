@@ -1,9 +1,6 @@
-#include "Common/FrameBuffer.hlsli"
-#include "Common/Math.hlsli"
-#include "Common/Random.hlsli"
-#include "Common/SharedData.hlsli"
 
 #include "Common/Game.hlsli"
+#include "Common/ShadowCoverage.hlsli"
 #include "LightLimitFix/Attenuation.hlsli"
 
 namespace LightLimitFix
@@ -11,13 +8,18 @@ namespace LightLimitFix
 
 #include "LightLimitFix/Common.hlsli"
 
+	static const float DirectionalBias = 0.5f * (0.00025f) / 3.0f;
+
+	// Shadow Radius for PCF
+	static const float PCFRadius2D = 0.002;
+
 	cbuffer StrictLightData : register(b3)
 	{
 		uint NumStrictLights;
 		int RoomIndex;
 		uint ShadowBitMask;
 		uint FirstPerson;
-		float4 WorldEyePosition;
+		float4 WorldEyePosition;  // true world-camera eye for FP shadow projection (w unused)
 		Light StrictLights[15];
 	};
 
@@ -25,47 +27,34 @@ namespace LightLimitFix
 	StructuredBuffer<uint> lightList : register(t36);       //MAX_CLUSTER_LIGHTS * 16^3
 	StructuredBuffer<LightGrid> lightGrid : register(t37);  //16^3
 
-	struct LocalShadowData
-	{
-		column_major float4x4 ShadowProj;
-		float4 Params;   // x: 0 spot / 1 hemisphere / 2 omni, y: radius (<= 0 = no data), z: depth bias, w: fade-in
-		float4 Params2;  // x: spot cone falloff exponent, y: skinned receiver offset toward the light
-		float4 Origin;
-	};
-
-	StructuredBuffer<LocalShadowData> LocalShadows : register(t102);
-	Texture2DArray<float> LocalShadowMaps : register(t103);
-
-	static const uint LOCAL_SHADOW_TYPE_SPOT = 0;
-	static const uint LOCAL_SHADOW_TYPE_HEMISPHERE = 1;
-	static const uint LOCAL_SHADOW_TYPE_OMNI = 2;
-
 	bool GetClusterIndex(in float2 uv, in float z, inout uint clusterIndex)
 	{
-		const uint3 clusterSize = SharedData::lightLimitFixSettings.ClusterSize.xyz;
+		bool found = false;
+		[branch] if (SharedData::lightLimitFixSettings.ClusteredLightCount > 0)
+		{
+			const uint3 clusterSize = SharedData::lightLimitFixSettings.ClusterSize.xyz;
 
-		if (!FrameBuffer::FrameParams.y)  // Fix first person lights
-			uv = 0.5;
+			if (!FrameBuffer::FrameParams.y)  // Fix first person lights
+				uv = 0.5;
 
-		z = max(z, SharedData::CameraData.y);
+			z = max(z, SharedData::CameraData.y);
 
-		uint clusterZ = log(z / SharedData::CameraData.y) * clusterSize.z / log(SharedData::CameraData.x / SharedData::CameraData.y);
-		uint3 cluster = uint3(uint2(uv * clusterSize.xy), clusterZ);
+			uint clusterZ = log(z / SharedData::CameraData.y) * clusterSize.z / log(SharedData::CameraData.x / SharedData::CameraData.y);
+			uint3 cluster = uint3(uint2(uv * clusterSize.xy), clusterZ);
 
-		// Bounds validation to prevent out-of-range cluster indices
-		if (any(cluster >= clusterSize))
-			return false;
-
-		clusterIndex = cluster.x + (clusterSize.x * cluster.y) + (clusterSize.x * clusterSize.y * cluster.z);
-		return true;
+			// Bounds validation to prevent out-of-range cluster indices
+			if (all(cluster < clusterSize)) {
+				clusterIndex = cluster.x + (clusterSize.x * cluster.y) + (clusterSize.x * clusterSize.y * cluster.z);
+				found = true;
+			}
+		}
+		return found;
 	}
+
+#include "LightLimitFix/ContactShadows.hlsli"
 
 	bool IsLightIgnored(Light light)
 	{
-		if (light.lightFlags & LightLimitFix::LightFlags::Shadow) {
-			return !(ShadowBitMask & (1 << light.shadowLightIndex));
-		}
-
 		bool lightIgnored = false;
 		if ((light.lightFlags & LightFlags::PortalStrict) && RoomIndex >= 0) {
 			lightIgnored = true;
@@ -84,144 +73,168 @@ namespace LightLimitFix
 		return lightIgnored;
 	}
 
-	float2x2 GetShadowRotationMatrix(float noise)
+	struct ShadowLightData
 	{
-		float angle = noise * Math::TAU;
-		float sinAngle, cosAngle;
-		sincos(angle, sinAngle, cosAngle);
-		return float2x2(cosAngle, sinAngle, -sinAngle, cosAngle);
-	}
+		column_major float4x4 ShadowProj;
+		column_major float4x4 InvShadowProj;
+		float4 ShadowLightParam;
+		// Atlas tile UV transform: xy = scale, zw = offset; x == 0 means no
+		// atlas tile (sample the kSHADOWMAPS array slice instead).
+		float4 AtlasRect;
+		// x = shadow fade-in blend [0,1] (0 = just gained a shadow, blend
+		// fully toward lit; 1 = fade complete, sample normally). yzw reserved.
+		float4 FadeParam;
+	};
 
-	/** @brief Bilinear PCF tap equivalent to SampleCmpLevelZero; the host shaders have no comparison sampler bound, so this uses Gather. */
-	float SampleLocalShadowTap(Texture2DArray<float> shadowMaps, SamplerState samp, uint slice, float2 uv, float receiverDepth, float texel)
-	{
-		float2 texelPosition = uv / texel - 0.5;
-		float2 weight = frac(texelPosition);
-		float4 lit = float4(shadowMaps.GatherRed(samp, float3((floor(texelPosition) + 1.0) * texel, slice)) >= receiverDepth);
-		return lerp(lerp(lit.w, lit.z, weight.x), lerp(lit.x, lit.y, weight.x), weight.y);
-	}
+	// t100/t101 are reserved for Grass Collision (its Collision texture binds at
+	// t100, and shaders like RunGrass include both features). LLF shadow data
+	// uses t102/t103 to avoid the collision; keep the C++ PSSetShaderResources
+	// slots in src/Features/LightLimitFix/ShadowRenderer.cpp in sync.
+	StructuredBuffer<ShadowLightData> Shadows : register(t102);
+	Texture2DArray<float> ShadowMaps : register(t103);
+	Texture2D<float> ShadowAtlasTex : register(t104);
+	Texture2DArray<float> DirectionalShadowCascades : register(t99);
 
-	// A paraboloid half maps its hemisphere inside the unit disc of q = 2 * uv - 1 (per half when
-	// omni stacks two halves vertically). Outside the disc the map holds no depth and reads as lit,
-	// so PCF taps that fall past the rim are pulled back onto it.
-	float2 ClampToParaboloidRim(float2 uv, bool omni, bool lowerHalf, float rimRadius)
+	// LLF has directional data only for cascades 0/1. The engine mask can be
+	// stale or zeroed under LLF, so pixels past cascade 1 must fade to lit.
+	float GetDirectionalShadow(float3 worldPosition, float3 worldPositionWS, float2x2 rotationMatrix, uint eyeIndex, out float llfCoverage, out float nativeContactWeight)
 	{
-		float2 q = float2(2.0 * uv.x - 1.0, omni ? (lowerHalf ? 3.0 - 4.0 * uv.y : 4.0 * uv.y - 1.0) : 2.0 * uv.y - 1.0);
-		float q2 = dot(q, q);
-		float2 clamped = uv;
-		[branch] if (q2 > rimRadius * rimRadius)
-		{
-			q *= rimRadius * rsqrt(q2);
-			clamped = float2(q.x * 0.5 + 0.5, omni ? (lowerHalf ? 3.0 - q.y : q.y + 1.0) * 0.25 : q.y * 0.5 + 0.5);
+		llfCoverage = 0.0;
+		nativeContactWeight = 1.0;
+		const float2 endSplitDistances = DirectionalShadowLights[0].EndSplitDistances;
+
+		float shadowMapDepth = SharedData::GetScreenDepth(FrameBuffer::GetShadowDepth(worldPosition, eyeIndex));
+		// Blend from LLF PCF deep in cascade 1 toward lit as we approach
+		// cascade 1's far edge, avoiding a hard discontinuity.
+		//
+		// Previous formula used `dot(worldPosition, worldPosition) /
+		// EndSplitDistances.y` -- dimensionally wrong (length^2 / length)
+		// AND inverted (close pixels got engineMaskShadow, far got LLF).
+		// Because `worldPosition` is camera-relative in Skyrim's vertex
+		// output, that produced a visible ~sqrt(EndSplitDistances.y)-radius
+		// ring around the camera that moved with the player -- a clear
+		// HMD-tracked artifact in VR. Switching to linear `shadowMapDepth`
+		// and reversing the blend direction makes the handoff a smooth
+		// world-anchored transition at the cascade boundary.
+		float fadeFactor = smoothstep(endSplitDistances.y * ShadowCoverage::NativeFadeStartFraction,
+			endSplitDistances.y, shadowMapDepth);
+		if (ShadowSampling::HasDistantShadows())
+			nativeContactWeight = 1.0 - fadeFactor;
+
+		// Past cascade 1 there is no LLF cascade data.
+		if (shadowMapDepth > endSplitDistances.y) {
+			return 1.0;
 		}
-		return clamped;
-	}
 
-	float SampleLocalShadowPCF(Texture2DArray<float> shadowMaps, SamplerState samp, uint slice, float2 uv, float receiverDepth, float noise, float2 clampMin, float2 clampMax, float texel, uint sampleCount, float radiusUV,
-		bool paraboloid = false, bool omni = false, bool lowerHalf = false)
-	{
+		llfCoverage = 1.0 - fadeFactor;
+
+		// Compute cascade blend factor
+		float cascadeSelect = smoothstep(DirectionalShadowLights[0].StartSplitDistances.y, endSplitDistances.x, shadowMapDepth);
+
+		// Determine which cascade(s) to sample
+		uint primaryCascade = cascadeSelect;
+		bool needsBlending = (cascadeSelect > 0.0) && (cascadeSelect < 1.0);
+
+		// Transform ray to light space for primary cascade
+		float3 positionLS = mul(DirectionalShadowLights[0].ShadowProj[primaryCascade], float4(worldPositionWS, 1)).xyz;
+		positionLS.z -= DirectionalBias;
+
+		// Sample primary cascade
 		float shadow = 0.0;
-		// One texel inside the rim; omni halves are half as tall, so a texel spans twice as much of q.y
-		const float rimRadius = 1.0 - (omni ? 4.0 : 2.0) * texel;
-		[branch] if (sampleCount <= 1)
+
+		[loop] for (int i = 0; i < 8; i++)
 		{
-			float2 tapUV = paraboloid ? ClampToParaboloidRim(uv, omni, lowerHalf, rimRadius) : uv;
-			shadow = SampleLocalShadowTap(shadowMaps, samp, slice, clamp(tapUV, clampMin, clampMax), receiverDepth, texel);
+			float2 sampleOffset = mul(Random::SpiralSampleOffsets8[i], rotationMatrix);
+			float2 sampleUV = positionLS.xy + sampleOffset * PCFRadius2D;
+			shadow += dot(float4(DirectionalShadowCascades.GatherRed(LinearSampler, float3(saturate(sampleUV), primaryCascade)) > positionLS.z), 0.25);
 		}
-		else
+
+		shadow /= 8.0;
+
+		// Blend with secondary cascade if needed
+		[branch] if (needsBlending)
 		{
-			const float2x2 rotationMatrix = GetShadowRotationMatrix(noise);
-			const uint stride = sampleCount >= 8 ? 1 : 2;
-			float sum = 0.0;
-			[loop] for (uint i = 0; i < 8; i += stride)
+			uint secondaryCascade = 1 - primaryCascade;
+
+			positionLS = mul(DirectionalShadowLights[0].ShadowProj[secondaryCascade], float4(worldPositionWS, 1)).xyz;
+			positionLS.z -= DirectionalBias;
+
+			float shadowBlend = 0.0;
+
+			[loop] for (int i = 0; i < 8; i++)
 			{
-				float2 tapUV = uv + mul(Random::SpiralSampleOffsets8[i], rotationMatrix) * radiusUV;
-				if (paraboloid)
-					tapUV = ClampToParaboloidRim(tapUV, omni, lowerHalf, rimRadius);
-				sum += SampleLocalShadowTap(shadowMaps, samp, slice, clamp(tapUV, clampMin, clampMax), receiverDepth, texel);
+				float2 sampleOffset = mul(Random::SpiralSampleOffsets8[i], rotationMatrix);
+				float2 sampleUV = positionLS.xy + sampleOffset * PCFRadius2D;
+				shadowBlend += dot(float4(DirectionalShadowCascades.GatherRed(LinearSampler, float3(saturate(sampleUV), secondaryCascade)) > positionLS.z), 0.25);
 			}
-			shadow = sum * (stride == 1 ? 0.125 : 0.25);
+
+			shadowBlend /= 8.0;
+
+			shadow = lerp(shadow, shadowBlend, cascadeSelect);
 		}
-		return shadow;
-	}
 
-	// position is relative to eyePosition; each cached projection is relative to its own Origin.
-	// Shadow behind a hemisphere light; Skyrim's vanilla mask leaves it lit.
-	float GetLocalShadow(Texture2DArray<float> shadowMaps, SamplerState samp, LocalShadowData data, uint slice, float3 position, float3 eyePosition, float3 towardLight, bool skinnedReceiver, float noise, float texel, uint sampleCount, float radiusUV, float backHalfShadow = 1.0)
-	{
-		float rawShadow = 1.0;
-		float fade = 0.0;
-
-		[branch] if (data.Params.y > 0.0)
+		// Focus shadows: high-resolution actor shadows the engine renders to
+		// kSHADOWMAPS slices [kFocusShadowBaseSlotIndex .. +FocusShadowCount).
+		// Each focus matrix projects worldPositionWS into the actor's clip
+		// space; pixels outside [0,1] UV or [0,1] depth aren't covered and
+		// contribute no occlusion. Combine via min() so any occluding actor
+		// wins. Without this, the player's own shadow vanishes when LLF is
+		// on (the cascade has it at lower resolution; focus made it visible).
+		//
+		// Guards:
+		// - SharedData::lightLimitFixSettings.ShadowMapSlots bounds the slice
+		//   index so we never sample past the texture's allocated array size
+		//   (a real concern with ShadowLightCount < 8 in extended mode).
+		// - focusClip.w > EPSILON_DIVISION avoids div-by-zero NaN when the focus
+		//   matrix hasn't been populated yet (first frame of a scene load
+		//   before the engine's RenderShadowmaps has run the focus loop).
+		const uint focusShadowCount = DirectionalShadowLights[0].FocusShadowCount;
+		[unroll] for (uint fi = 0; fi < 4; fi++)
 		{
-			fade = data.Params.w;
-			const uint shadowType = (uint)data.Params.x;
-			float3 shadowPosition = position + (eyePosition - data.Origin.xyz) + towardLight * (skinnedReceiver ? data.Params2.y : 0.0);
-			float4 positionLS = mul(data.ShadowProj, float4(shadowPosition, 1.0));
-
-			[branch] if (shadowType == LOCAL_SHADOW_TYPE_SPOT)
+			[branch] if (fi >= focusShadowCount) break;
+			const uint focusSlice = 4 + fi;  // kFocusShadowBaseSlotIndex
+			[branch] if (focusSlice >= SharedData::lightLimitFixSettings.ShadowMapSlots) break;
+			float4 focusClip = mul(DirectionalShadowLights[0].FocusShadowProj[fi], float4(worldPositionWS, 1));
+			[branch] if (focusClip.w <= EPSILON_DIVISION) continue;
+			focusClip.xyz /= focusClip.w;
+			float2 focusUV = focusClip.xy * 0.5 + 0.5;
+			[branch] if (all(focusUV >= 0.0) && all(focusUV <= 1.0) && focusClip.z >= 0.0 && focusClip.z <= 1.0)
 			{
-				// The vanilla mask only draws the frustum volume: behind the light and outside the cone is dark.
-				rawShadow = 0.0;
-				[branch] if (positionLS.w > 1e-4)
+				float focusDepth = focusClip.z - DirectionalBias;
+				float focusVis = 0.0;
+				[loop] for (int fs = 0; fs < 8; fs++)
 				{
-					positionLS.xyz /= positionLS.w;
-					[branch] if (all(abs(positionLS.xy) < 1.0) && positionLS.z >= 0.0)
-					{
-						float2 uv = positionLS.xy * 0.5 + 0.5;
-						float receiverDepth = positionLS.z - data.Params.z;
-						float spotFalloff = saturate(1.0 - pow(length(positionLS.xy), data.Params2.x));
-						rawShadow = SampleLocalShadowPCF(shadowMaps, samp, slice, uv, receiverDepth, noise, texel, 1.0 - texel, texel, sampleCount, radiusUV) * spotFalloff;
-					}
+					float2 fsOffset = mul(Random::SpiralSampleOffsets8[fs], rotationMatrix);
+					float2 fsUV = focusUV + fsOffset * PCFRadius2D;
+					focusVis += dot(float4(ShadowMaps.GatherRed(LinearSampler, float3(saturate(fsUV), focusSlice)) > focusDepth), 0.25);
 				}
-			}
-			else
-			{
-				const bool omni = shadowType == LOCAL_SHADOW_TYPE_OMNI;
-				const bool lowerHalf = positionLS.z < -1.0;
-				[branch] if (omni || !lowerHalf)
-				{
-					float3 lightDirection = normalize(normalize(positionLS.xyz) + float3(0.0, 0.0, lowerHalf ? -1.0 : 1.0));
-					// Must keep the sign: the lower paraboloid half has a negative axis term, and the
-					// flip it produces is what maps that hemisphere. Clamping to a positive epsilon
-					// collapses the whole lower half onto one edge texel. Matches vanilla Utility.hlsl.
-					float axialTerm = lightDirection.z;
-					axialTerm = abs(axialTerm) < 1e-4 ? (axialTerm < 0.0 ? -1e-4 : 1e-4) : axialTerm;
-					float2 uv = lightDirection.xy / axialTerm * 0.5 + 0.5;
-					float2 clampMin = texel;
-					float2 clampMax = 1.0 - texel;
-					if (omni) {
-						uv.y = lowerHalf ? 1.0 - 0.5 * uv.y : 0.5 * uv.y;
-						clampMin.y = lowerHalf ? 0.5 + texel : texel;
-						clampMax.y = lowerHalf ? 1.0 - texel : 0.5 - texel;
-					}
-
-					float receiverDepth = saturate(length(positionLS.xyz) / data.Params.y) - data.Params.z;
-					rawShadow = SampleLocalShadowPCF(shadowMaps, samp, slice, uv, receiverDepth, noise, clampMin, clampMax, texel, sampleCount, radiusUV, true, omni, lowerHalf);
-				}
-				else
-				{
-					rawShadow = backHalfShadow;
-				}
+				focusVis /= 8.0;
+				shadow = min(shadow, focusVis);
+				// Fully occluded -- remaining focus actors can only multiply
+				// by zero, so skip their 8-tap GatherRed work on this pixel.
+				[branch] if (shadow <= 0.0) break;
 			}
 		}
 
-		return lerp(1.0, rawShadow, fade);
+		// Within cascade 1's far edge, fade LLF's PCF out before data ends.
+		return lerp(shadow, 1.0, fadeFactor);
 	}
 
-	float GetLocalShadow(SamplerState samp, uint slice, float3 position, float3 eyePosition, float3 towardLight, bool skinnedReceiver, float noise, float backHalfShadow = 1.0)
+	float GetDirectionalShadow(float3 worldPosition, float3 worldPositionWS, float2x2 rotationMatrix, uint eyeIndex, out float llfCoverage)
 	{
-		return GetLocalShadow(LocalShadowMaps, samp, LocalShadows[slice], slice, position, eyePosition, towardLight, skinnedReceiver, noise,
-			SharedData::lightLimitFixSettings.LocalShadowTexelSize, SharedData::lightLimitFixSettings.LocalShadowSamples, SharedData::lightLimitFixSettings.LocalShadowFilterRadius, backHalfShadow);
+		float nativeContactWeight;
+		return GetDirectionalShadow(worldPosition, worldPositionWS, rotationMatrix, eyeIndex, llfCoverage, nativeContactWeight);
 	}
 
-	// For receivers that skip a caster until it is cached: fades in the whole light, not just its shadow.
-	float GetLocalShadowWithLightFade(SamplerState samp, uint slice, float3 position, float3 eyePosition, float3 towardLight, bool skinnedReceiver, float noise, float backHalfShadow = 1.0)
+	// Convenience overload: callers without TexShadowMaskSampler bound
+	// (e.g. Particle.hlsl) get the lit-fallback behaviour (1.0) past
+	// cascade 1, matching the pre-engine-mask behaviour for those paths.
+	float GetDirectionalShadow(float3 worldPosition, float3 worldPositionWS, float2x2 rotationMatrix, uint eyeIndex = 0)
 	{
-		LocalShadowData data = LocalShadows[slice];
-		const float fadeIn = data.Params.w;
-		data.Params.w = 1.0;
-		return fadeIn * GetLocalShadow(LocalShadowMaps, samp, data, slice, position, eyePosition, towardLight, skinnedReceiver, noise,
-							SharedData::lightLimitFixSettings.LocalShadowTexelSize, SharedData::lightLimitFixSettings.LocalShadowSamples, SharedData::lightLimitFixSettings.LocalShadowFilterRadius, backHalfShadow);
+		float llfCoverage;
+		float nativeContactWeight;
+		return GetDirectionalShadow(worldPosition, worldPositionWS, rotationMatrix, eyeIndex, llfCoverage, nativeContactWeight);
 	}
+
+#include "LightLimitFix/LocalRasterShadows.hlsli"
 }

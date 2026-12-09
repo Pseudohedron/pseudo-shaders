@@ -14,6 +14,7 @@ runs:
           uses: lukka/run-cmake@v10
           with:
               configurePreset: ${{ inputs.cmake-preset }}
+              configurePresetAdditionalArgs: "['-DBUILD_SHADER_TESTS=OFF']"
               buildPreset: ${{ inputs.cmake-preset }}
               buildPresetAdditionalArgs: "['--target prepare_shaders']"
 
@@ -23,5 +24,5 @@ runs:
               python-version: "3.11"
 
         - name: Install hlslkit
-          run: pip install git+https://github.com/alandtse/hlslkit.git
+          run: pip install git+https://github.com/alandtse/hlslkit.git@de42eafb9b840bab0394a8318817c745025e0689
           shell: bash

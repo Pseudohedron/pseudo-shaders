@@ -1,26 +1,27 @@
 #pragma once
 
 #include "Buffer.h"
+#include "Utils/BootSnapshot.h"
+#include "Utils/LazyShader.h"
 
 /**
  * Handles menu open and close events.
  */
-
-/**
- * Processes a menu open/close event notification.
- * @param a_event The menu open/close event.
- * @param a_eventSource The event source.
- * @return The event notification control value.
- */
-
-/**
- * Registers this handler to receive menu events.
- * @return `true` if registration succeeds, `false` otherwise.
- */
 class MenuOpenCloseEventHandler : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
 {
 public:
+	/**
+	 * Processes a menu open/close event notification.
+	 * @param a_event The menu open/close event.
+	 * @param a_eventSource The event source.
+	 * @return The event notification control value.
+	 */
 	virtual RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>* a_eventSource);
+
+	/**
+	 * Registers this handler to receive menu events.
+	 * @return `true` if registration succeeds, `false` otherwise.
+	 */
 	static bool Register();
 };
 
@@ -46,7 +47,7 @@ public:
 	};
 	STATIC_ASSERT_ALIGNAS_16(SpecularMapFilterSettingsCB);
 
-	ID3D11ComputeShader* specularIrradianceCS = nullptr;
+	Util::LazyShader<ID3D11ComputeShader> specularIrradianceCS;
 	ConstantBuffer* spmapCB = nullptr;
 	Texture2D* envTexture = nullptr;
 	Texture2D* envReflectionsTexture = nullptr;
@@ -75,19 +76,19 @@ public:
 	STATIC_ASSERT_ALIGNAS_16(CaptureLightingState);
 
 	std::unique_ptr<StructuredBuffer> captureLightingState;
-	ID3D11ComputeShader* detectCaptureLightingCS = nullptr;
+	Util::LazyShader<ID3D11ComputeShader> detectCaptureLightingCS;
 	float3 cameraPreviousPosAdjust[2] = {};
 	float previousCaptureTime[2] = {};
 
-	ID3D11ComputeShader* updateCubemapCS = nullptr;
-	ID3D11ComputeShader* updateCubemapReflectionsCS = nullptr;
-	ID3D11ComputeShader* updateCubemapFakeReflectionsCS = nullptr;
+	Util::LazyShader<ID3D11ComputeShader> updateCubemapCS;
+	Util::LazyShader<ID3D11ComputeShader> updateCubemapReflectionsCS;
+	Util::LazyShader<ID3D11ComputeShader> updateCubemapFakeReflectionsCS;
 
 	ConstantBuffer* updateCubemapCB = nullptr;
 
-	ID3D11ComputeShader* inferCubemapCS = nullptr;
-	ID3D11ComputeShader* inferCubemapReflectionsCS = nullptr;
-	ID3D11ComputeShader* inferCubemapFakeReflectionsCS = nullptr;
+	Util::LazyShader<ID3D11ComputeShader> inferCubemapCS;
+	Util::LazyShader<ID3D11ComputeShader> inferCubemapReflectionsCS;
+	Util::LazyShader<ID3D11ComputeShader> inferCubemapFakeReflectionsCS;
 
 	Texture2D* envCaptureTexture = nullptr;
 	Texture2D* envCaptureRawTexture = nullptr;
@@ -131,7 +132,7 @@ public:
 	};
 	STATIC_ASSERT_ALIGNAS_16(BC6HEncodeCB);
 
-	ID3D11ComputeShader* bc6hEncodeCS = nullptr;
+	Util::LazyShader<ID3D11ComputeShader> bc6hEncodeCS;
 	ConstantBuffer* bc6hEncodeCB = nullptr;
 
 	ID3D11ShaderResourceView* envFilteredTextureArraySRV = nullptr;
@@ -157,7 +158,21 @@ public:
 	};
 
 	Settings settings;
-	Settings GetCommonBufferData() const;
+
+	inline static constexpr Util::Settings::RestartTable<Settings, 1> kRestartFields{ {
+		UTIL_RESTART_FIELD(Settings, EnabledSSR, "Screen Space Reflections"),
+	} };
+	Util::Settings::BootSnapshot<Settings> bootSnapshot{ kRestartFields };
+
+	std::span<const Util::Settings::RestartFieldInfo> GetRestartRequiredFields() const override
+	{
+		// VR-only: enabling SSR needs game-setting initialization at startup.
+		return globals::game::isVR ? std::span<const Util::Settings::RestartFieldInfo>{ kRestartFields.data(), kRestartFields.size() } : std::span<const Util::Settings::RestartFieldInfo>{};
+	}
+	const void* GetBootValue(std::string_view jsonKey) const override { return bootSnapshot.RawBoot(jsonKey); }
+	const void* GetSettingsBlob() const override { return &settings; }
+	size_t GetSettingsBlobSize() const override { return sizeof(settings); }
+
 	void UpdateCubemap();
 
 	void PostDeferred();
@@ -167,13 +182,15 @@ public:
 	virtual inline std::string GetShortName() override { return "DynamicCubemaps"; }
 	virtual inline std::string_view GetShaderDefineName() override { return "DYNAMIC_CUBEMAPS"; }
 	virtual std::string_view GetCategory() const override { return FeatureCategories::kMaterials; }
+	bool IsInMenu() const override { return true; }
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
 	{
 		return { T("feature.dynamic_cubemaps.description", "Provides real-time environment mapping and reflections by generating dynamic cube maps that capture the surrounding environment, enabling realistic reflections on surfaces."),
 			{ T("feature.dynamic_cubemaps.key_feature_1", "Real-time environment capture for realistic reflections"),
 				T("feature.dynamic_cubemaps.key_feature_2", "Dynamic cube map generation based on camera position"),
 				T("feature.dynamic_cubemaps.key_feature_3", "Enhanced water reflections with environmental details"),
-				T("feature.dynamic_cubemaps.key_feature_4", "Optimized cubemap inference and irradiance calculation") } };
+				T("feature.dynamic_cubemaps.key_feature_4", "Support for both standard and VR rendering modes"),
+				T("feature.dynamic_cubemaps.key_feature_5", "Optimized cubemap inference and irradiance calculation") } };
 	};
 
 	virtual std::vector<std::pair<std::string_view, std::string_view>> GetShaderDefineOptions() override;
@@ -189,6 +206,7 @@ public:
 	 */
 	virtual void SetupResources() override;
 	virtual void Reset() override;
+	virtual void OnSceneTransitionReset(bool opening) override;
 
 	virtual void SaveSettings(json&) override;
 	virtual void LoadSettings(json&) override;
@@ -196,6 +214,20 @@ public:
 	virtual void DrawSettings() override;
 	virtual void DataLoaded() override;
 	virtual void PostPostLoad() override;
+
+	std::map<std::string, Util::GameSetting> iniVRCubeMapSettings{
+		{ "bAutoWaterSilhouetteReflections:Water", { "Auto Water Silhouette Reflections", "Automatically reflects silhouettes on water surfaces.", 0, true, false, true } },
+		{ "bForceHighDetailReflections:Water", { "Force High Detail Reflections", "Forces the use of high-detail reflections on water surfaces.", 0, true, false, true } }
+	};
+
+	std::map<std::string, Util::GameSetting> hiddenVRCubeMapSettings{
+		{ "bReflectExplosions:Water", { "Reflect Explosions", "Enables reflection of explosions on water surfaces.", 0x1eaa000, true, false, true } },
+		{ "bReflectLODLand:Water", { "Reflect LOD Land", "Enables reflection of low-detail (LOD) terrain on water surfaces.", 0x1eaa060, true, false, true } },
+		{ "bReflectLODObjects:Water", { "Reflect LOD Objects", "Enables reflection of low-detail (LOD) objects on water surfaces.", 0x1eaa078, true, false, true } },
+		{ "bReflectLODTrees:Water", { "Reflect LOD Trees", "Enables reflection of low-detail (LOD) trees on water surfaces.", 0x1eaa090, true, false, true } },
+		{ "bReflectSky:Water", { "Reflect Sky", "Enables reflection of the sky on water surfaces.", 0x1eaa0a8, true, false, true } },
+		{ "bUseWaterRefractions:Water", { "Use Water Refractions", "Enables refractions for water surfaces, affecting how light bends through water.", 0x1eaa0c0, true, false, true } }
+	};
 
 	virtual void ClearShaderCache() override;
 	ID3D11ComputeShader* GetComputeShaderDetectLighting();
@@ -209,15 +241,20 @@ public:
 
 	ID3D11ComputeShader* GetComputeShaderSpecularIrradiance();
 
-	void UpdateCubemapCapture(bool a_reflections);
+	/** @brief Captures the environment cubemap. Returns false (no-op) if the capture shader is unavailable. */
+	bool UpdateCubemapCapture(bool a_reflections);
 
-	void Inferrence(bool a_reflections);
+	/** @brief Infers local reflection information from the capture. Returns false (no-op) if the inference shader is unavailable. */
+	bool Inferrence(bool a_reflections);
 
-	void Irradiance(bool a_reflections, uint32_t a_startLevel, uint32_t a_endLevel, bool a_doSetup);
+	/** @brief Filters the specular irradiance mip range. Returns false (no-op) if the filter shader is unavailable. */
+	bool Irradiance(bool a_reflections, uint32_t a_startLevel, uint32_t a_endLevel, bool a_doSetup);
 
-	void CompressToBC6H(bool a_reflections);
+	/** @brief Compresses the filtered cubemap to BC6H. Returns false (no-op) if the encode shader is unavailable. */
+	bool CompressToBC6H(bool a_reflections);
 
 	ID3D11ComputeShader* GetComputeShaderBC6HEncode();
 
+	virtual bool SupportsVR() override { return true; };
 	virtual bool IsCore() const override { return true; };
 };

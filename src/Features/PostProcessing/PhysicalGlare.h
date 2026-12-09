@@ -174,7 +174,7 @@ struct PhysicalGlare : public PostProcessFeature
 		float SphericalAberration;
 		uint UseAP1;
 		float KernelScale;
-		float _pad11;
+		uint EyeIndex;
 	};
 	eastl::unique_ptr<ConstantBuffer> glareCB = nullptr;
 
@@ -204,6 +204,7 @@ struct PhysicalGlare : public PostProcessFeature
 	winrt::com_ptr<ID3D11ComputeShader> apertureCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> tearFilmCS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> psfCS = nullptr;
+	// Resolution-specialised FFT shaders avoid launching inactive threads at smaller sizes.
 	static constexpr uint FFT_VARIANT_COUNT = 4;
 	std::array<winrt::com_ptr<ID3D11ComputeShader>, FFT_VARIANT_COUNT> fftRowCS = {};
 	std::array<winrt::com_ptr<ID3D11ComputeShader>, FFT_VARIANT_COUNT> fftColCS = {};
@@ -287,8 +288,6 @@ private:
 	bool NeedsPSFRegeneration(const Settings& a_effective) const;
 	bool NeedsApertureRegeneration(const Settings& a_effective) const;
 
-	/// Saved settings with the lens aperture (F-stop, blades, rotation) replaced
-	/// by the Cinematic Camera values while it is active and Lens mode is
-	/// selected. Pupil/Eye mode keeps its own aperture model.
+	/** Returns lens settings with the active Cinematic Camera aperture applied. */
 	[[nodiscard]] Settings GetEffectiveSettings() const;
 };

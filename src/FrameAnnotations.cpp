@@ -1,5 +1,6 @@
 #include "FrameAnnotations.h"
 
+#include "GpuPass.h"
 #include "State.h"
 #include "Util.h"
 
@@ -9,6 +10,20 @@ namespace FrameAnnotations
 {
 	namespace
 	{
+		// Cache the shader-defines suffix (a rarely-changing global) so the per-draw
+		// annotation doesn't re-derive it every draw. Render-thread only, plain static.
+		static std::string_view CachedDefinesSuffix()
+		{
+			thread_local uint32_t s_version = UINT32_MAX;
+			thread_local std::string s_suffix;
+			const uint32_t version = globals::state->GetDefinesVersion();
+			if (version != s_version) {
+				s_suffix = Util::GetShaderDefinesSuffix(globals::state->GetDefinesString());
+				s_version = version;
+			}
+			return s_suffix;
+		}
+
 		static std::string BuildEventName(RE::ImageSpaceManager::ImageSpaceEffectEnum EffectType)
 		{
 			auto enumName = RE::ImageSpaceManager::GetImageSpaceEffectName(EffectType);
@@ -16,7 +31,8 @@ namespace FrameAnnotations
 			if (globals::state && globals::state->IsDeveloperMode()) {
 				uint16_t packed = static_cast<uint16_t>(EffectType);
 				uint16_t se = RE::ImageSpaceManager::GetSEIndex(EffectType);
-				std::string packedString = std::format(" (packed: 0x{:X}, SE: {})", packed, se);
+				uint16_t vr = RE::ImageSpaceManager::GetVRIndex(EffectType);
+				std::string packedString = std::format(" (packed: 0x{:X}, SE: {}, VR: {})", packed, se, vr);
 				return enumName + packedString;
 			} else {
 				return enumName;
@@ -29,16 +45,24 @@ namespace FrameAnnotations
 	{
 		static void thunk(RE::BSShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 		{
-			if (globals::state->AnnotateDraws()) {
+			if (globals::state->drawAnnotationsActive) {
 				uint32_t descriptor = 0;
 				if (globals::game::currentPixelShader && *globals::game::currentPixelShader) {
 					descriptor = (*globals::game::currentPixelShader)->id;
 				}
-				const std::string definesSuffix = Util::GetShaderDefinesSuffix(globals::state->GetDefinesString());
-				std::string diskPath = std::format("Data/ShaderCache/{}/{:X}{}.pso", shader->fxpFilename, descriptor, definesSuffix);
-				const std::string passName = std::format("[{}:{:X}] ({:X}) <{}> {} -> {}", magic_enum::enum_name(ShaderType), descriptor, pass->passEnum,
-					pass->accumulationHint, pass->geometry->name.c_str(), diskPath);
-				globals::state->BeginPerfEvent(passName);
+				// Same annotation content as before, but built into reused
+				// buffers with the invariant defines suffix cached, so a heavy
+				// draw load doesn't pay a std::format + string alloc per draw.
+				thread_local std::string s_diskPath;
+				thread_local std::string s_passName;
+				s_diskPath.clear();
+				std::format_to(std::back_inserter(s_diskPath), "Data/ShaderCache/{}/{:X}{}.pso",
+					shader->fxpFilename, descriptor, CachedDefinesSuffix());
+				s_passName.clear();
+				std::format_to(std::back_inserter(s_passName), "[{}:{:X}] ({:X}) <{}> {} -> {}",
+					magic_enum::enum_name(ShaderType), descriptor, pass->passEnum,
+					pass->accumulationHint, pass->geometry->name.c_str(), s_diskPath);
+				globals::state->BeginDrawEvent(s_passName);
 			}
 
 			func(shader, pass, renderFlags);
@@ -54,8 +78,8 @@ namespace FrameAnnotations
 		{
 			func(shader, pass, renderFlags);
 
-			if (globals::state->AnnotateDraws()) {
-				globals::state->EndPerfEvent();
+			if (globals::state->drawAnnotationsActive) {
+				globals::state->EndDrawEvent();
 			}
 		}
 
@@ -67,12 +91,14 @@ namespace FrameAnnotations
 	{
 		static void thunk(void* imageSpaceShader, RE::BSTriShape* shape, RE::ImageSpaceEffectParam* param)
 		{
-			std::string eventName = BuildEventName(EffectType) + " Draw";
-			globals::state->BeginPerfEvent(eventName);
+			const bool annotate = globals::state->frameAnnotations;
+			if (annotate)
+				globals::state->BeginPerfEvent("{} Draw", BuildEventName(EffectType));
 
 			func(imageSpaceShader, shape, param);
 
-			globals::state->EndPerfEvent();
+			if (annotate)
+				globals::state->EndPerfEvent();
 		}
 
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -83,12 +109,14 @@ namespace FrameAnnotations
 	{
 		static void thunk(void* imageSpaceShader, uint32_t a1, uint32_t a2, uint32_t a3)
 		{
-			std::string eventName = BuildEventName(EffectType) + " Dispatch";
-			globals::state->BeginPerfEvent(eventName);
+			const bool annotate = globals::state->frameAnnotations;
+			if (annotate)
+				globals::state->BeginPerfEvent("{} Dispatch", BuildEventName(EffectType));
 
 			func(imageSpaceShader, a1, a2, a3);
 
-			globals::state->EndPerfEvent();
+			if (annotate)
+				globals::state->EndPerfEvent();
 		}
 
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -100,8 +128,8 @@ namespace FrameAnnotations
 		{
 			const bool annotate = globals::state->AnnotateDraws();
 			if (annotate) {
-				globals::state->BeginPerfEvent(std::format("BSShaderAccumulator::FinishAccumulatingDispatch [{}] <{}>",
-					static_cast<uint32_t>(shaderAccumulator->GetRuntimeData().renderMode), renderFlags));
+				globals::state->BeginPerfEvent("BSShaderAccumulator::FinishAccumulatingDispatch [{}] <{}>",
+					static_cast<uint32_t>(shaderAccumulator->GetRuntimeData().renderMode), renderFlags);
 			}
 
 			func(shaderAccumulator, renderFlags);
@@ -118,11 +146,14 @@ namespace FrameAnnotations
 	{
 		static void thunk(RE::NiAVObject* camera, int a2, bool a3, bool a4, bool a5)
 		{
-			globals::state->BeginPerfEvent(std::format("Cubemap {}", camera->name.c_str()));
+			const bool annotate = globals::state->frameAnnotations;
+			if (annotate)
+				globals::state->BeginPerfEvent("Cubemap {}", camera->name.c_str());
 
 			func(camera, a2, a3, a4, a5);
 
-			globals::state->EndPerfEvent();
+			if (annotate)
+				globals::state->EndPerfEvent();
 		}
 
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -132,11 +163,14 @@ namespace FrameAnnotations
 	{
 		static void thunk(RE::BSShadowLight* light, void* a2)
 		{
-			globals::state->BeginPerfEvent("Directional Light Shadowmaps");
+			const bool annotate = globals::state->frameAnnotations;
+			if (annotate)
+				globals::state->BeginPerfEvent("Directional Light Shadowmaps");
 
 			func(light, a2);
 
-			globals::state->EndPerfEvent();
+			if (annotate)
+				globals::state->EndPerfEvent();
 		}
 
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -146,11 +180,14 @@ namespace FrameAnnotations
 	{
 		static void thunk(RE::BSShadowLight* light, void* a2)
 		{
-			globals::state->BeginPerfEvent("Spot Light Shadowmaps");
+			const bool annotate = globals::state->frameAnnotations;
+			if (annotate)
+				globals::state->BeginPerfEvent("Spot Light Shadowmaps");
 
 			func(light, a2);
 
-			globals::state->EndPerfEvent();
+			if (annotate)
+				globals::state->EndPerfEvent();
 		}
 
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -160,11 +197,14 @@ namespace FrameAnnotations
 	{
 		static void thunk(RE::BSShadowLight* light, void* a2)
 		{
-			globals::state->BeginPerfEvent("Omnidirectional Light Shadowmaps");
+			const bool annotate = globals::state->frameAnnotations;
+			if (annotate)
+				globals::state->BeginPerfEvent("Omnidirectional Light Shadowmaps");
 
 			func(light, a2);
 
-			globals::state->EndPerfEvent();
+			if (annotate)
+				globals::state->EndPerfEvent();
 		}
 
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -178,8 +218,8 @@ namespace FrameAnnotations
 		{
 			const bool annotate = globals::state->AnnotateDraws();
 			if (annotate) {
-				globals::state->BeginPerfEvent(std::format("BSBatchRenderer::RenderBatches ({:X})[{}] <{}>", *currentPass, *bucketIndex,
-					renderFlags));
+				globals::state->BeginPerfEvent("BSBatchRenderer::RenderBatches ({:X})[{}] <{}>", *currentPass, *bucketIndex,
+					renderFlags);
 			}
 
 			const bool result = func(renderer, currentPass, bucketIndex, passIndexList, renderFlags);
@@ -219,6 +259,39 @@ namespace FrameAnnotations
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
+	struct VR_RenderDepth_DownscaleDepthBuffer
+	{
+		static void thunk(RE::BSSceneGraph* a1)
+		{
+			globals::state->BeginPerfEvent("DownscaleDepthBuffer");
+			func(a1);
+			globals::state->EndPerfEvent();
+		};
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	struct VR_RenderDepth_BSOBBOcclusionTestingShader
+	{
+		static void thunk(RE::BSImagespaceShader* a_this, RE::ImageSpaceEffectParam* a_param)
+		{
+			globals::state->BeginPerfEvent("BSOBBOcclusionTestingShader");
+			func(a_this, a_param);
+			globals::state->EndPerfEvent();
+		};
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	struct VR_UpscaleDepthBuffer
+	{
+		static void thunk(RE::ImageSpaceManager* a_this, unsigned int a2, RE::RENDER_TARGET a_target, RE::RENDER_TARGET a_target2, __int64 a5, bool a6)
+		{
+			globals::state->BeginPerfEvent("UpscaleDepthBuffer");
+			func(a_this, a2, a_target, a_target2, a5, a6);
+			globals::state->EndPerfEvent();
+		};
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
 	struct Main_RenderWorld
 	{
 		static void thunk(bool a1)
@@ -249,11 +322,8 @@ namespace FrameAnnotations
 	{
 		static void thunk()
 		{
-			globals::state->BeginPerfEvent("Water Effects");
-
+			CS_GPU_PASS("Water::RenderWaterEffects");
 			func();
-
-			globals::state->EndPerfEvent();
 		};
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -262,6 +332,7 @@ namespace FrameAnnotations
 	{
 		static void thunk(void* a1, bool a2, bool a3)
 		{
+			globals::state->RefreshDrawAnnotations();
 			globals::state->BeginPerfEvent("Player View");
 
 			func(a1, a2, a3);
@@ -275,11 +346,8 @@ namespace FrameAnnotations
 	{
 		static void thunk(void* accumulator, uint32_t renderFlags)
 		{
-			globals::state->BeginPerfEvent("Effects");
-
+			CS_GPU_PASS("Effects");
 			func(accumulator, renderFlags);
-
-			globals::state->EndPerfEvent();
 		};
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
@@ -290,8 +358,8 @@ namespace FrameAnnotations
 		{
 			const bool annotate = globals::state->AnnotateDraws();
 			if (annotate) {
-				globals::state->BeginPerfEvent(std::format("BSShaderAccumulator::RenderBatches ({:X}:{:X})[{}] <{}>", firstPass, lastPass, groupIndex,
-					renderFlags));
+				globals::state->BeginPerfEvent("BSShaderAccumulator::RenderBatches ({:X}:{:X})[{}] <{}>", firstPass, lastPass, groupIndex,
+					renderFlags);
 			}
 
 			func(shaderAccumulator, firstPass, lastPass, renderFlags, groupIndex);
@@ -309,7 +377,7 @@ namespace FrameAnnotations
 		{
 			const bool annotate = globals::state->AnnotateDraws();
 			if (annotate) {
-				globals::state->BeginPerfEvent(std::format("BSShaderAccumulator::RenderPersistentPassList <{}>", renderFlags));
+				globals::state->BeginPerfEvent("BSShaderAccumulator::RenderPersistentPassList <{}>", renderFlags);
 			}
 
 			func(passList, renderFlags);
@@ -336,6 +404,8 @@ namespace FrameAnnotations
 
 	void OnPostPostLoad()
 	{
+		stl::detour_thunk<BSShaderAccumulator_RenderEffects>(REL::RelocationID(99940, 106585));
+
 		if (!globals::state->frameAnnotations)
 			return;
 
@@ -924,10 +994,81 @@ namespace FrameAnnotations
 			RE::VTABLE_BSImagespaceShaderISUnderwaterMask[0]);
 		stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISWaterFlow>>(
 			RE::VTABLE_BSImagespaceShaderWaterFlow[0]);
+		// VR-only shaders
+		if (globals::game::isVR) {
+			stl::write_vfunc<0x1, BSImagespaceShader_Render<RE::ImageSpaceManager::ISCopyDepthBuffer>>(
+				RE::VTABLE_BSImagespaceShaderCopyDepthBuffer[3]);
+			stl::write_vfunc<0x1, BSImagespaceShader_Render<RE::ImageSpaceManager::ISCopyDepthBuffer_DR>>(
+				RE::VTABLE_BSImagespaceShaderCopyDepthBuffer_DR[3]);
+			stl::write_vfunc<0x1, BSImagespaceShader_Render<RE::ImageSpaceManager::ISCopyDepthBufferTargetSize>>(
+				RE::VTABLE_BSImagespaceShaderDepthBuffer4xDownscale[3]);
+			stl::write_vfunc<0x1, BSImagespaceShader_Render<RE::ImageSpaceManager::ISDownsampleHierarchicalDepthBufferCS>>(
+				RE::VTABLE_BSImagespaceShaderISDownsampleHierarchicalDepthBufferCS[3]);
+			stl::write_vfunc<0x1, BSImagespaceShader_Render<RE::ImageSpaceManager::ISDiffScaleDownsampleDepthBufferCS>>(
+				RE::VTABLE_BSImagespaceShaderISDiffScaleDownsampleDepthBufferCS[3]);
+			stl::write_vfunc<0x1, BSImagespaceShader_Render<RE::ImageSpaceManager::ISFullScreenVR>>(
+				RE::VTABLE_BSImagespaceShaderISFullScreenVR[3]);
+			stl::write_vfunc<0x1, BSImagespaceShader_Render<RE::ImageSpaceManager::ISTransformLvl7PreTest>>(
+				RE::VTABLE_BSImagespaceShaderTransformLvl7PreTest[3]);
+			stl::write_vfunc<0x1, BSImagespaceShader_Render<RE::ImageSpaceManager::ISLvl6PreTest>>(
+				RE::VTABLE_BSImagespaceShaderLvl6PreTest[3]);
+			stl::write_vfunc<0x1, BSImagespaceShader_Render<RE::ImageSpaceManager::ISLvl5PreTest>>(
+				RE::VTABLE_BSImagespaceShaderLvl5PreTest[3]);
+			stl::write_vfunc<0x1, BSImagespaceShader_Render<RE::ImageSpaceManager::ISLvl4PreTest>>(
+				RE::VTABLE_BSImagespaceShaderLvl4PreTest[3]);
+			stl::write_vfunc<0x1, BSImagespaceShader_Render<RE::ImageSpaceManager::ISLvl3PreTest>>(
+				RE::VTABLE_BSImagespaceShaderLvl3PreTest[3]);
+			stl::write_vfunc<0x1, BSImagespaceShader_Render<RE::ImageSpaceManager::ISLvl2PreTest>>(
+				RE::VTABLE_BSImagespaceShaderLvl2PreTest[3]);
+			stl::write_vfunc<0x1, BSImagespaceShader_Render<RE::ImageSpaceManager::ISLvl1PreTest>>(
+				RE::VTABLE_BSImagespaceShaderLvl1PreTest[3]);
+			stl::write_vfunc<0x1, BSImagespaceShader_Render<RE::ImageSpaceManager::ISLvl0PreTest>>(
+				RE::VTABLE_BSImagespaceShaderLvl0PreTest[3]);
+			stl::write_vfunc<0x1, BSImagespaceShader_Render<RE::ImageSpaceManager::ISSetupPreTest>>(
+				RE::VTABLE_BSImagespaceShaderSetupPreTest[3]);
+
+			stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISCopyDepthBuffer>>(
+				RE::VTABLE_BSImagespaceShaderCopyDepthBuffer[0]);
+			stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISCopyDepthBuffer_DR>>(
+				RE::VTABLE_BSImagespaceShaderCopyDepthBuffer_DR[0]);
+			stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISCopyDepthBufferTargetSize>>(
+				RE::VTABLE_BSImagespaceShaderDepthBuffer4xDownscale[0]);
+			stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISDownsampleHierarchicalDepthBufferCS>>(
+				RE::VTABLE_BSImagespaceShaderISDownsampleHierarchicalDepthBufferCS[0]);
+			stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISDiffScaleDownsampleDepthBufferCS>>(
+				RE::VTABLE_BSImagespaceShaderISDiffScaleDownsampleDepthBufferCS[0]);
+			stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISFullScreenVR>>(
+				RE::VTABLE_BSImagespaceShaderISFullScreenVR[0]);
+			stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISTransformLvl7PreTest>>(
+				RE::VTABLE_BSImagespaceShaderTransformLvl7PreTest[0]);
+			stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISLvl6PreTest>>(
+				RE::VTABLE_BSImagespaceShaderLvl6PreTest[0]);
+			stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISLvl5PreTest>>(
+				RE::VTABLE_BSImagespaceShaderLvl5PreTest[0]);
+			stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISLvl4PreTest>>(
+				RE::VTABLE_BSImagespaceShaderLvl4PreTest[0]);
+			stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISLvl3PreTest>>(
+				RE::VTABLE_BSImagespaceShaderLvl3PreTest[0]);
+			stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISLvl2PreTest>>(
+				RE::VTABLE_BSImagespaceShaderLvl2PreTest[0]);
+			stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISLvl1PreTest>>(
+				RE::VTABLE_BSImagespaceShaderLvl1PreTest[0]);
+			stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISLvl0PreTest>>(
+				RE::VTABLE_BSImagespaceShaderLvl0PreTest[0]);
+			stl::write_vfunc<0xC, BSImagespaceShader_Dispatch<RE::ImageSpaceManager::ISSetupPreTest>>(
+				RE::VTABLE_BSImagespaceShaderSetupPreTest[0]);
+			stl::write_thunk_call<VR_RenderDepth_DownscaleDepthBuffer>(REL::RelocationID(100421, 107139).address() + REL::Relocate(0x37f, 0));
+			stl::write_thunk_call<VR_RenderDepth_BSOBBOcclusionTestingShader>(REL::RelocationID(100421, 107139).address() + REL::Relocate(0x3b1, 0));
+			stl::write_thunk_call<VR_UpscaleDepthBuffer>(REL::Offset(0x13246AE).address());
+		}
+
 		stl::write_vfunc<0x2A, BSShaderAccumulator_FinishAccumulatingDispatch>(
 			RE::VTABLE_BSShaderAccumulator[0]);
 
-		stl::write_vfunc<0x35, BSCubeMapCamera_RenderCubemap>(RE::VTABLE_BSCubeMapCamera[0]);
+		if (globals::game::isVR)
+			stl::write_vfunc<0x36, BSCubeMapCamera_RenderCubemap>(RE::VTABLE_BSCubeMapCamera[0]);
+		else
+			stl::write_vfunc<0x35, BSCubeMapCamera_RenderCubemap>(RE::VTABLE_BSCubeMapCamera[0]);
 
 		stl::write_vfunc<0xA, BSShadowDirectionalLight_RenderShadowmaps>(
 			RE::VTABLE_BSShadowDirectionalLight[0]);
@@ -944,7 +1085,6 @@ namespace FrameAnnotations
 		stl::detour_thunk<Main_RenderWaterEffects>(REL::RelocationID(35561, 36560));
 		stl::detour_thunk<BSShaderAccumulator_RenderBatches>(REL::RelocationID(99963, 106609));
 		stl::detour_thunk<BSShaderAccumulator_RenderPersistentPassList>(REL::RelocationID(100840, 107630));
-		stl::detour_thunk<BSShaderAccumulator_RenderEffects>(REL::RelocationID(99940, 106585));
 	}
 
 	void OnDataLoaded()
@@ -955,11 +1095,11 @@ namespace FrameAnnotations
 		auto renderer = globals::game::renderer;
 
 		for (size_t renderTargetIndex = 0;
-			renderTargetIndex < RE::RENDER_TARGETS::kTOTAL; ++renderTargetIndex) {
+			renderTargetIndex < static_cast<size_t>(Util::GetRenderTargetCount()); ++renderTargetIndex) {
 			const auto renderTargetName = magic_enum::enum_name(
 				static_cast<RE::RENDER_TARGETS::RENDER_TARGET>(renderTargetIndex));
-			if (auto texture = REX::W32::AsReal(renderer->GetRuntimeData().renderTargets[renderTargetIndex].texture)) {
-				texture->SetPrivateData(WKPDID_D3DDebugObjectName,
+			if (auto texture = renderer->GetRuntimeData().renderTargets[renderTargetIndex].texture) {
+				texture->SetPrivateData(*Util::AsW32(&WKPDID_D3DDebugObjectName),
 					static_cast<UINT>(renderTargetName.size()), renderTargetName.data());
 			}
 		}
@@ -969,20 +1109,20 @@ namespace FrameAnnotations
 			++renderTargetIndex) {
 			const auto renderTargetName = magic_enum::enum_name(
 				static_cast<RE::RENDER_TARGETS_CUBEMAP::RENDER_TARGET_CUBEMAP>(renderTargetIndex));
-			if (auto texture = REX::W32::AsReal(renderer->GetRendererData().cubemapRenderTargets[renderTargetIndex].texture)) {
-				texture->SetPrivateData(WKPDID_D3DDebugObjectName,
+			if (auto texture = renderer->GetRendererData().cubemapRenderTargets[renderTargetIndex].texture) {
+				texture->SetPrivateData(*Util::AsW32(&WKPDID_D3DDebugObjectName),
 					static_cast<UINT>(renderTargetName.size()), renderTargetName.data());
 			}
 		}
 
 		for (size_t renderTargetIndex = 0;
-			renderTargetIndex < RE::RENDER_TARGETS_DEPTHSTENCIL::kTOTAL;
+			renderTargetIndex < static_cast<size_t>(Util::GetDepthStencilCount());
 			++renderTargetIndex) {
 			const auto renderTargetName = magic_enum::enum_name(
 				static_cast<RE::RENDER_TARGETS_DEPTHSTENCIL::RENDER_TARGET_DEPTHSTENCIL>(
 					renderTargetIndex));
-			if (auto texture = REX::W32::AsReal(renderer->GetDepthStencilData().depthStencils[renderTargetIndex].texture)) {
-				texture->SetPrivateData(WKPDID_D3DDebugObjectName,
+			if (auto texture = renderer->GetDepthStencilData().depthStencils[renderTargetIndex].texture) {
+				texture->SetPrivateData(*Util::AsW32(&WKPDID_D3DDebugObjectName),
 					static_cast<UINT>(renderTargetName.size()), renderTargetName.data());
 			}
 		}

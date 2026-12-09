@@ -1,8 +1,9 @@
 #include "HiZPyramid.h"
 
 #include "Features/TerrainBlending.h"
-#include "Profiler.h"
+#include "GpuPass.h"
 #include "State.h"
+#include "Utils/RenderExtent.h"
 
 void HiZPyramid::SetupResources()
 {
@@ -37,7 +38,7 @@ ID3D11ShaderResourceView* HiZPyramid::GetSourceDepthSRV()
 		return terrainBlending.prepassSRVBackup;
 
 	if (auto* renderer = globals::game::renderer)
-		return REX::W32::AsReal(renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY].depthSRV);
+		return Util::AsReal(renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY].depthSRV);
 
 	return nullptr;
 }
@@ -53,7 +54,7 @@ ID3D11ShaderResourceView* HiZPyramid::GetLiveDepthSRV()
 	if (!renderer)
 		return nullptr;
 
-	return REX::W32::AsReal(renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].depthSRV);
+	return Util::AsReal(renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].depthSRV);
 }
 
 bool HiZPyramid::CreateTexture(ID3D11Device* device, uint32_t dstW, uint32_t dstH, uint32_t outputMipCount)
@@ -121,7 +122,7 @@ bool HiZPyramid::Build(ID3D11Device* device, ID3D11DeviceContext* ctx, bool forc
 	if (!paramsCB || !globals::game::renderer)
 		return false;
 
-	const float2 screenSize{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight };
+	const float2 screenSize = globals::state->screenSize;
 	// Depth uses the scaled viewport even while dynamic resolution is locked.
 	const auto renderSize = Util::ConvertToDynamic(screenSize, true);
 
@@ -163,7 +164,7 @@ bool HiZPyramid::Build(ID3D11Device* device, ID3D11DeviceContext* ctx, bool forc
 			Util::CompileShader(L"Data\\Shaders\\Common\\HiZ\\GrassHiZCS.hlsl", {}, "cs_5_0")));
 		if (!baseCS) {
 			baseCSFailed = true;
-			logger::error("[HiZ Pyramid] HiZ CS load failed — occlusion culling disabled");
+			logger::error("[HiZ Pyramid] HiZ CS load failed ; occlusion culling disabled");
 			return false;
 		}
 	}
@@ -173,7 +174,7 @@ bool HiZPyramid::Build(ID3D11Device* device, ID3D11DeviceContext* ctx, bool forc
 			Util::CompileShader(L"Data\\Shaders\\Common\\HiZ\\SPD.hlsl", {}, "cs_5_0")));
 		if (!spdCS) {
 			spdCSFailed = true;
-			logger::error("[HiZ Pyramid] SPD load failed — large instances will not be occlusion culled");
+			logger::error("[HiZ Pyramid] SPD load failed ; large instances will not be occlusion culled");
 		}
 	}
 
@@ -183,40 +184,40 @@ bool HiZPyramid::Build(ID3D11Device* device, ID3D11DeviceContext* ctx, bool forc
 	ID3D11ShaderResourceView* nullSRV = nullptr;
 	ctx->CSSetUnorderedAccessViews(0, kOutputMipCount, nullUAVs, nullptr);
 
-	globals::profiler->BeginPass("HiZPyramid::Base");
-	// Detach kMAIN's DSV before sampling its depth.
-	ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-	ID3D11DepthStencilView* dsv = nullptr;
-	if (usingLiveDepth) {
-		ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
-		ctx->OMSetRenderTargets(0, nullptr, nullptr);
-	}
-
-	ID3D11Buffer* cb = paramsCB->CB();
-	ID3D11UnorderedAccessView* baseUAV = texture->uav.get();
-	ctx->CSSetShader(baseCS.get(), nullptr, 0);
-	ctx->CSSetConstantBuffers(0, 1, &cb);
-	ctx->CSSetShaderResources(0, 1, &srcSRV);
-	ctx->CSSetUnorderedAccessViews(0, 1, &baseUAV, nullptr);
-	ctx->Dispatch((padW + 7) / 8, (padH + 7) / 8, 1);
-	ctx->CSSetUnorderedAccessViews(0, 1, nullUAVs, nullptr);
-	ctx->CSSetShaderResources(0, 1, &nullSRV);
-
-	if (usingLiveDepth) {
-		ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
-		for (auto* rtv : rtvs) {
-			if (rtv)
-				rtv->Release();
+	{
+		CS_GPU_PASS("HiZPyramid::Base");
+		// Detach kMAIN's DSV before sampling its depth.
+		ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+		ID3D11DepthStencilView* dsv = nullptr;
+		if (usingLiveDepth) {
+			ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+			ctx->OMSetRenderTargets(0, nullptr, nullptr);
 		}
-		if (dsv)
-			dsv->Release();
-	}
 
-	globals::profiler->EndPass();
+		ID3D11Buffer* cb = paramsCB->CB();
+		ID3D11UnorderedAccessView* baseUAV = texture->uav.get();
+		ctx->CSSetShader(baseCS.get(), nullptr, 0);
+		ctx->CSSetConstantBuffers(0, 1, &cb);
+		ctx->CSSetShaderResources(0, 1, &srcSRV);
+		ctx->CSSetUnorderedAccessViews(0, 1, &baseUAV, nullptr);
+		ctx->Dispatch((padW + 7) / 8, (padH + 7) / 8, 1);
+		ctx->CSSetUnorderedAccessViews(0, 1, nullUAVs, nullptr);
+		ctx->CSSetShaderResources(0, 1, &nullSRV);
+
+		if (usingLiveDepth) {
+			ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
+			for (auto* rtv : rtvs) {
+				if (rtv)
+					rtv->Release();
+			}
+			if (dsv)
+				dsv->Release();
+		}
+	}
 
 	// Each group reduces one 64x64 base tile in shared memory.
 	if (spdCS) {
-		globals::profiler->BeginPass("HiZPyramid::Mips");
+		CS_GPU_PASS("HiZPyramid::Mips");
 
 		const uint32_t groupsX = padW / kTileSize;
 		const uint32_t groupsY = padH / kTileSize;
@@ -236,7 +237,6 @@ bool HiZPyramid::Build(ID3D11Device* device, ID3D11DeviceContext* ctx, bool forc
 
 		ctx->CSSetUnorderedAccessViews(0, kOutputMipCount, nullUAVs, nullptr);
 		ctx->CSSetShaderResources(0, 1, &nullSRV);
-		globals::profiler->EndPass();
 	}
 
 	valid = true;

@@ -1,5 +1,7 @@
 #include "Format.h"
+#include "BuildInfo.h"
 #include "Globals.h"
+#include "MathUtils.h"
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -259,12 +261,11 @@ namespace Util
 		return totalFrameTime - measuredSum;
 	}
 
-	bool IEquals(std::string_view a, std::string_view b)
+	std::string GetShaderDefinesSuffix(const std::string& definesStr)
 	{
-		return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(),
-										   [](char ca, char cb) {
-											   return std::tolower(static_cast<unsigned char>(ca)) == std::tolower(static_cast<unsigned char>(cb));
-										   });
+		if (definesStr.empty())
+			return {};
+		return std::format("_{:08X}", Util::Fnv1a32(definesStr));
 	}
 
 	std::string ToLower(std::string text)
@@ -330,18 +331,6 @@ namespace Util
 			}
 		}
 		return folded;
-	}
-
-	std::string GetShaderDefinesSuffix(const std::string& definesStr)
-	{
-		if (definesStr.empty())
-			return {};
-		uint32_t h = 2166136261u;  // FNV-1a 32-bit offset basis
-		for (unsigned char c : definesStr) {
-			h ^= c;
-			h *= 16777619u;  // FNV prime
-		}
-		return std::format("_{:08X}", h);
 	}
 
 	std::string PrettifyIdentifier(std::string_view id)

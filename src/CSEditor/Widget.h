@@ -17,8 +17,7 @@
 
 namespace WidgetUI
 {
-	// Search bar / dropdown
-	constexpr float kSearchBarWidth = 200.0f;
+	// Search popup
 	constexpr float kSearchDropdownWidth = 300.0f;
 	constexpr size_t kSearchDropdownMaxResults = 5;
 
@@ -28,19 +27,12 @@ namespace WidgetUI
 	constexpr ImVec4 kHighlightFrameBg = ImVec4(0.3f, 0.6f, 1.0f, 1.0f);
 	constexpr ImVec4 kHighlightFrameBgHovered = ImVec4(0.4f, 0.7f, 1.0f, 1.0f);
 
-	// Transparent icon button styling
-	constexpr ImVec4 kIconButtonTransparent = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-	constexpr float kIconButtonHoverAlpha = 0.25f;
-
 	// Title-bar action chips: how much a filled text action brightens on hover
 	constexpr float kTextActionHoverBoost = 0.2f;
 
 	// Category section header text (light teal-blue)
 	constexpr ImVec4 kCategoryHeaderColor = ImVec4(0.7f, 0.9f, 1.0f, 1.0f);
 
-	// Icon button spacing
-	constexpr float kIconButtonSpacing = 4.0f;
-	constexpr float kIconButtonSizeRatio = 0.85f;
 }
 
 class Widget
@@ -176,9 +168,8 @@ public:
 	 * @brief Call instead of SetupWidgetWindowDefaults + ImGui::Begin. Tracks per-type window size.
 	 *
 	 * Action-button flags are consumed by the floating custom header (via drawExtras) when they
-	 * fit beside the title; otherwise DrawWidgetHeader falls back to an inline row. Docked windows
-	 * skip the custom header and place actions in the native title bar from DrawWidgetHeader.
-	 * When searchId is set, the search field is drawn in the title bar between the title and actions.
+	 * fit beside the title; otherwise DrawWidgetHeader falls back to an inline row, as in docked windows.
+	 * When searchId is set, a trailing search icon opens the settings search popup.
 	 */
 	bool BeginWidgetWindow(bool showApply = true, bool showSaveLoadRevert = false, bool showForceWeather = false, RE::TESWeather* weather = nullptr, const char* searchId = nullptr);
 
@@ -195,14 +186,7 @@ public:
 	 * @brief Opens the window being drawn (the main one outside drawing), or closes every window.
 	 * @param state True to open, false to close.
 	 */
-	void SetOpen(bool state = true)
-	{
-		if (state)
-			View().open = true;
-		else
-			for (auto& view : views)
-				view.open = false;
-	}
+	void SetOpen(bool state = true);
 
 	/** @brief Opens one more window on this widget, cascaded from the one being drawn; all windows share the edited settings. */
 	void OpenAnotherView();
@@ -213,11 +197,13 @@ public:
 	/** @brief Draws every open window of this widget, then drops the extra ones that were closed. */
 	void DrawViews();
 
-	/** @brief Title with unique ImGui ID ("EditorID###FormID") of the window being drawn, else the first open one; dotted while unsaved, numbered for extra windows. */
+	/** @brief Title with unique ImGui ID ("EditorID###FormID") of the window being drawn, else the last focused open one; dotted while unsaved, numbered for extra windows. */
 	std::string GetWindowTitle() const
 	{
 		const char* unsavedMark = HasUnsavedChanges() ? "\xE2\x80\xA2 " : "";
-		const auto openView = std::ranges::find_if(views, &WidgetView::open);
+		auto openView = std::ranges::find_if(views, [this](const WidgetView& view) { return view.open && view.id == focusedViewId; });
+		if (openView == views.end())
+			openView = std::ranges::find_if(views, &WidgetView::open);
 		const int viewId = currentView ? currentView->id : (openView != views.end() ? openView->id : 0);
 		if (viewId == 0)
 			return std::format("{}{}###{}", unsavedMark, GetEditorID(), GetFormID());
@@ -232,6 +218,24 @@ public:
 	 * @param showNotification If true, display a notification on successful load.
 	 */
 	void Load(bool showNotification = true);
+	/** @brief Applies a parsed document, optionally updating the saved baseline, and reports typed-load rejection. */
+	bool ApplySavedDocument(const json& document, bool updateSavedBaseline = true);
+
+	/** @brief Record values available from the toolbar. */
+	enum class SettingsSource
+	{
+		Game,
+		Preset,
+		Saved
+	};
+	/** @brief Whether the selected restore action is available for this record. */
+	bool HasSettingsSource(SettingsSource source) const;
+	/** @brief Restores this record from one source without writing any files. */
+	void RestoreSettings(SettingsSource source);
+	/** @brief Refreshes the editor dirty-record index. */
+	void TrackEdits();
+	/** @brief Commits the saved comparison baseline after a successful file write. */
+	virtual void CommitSavedSettings() {}
 
 	/** @brief Returns true if a saved JSON file exists on disk for this widget. */
 	bool HasSavedFile() const;
@@ -259,8 +263,10 @@ public:
 	/** @brief Apply the current widget settings to the live game form. Must be implemented by subclasses. */
 	virtual void ApplyChanges() = 0;
 
-	/** @brief Revert widget settings to the last loaded state. Default implementation calls LoadSettings. */
+	/** @brief Restore original game values; editable widgets override the loading fallback. */
 	virtual void RevertChanges() { LoadSettings(); }
+	/** @brief Whether reverting would change the edited record. */
+	virtual bool CanRevertChanges() const { return false; }
 
 	/** @brief Returns true if the widget has unsaved modifications relative to its saved file. */
 	virtual bool HasUnsavedChanges() const { return false; }
@@ -284,24 +290,24 @@ public:
 	virtual bool RequiresManualApply() const { return false; }
 
 	/**
-	 * @brief Draw action buttons inside the native title bar (docked windows) or the floating
-	 *        custom header row (when called from BeginWithCustomHeader's drawExtras).
+	 * @brief Draw actions in the floating custom header or an inline row for docked and narrow windows.
 	 *
 	 * Returns false when there is no host row or the row is too narrow; the caller should then
-	 * draw the actions inline beside the search bar.
+	 * draw the actions inline.
 	 * @param customHeaderRow True when drawing inside BeginWithCustomHeader's drawExtras callback.
-	 * @param searchId When non-null, draws the search field centred between the title and actions.
+	 * @param searchId When non-null, adds a trailing settings search icon.
 	 */
 	bool DrawTitleBarActions(bool showApply, bool showSaveLoadRevert, bool showForceWeather, RE::TESWeather* weather, bool customHeaderRow = false, const char* searchId = nullptr);
 
 	/**
-	 * @brief Draw the common widget header with search bar and action buttons.
+	 * @brief Draw the common widget header with action buttons and settings search.
 	 *
-	 * Action buttons and search are placed in the title/custom header when BeginWidgetWindow
-	 * already drew them, or in the native title bar when docked; otherwise they sit inline.
+	 * Action buttons and search use the custom header when they fit; otherwise they sit inline.
 	 * Flags must match the values passed to BeginWidgetWindow.
 	 */
 	void DrawWidgetHeader(const char* searchId, bool showApply = true, bool showSaveLoadRevert = false, bool showForceWeather = false, RE::TESWeather* weather = nullptr);
+	/** @brief Opens the widget's tab strip with its trailing new-window action. */
+	bool BeginSettingsTabBar(const char* id);
 
 	int deleteConfirmationFrame = -1;
 
@@ -325,14 +331,11 @@ public:
 		/// Where an extra window first appears, cascaded from the window that opened it.
 		std::optional<ImVec2> spawnPos;
 		bool customHeaderActionsDrawn = false;
-		bool titleBarSearchDrawn = false;
-
 		std::string searchBuffer;
-		// Cached dropdown position from DrawWidgetHeader so DrawSearchDropdown() can anchor below the search bar.
+		// The search popup opens below the trailing search icon.
 		ImVec2 searchDropdownAnchor{ 0.0f, 0.0f };
-		ImVec2 searchInputMin{ 0.0f, 0.0f };
-		ImVec2 searchInputMax{ 0.0f, 0.0f };
-		bool dropdownVisible = false;
+		bool requestSearch = false;
+		bool searchPopupOpen = false;
 
 		// Navigation / highlight state shared by the search dropdown.
 		std::vector<SearchResult> searchResults;
@@ -509,6 +512,10 @@ public:
 	json js = json();
 
 protected:
+	bool preserveSavedBaseline = false;
+	/** @brief Marks a rejected typed load so its transaction can restore prior values. */
+	void MarkLoadFailed() { lastLoadSucceeded = false; }
+	bool lastLoadSucceeded = true;
 	mutable std::string cachedEditorID;
 	mutable std::string cachedSaveKey;
 	mutable bool isFallbackEditorID = false;
@@ -525,8 +532,6 @@ protected:
 	int focusedViewId = 0;
 
 	void ClearSearchState(bool clearBuffer);
-	/** @brief The settings search input at the cursor; Ctrl+F focuses it and starts a fresh search. */
-	void DrawSearchInput(const char* searchId, float width);
 	virtual void NavigateToSearchResult(const SearchResult& result);
 };
 
@@ -546,13 +551,16 @@ public:
 	{
 		settings = vanillaSettings;
 		ApplyChanges();
+		TrackEdits();
 	}
 	bool HasUnsavedChanges() const override { return !(settings == originalSettings); }
+	bool CanRevertChanges() const override { return !(settings == vanillaSettings); }
 	UndoHistory::SnapshotPtr CaptureEdits() const override { return UndoHistory::Capture(settings); }
 	void RestoreEdits(const UndoHistory::Snapshot& snapshot) override
 	{
 		settings = UndoHistory::Get<Settings>(snapshot);
 		ApplyChanges();
+		TrackEdits();
 	}
 
 protected:
@@ -572,11 +580,13 @@ protected:
 			try {
 				readSaved();
 			} catch (const std::exception& e) {
+				MarkLoadFailed();
 				logger::error("{} {}: Failed to load from JSON: {}", GetWidgetTypeName(), GetEditorID(), e.what());
 				settings = vanillaSettings;
 			}
 		}
-		originalSettings = settings;
+		if (!preserveSavedBaseline)
+			originalSettings = settings;
 		ApplyChanges();
 	}
 
@@ -598,13 +608,13 @@ protected:
 			it->get_to(field);
 	}
 
-	/** @brief Stores settings in js through their JSON serializers and records them as saved. */
+	/** @brief Serializes settings without changing the saved state until the write succeeds. */
 	void SaveSettingsToJson()
 	{
 		js = settings;
-		originalSettings = settings;
 	}
 
+	void CommitSavedSettings() override { originalSettings = settings; }
 	Settings settings;
 	/// The last loaded or saved state.
 	Settings originalSettings;

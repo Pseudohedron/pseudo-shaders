@@ -39,12 +39,25 @@ namespace Math
 		return turned - TAU * floor(turned * (1.0f / TAU));
 	}
 
+	float GetFinalDepth(float a_depth, float a_nearPlane, float a_farPlane)
+	{
+		return (2.0f * a_nearPlane * a_farPlane) / ((a_farPlane + a_nearPlane) - (a_depth * 2.0f - 1.0f) * (a_farPlane - a_nearPlane));
+	}
+
+	// pow() NaNs on a negative base; use when base is non-negative by construction
+	// except for FP rounding noise.
+	float SafePow(float base, float exponent)
+	{
+		return pow(abs(base), exponent);
+	}
+
 	/** @brief The pixel's slot in its 2x2 quad, 0 or 1 per axis. @param pixelPos SV_Position.xy. */
 	float2 QuadPixel(float2 pixelPos)
 	{
 		return float2(uint2(pixelPos) & 1u);
 	}
 
+	// Shared quad corners keep hashed offsets out of implicit texture gradients.
 	/**
 	 * @brief Value of the quad's top-left pixel, read through fine derivatives (SM5 has no QuadReadLaneAt).
 	 * Exact for integer-valued input, so every pixel of the quad gets the same bits. Needs uniform control flow.

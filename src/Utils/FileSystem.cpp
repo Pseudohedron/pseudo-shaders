@@ -1,10 +1,14 @@
 #include "FileSystem.h"
+#include "ImGuiLayout.h"
 #include <Windows.h>
 #include <cmath>
 #include <commdlg.h>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <limits>
 #include <psapi.h>
+#include <stdexcept>
 
 namespace Util
 {
@@ -107,6 +111,21 @@ namespace Util
 			return GetCommunityShaderPath() / "SettingsUser.json";
 		}
 
+		std::filesystem::path GetSettingsTestPath()
+		{
+			return GetCommunityShaderPath() / "SettingsTest.json";
+		}
+
+		std::filesystem::path GetSettingsDefaultPath()
+		{
+			return GetCommunityShaderPath() / "SettingsDefault.json";
+		}
+
+		std::filesystem::path GetSettingsThemePath()
+		{
+			return GetCommunityShaderPath() / "SettingsTheme.json";
+		}
+
 		std::filesystem::path GetThemesPath()
 		{
 			return GetCommunityShaderPath() / "Themes";
@@ -117,6 +136,16 @@ namespace Util
 			return GetCommunityShaderPath() / "Translations";
 		}
 
+		std::filesystem::path GetCapturesPath()
+		{
+			return GetCommunityShaderPath() / "Captures";
+		}
+
+		std::filesystem::path GetOverridesPath()
+		{
+			return GetCommunityShaderPath() / "Overrides";
+		}
+
 		std::filesystem::path GetSceneSettingsPath()
 		{
 			return GetCommunityShaderPath() / "SceneSettings";
@@ -125,6 +154,11 @@ namespace Util
 		std::filesystem::path GetUnifiedWaterCachePath()
 		{
 			return GetCommunityShaderPath() / "UnifiedWaterCache";
+		}
+
+		std::filesystem::path GetWindSettingsPath()
+		{
+			return GetCommunityShaderPath() / "WindSettings";
 		}
 
 		std::filesystem::path GetShadersPath()
@@ -213,21 +247,10 @@ namespace Util
 			return roots;
 		}
 
-		std::string ToUtf8(const std::filesystem::path& path)
-		{
-			const auto text = path.u8string();
-			return { reinterpret_cast<const char*>(text.data()), text.size() };
-		}
-
 		std::string ToGenericUtf8(const std::filesystem::path& path)
 		{
 			const auto text = path.generic_u8string();
 			return { reinterpret_cast<const char*>(text.data()), text.size() };
-		}
-
-		std::filesystem::path FromUtf8(std::string_view text)
-		{
-			return std::u8string_view(reinterpret_cast<const char8_t*>(text.data()), text.size());
 		}
 
 		namespace
@@ -323,14 +346,158 @@ namespace Util
 			if (!path) {
 				return {};
 			}
-			*path /= std::format("{}.log", std::string(Plugin::NAME));
+			*path /= std::format("{}.log", Plugin::LOG_NAME);
 			return *path;
+		}
+
+		std::filesystem::path SafeAbsolute(const std::filesystem::path& path)
+		{
+			std::error_code ec;
+			auto result = std::filesystem::absolute(path, ec);
+			if (ec) {
+				logger::warn("Failed to resolve absolute path for '{}': {}", path.string(), ec.message());
+				return path;
+			}
+			return result;
+		}
+
+		bool SafeExists(const std::filesystem::path& path)
+		{
+			std::error_code ec;
+			bool result = std::filesystem::exists(path, ec);
+			if (ec) {
+				logger::warn("Failed to check existence of '{}': {}", path.string(), ec.message());
+				return false;
+			}
+			return result;
+		}
+
+		bool SafeIsDirectory(const std::filesystem::path& path)
+		{
+			std::error_code ec;
+			bool result = std::filesystem::is_directory(path, ec);
+			if (ec) {
+				logger::warn("Failed to check directory status of '{}': {}", path.string(), ec.message());
+				return false;
+			}
+			return result;
+		}
+
+		std::filesystem::path SafeRelative(const std::filesystem::path& path, const std::filesystem::path& base)
+		{
+			std::error_code ec;
+			auto result = std::filesystem::relative(path, base, ec);
+			if (ec) {
+				logger::warn("Failed to resolve '{}' relative to '{}': {}", path.string(), base.string(), ec.message());
+				return path;
+			}
+			return result;
+		}
+
+		std::vector<std::filesystem::path> SafeChildDirectories(const std::filesystem::path& root)
+		{
+			std::vector<std::filesystem::path> children;
+			std::error_code ec;
+			for (auto it = std::filesystem::directory_iterator(root, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+				if (it->is_directory(ec))
+					children.push_back(SafeAbsolute(it->path()));
+			}
+			return children;
+		}
+
+		bool IsPathLexicallyWithinDirectory(const std::filesystem::path& directory, const std::filesystem::path& path)
+		{
+			if (directory.empty() || path.empty())
+				return false;
+			std::error_code ec;
+			const auto absoluteDirectory = std::filesystem::absolute(directory, ec);
+			if (ec)
+				return false;
+
+			const auto absolutePath = std::filesystem::absolute(path, ec);
+			if (ec)
+				return false;
+
+			const auto relative = absolutePath.lexically_normal().lexically_relative(absoluteDirectory.lexically_normal());
+			return !relative.empty() && *relative.begin() != "..";
+		}
+
+		std::string ToUtf8(const std::filesystem::path& path)
+		{
+			if (path.empty())
+				return {};
+			return stl::utf16_to_utf8(path.native()).value_or("<unprintable path>");
+		}
+
+		std::filesystem::path FromUtf8(std::string_view utf8)
+		{
+			if (utf8.empty())
+				return {};
+			return stl::utf8_to_utf16(utf8).value_or(std::wstring{});
 		}
 	}
 
 	// File system utilities implementation
 	namespace FileHelpers
 	{
+		std::vector<char> ReadBoundedBinary(const std::filesystem::path& path, std::uintmax_t maxBytes)
+		{
+			std::ifstream file(path, std::ios::binary | std::ios::ate);
+			const auto size = static_cast<std::streamoff>(file.tellg());
+			if (!file || size <= 0 || static_cast<std::uintmax_t>(size) > maxBytes ||
+				static_cast<std::uintmax_t>(size) > std::numeric_limits<size_t>::max() || size > std::numeric_limits<std::streamsize>::max())
+				throw std::runtime_error("Binary file missing, empty or exceeds size limit: " + PathHelpers::ToUtf8(path));
+			std::vector<char> bytes(static_cast<size_t>(size));
+			file.seekg(0);
+			if (!file.read(bytes.data(), static_cast<std::streamsize>(bytes.size())))
+				throw std::runtime_error("Binary file read failed: " + PathHelpers::ToUtf8(path));
+			return bytes;
+		}
+
+		std::optional<unsigned> PrepareImGuiLayout(const std::filesystem::path& path)
+		{
+			std::error_code error;
+			const bool exists = std::filesystem::exists(path, error);
+			if (error) {
+				logger::warn("Could not inspect ImGui layout '{}': {}", PathHelpers::ToUtf8(path), error.message());
+				return std::nullopt;
+			}
+			if (!exists)
+				return ImGuiLayout::kVersion;
+			const auto resolvedPath = ResolveExistingFile(path);
+			if (resolvedPath.empty()) {
+				logger::warn("Could not resolve ImGui layout '{}'", PathHelpers::ToUtf8(path));
+				return std::nullopt;
+			}
+			std::ifstream file(resolvedPath, std::ios::binary);
+			if (!file.is_open()) {
+				logger::warn("Could not open ImGui layout '{}'", PathHelpers::ToUtf8(resolvedPath));
+				return std::nullopt;
+			}
+			const std::string contents(std::istreambuf_iterator<char>{ file }, std::istreambuf_iterator<char>{});
+			if (file.bad()) {
+				logger::warn("Could not read ImGui layout '{}'", PathHelpers::ToUtf8(resolvedPath));
+				return std::nullopt;
+			}
+			file.close();
+			const auto migration = ImGuiLayout::Prepare(contents);
+			if (!migration.changed)
+				return migration.version;
+
+			auto backupPath = resolvedPath;
+			backupPath += std::format(".layout-v{}.bak", ImGuiLayout::kVersion);
+			if (std::filesystem::exists(backupPath, error))
+				backupPath += std::format(".{}.{}", ::GetCurrentProcessId(), ::GetTickCount64());
+			if (error || !::CopyFileW(resolvedPath.c_str(), backupPath.c_str(), TRUE)) {
+				logger::warn("Could not back up ImGui layout '{}' (Win32 error {})", PathHelpers::ToUtf8(resolvedPath), ::GetLastError());
+				return std::nullopt;
+			}
+			if (!WriteFileAtomically(resolvedPath, migration.contents, "ImGui layout"))
+				return std::nullopt;
+			logger::info("Updated ImGui layout to version {}; previous layout saved to '{}'", migration.version, PathHelpers::ToUtf8(backupPath));
+			return migration.version;
+		}
+
 		DeletionResult SafeDelete(const std::string& path, const std::string& description)
 		{
 			DeletionResult result;
@@ -466,27 +633,9 @@ namespace Util
 			}
 
 			const auto moveError = ::GetLastError();
-			// Virtual filesystems can reject the replace while still allowing a direct write.
-			const bool wroteDirectly = WriteRawContent(path, content);
 			std::filesystem::remove(temporaryPath, ec);
-			if (wroteDirectly) {
-				logger::warn("Replaced {} '{}' by direct write (Win32 error {})", context, Util::PathHelpers::ToUtf8(path), moveError);
-				return true;
-			}
 			logger::error("Could not replace {} '{}' (Win32 error {})", context, Util::PathHelpers::ToUtf8(path), moveError);
 			return false;
-		}
-
-		bool WriteJsonAtomically(const std::filesystem::path& path, const nlohmann::json& data, int indent, std::string_view context)
-		{
-			std::string serialized;
-			try {
-				serialized = data.dump(indent);
-			} catch (const std::exception& e) {
-				logger::error("Could not serialize {} '{}': {}", context, Util::PathHelpers::ToUtf8(path), e.what());
-				return false;
-			}
-			return WriteFileAtomically(path, serialized, context);
 		}
 
 		namespace
@@ -500,40 +649,71 @@ namespace Util
 			}
 		}
 
-		template <class Json>
-		std::optional<Json> ReadJsonFile(const std::filesystem::path& path, std::string_view context, std::uintmax_t maxBytes, std::string* error)
+		std::vector<std::filesystem::path> GetSortedDirectoryPaths(
+			const std::filesystem::path& directory, bool directories, std::string_view context)
 		{
-			std::ifstream file(path, std::ios::binary);
+			std::vector<std::filesystem::path> paths;
+			std::error_code ec;
+			std::filesystem::directory_iterator iterator(
+				directory, std::filesystem::directory_options::skip_permission_denied, ec);
+			if (ec) {
+				logger::error("[FileSystem] Failed to enumerate {} '{}': {}", context, Util::PathHelpers::ToUtf8(directory), ec.message());
+				return paths;
+			}
+
+			const std::filesystem::directory_iterator end;
+			while (iterator != end) {
+				const auto& entry = *iterator;
+				std::error_code statusError;
+				const bool matches = directories ? entry.is_directory(statusError) : entry.is_regular_file(statusError);
+				if (statusError) {
+					logger::warn("[FileSystem] Could not inspect '{}': {}", Util::PathHelpers::ToUtf8(entry.path()), statusError.message());
+				} else if (matches) {
+					paths.push_back(entry.path());
+				}
+
+				iterator.increment(ec);
+				if (ec) {
+					logger::error("[FileSystem] Failed while enumerating {} '{}': {}", context, Util::PathHelpers::ToUtf8(directory), ec.message());
+					break;
+				}
+			}
+
+			std::sort(paths.begin(), paths.end());
+			return paths;
+		}
+
+		template <class Json>
+		std::optional<Json> ReadJsonFile(const std::filesystem::path& path, std::string_view context, std::uintmax_t maxBytes, std::string* error, bool allowComments)
+		{
+			std::ifstream file(path, std::ios::binary | (maxBytes ? std::ios::ate : std::ios::in));
 			if (!file.is_open())
 				return std::nullopt;
+			if (maxBytes) {
+				const std::streamoff size = file.tellg();
+				if (size < 0 || !file.seekg(0, std::ios::beg)) {
+					ReportReadFailure(path, context, "failed to seek the open file", error);
+					return std::nullopt;
+				}
+				if (static_cast<std::uintmax_t>(size) > maxBytes) {
+					ReportReadFailure(path, context, std::format("{} bytes exceeds the {} byte limit", size, maxBytes), error);
+					return std::nullopt;
+				}
+			}
 			try {
-				if (!maxBytes)
-					return Json::parse(file);
-				// One byte past the limit proves it was exceeded, and the parse sees only the bytes measured.
-				std::string text(maxBytes + 1, '\0');
-				file.read(text.data(), static_cast<std::streamsize>(text.size()));
-				text.resize(static_cast<size_t>(file.gcount()));
-				if (file.bad() || (file.fail() && !file.eof())) {
-					ReportReadFailure(path, context, "failed to read the open file", error);
-					return std::nullopt;
-				}
-				if (text.size() > maxBytes) {
-					ReportReadFailure(path, context, std::format("exceeds the {} byte limit", maxBytes), error);
-					return std::nullopt;
-				}
-				return Json::parse(text);
+				return Json::parse(file, nullptr, true, allowComments);
 			} catch (const std::exception& e) {
 				ReportReadFailure(path, context, e.what(), error);
 				return std::nullopt;
 			}
 		}
 
-		template std::optional<nlohmann::json> ReadJsonFile<nlohmann::json>(const std::filesystem::path&, std::string_view, std::uintmax_t, std::string*);
-		template std::optional<nlohmann::ordered_json> ReadJsonFile<nlohmann::ordered_json>(const std::filesystem::path&, std::string_view, std::uintmax_t, std::string*);
+		template std::optional<nlohmann::json> ReadJsonFile<nlohmann::json>(const std::filesystem::path&, std::string_view, std::uintmax_t, std::string*, bool);
+		template std::optional<nlohmann::ordered_json> ReadJsonFile<nlohmann::ordered_json>(const std::filesystem::path&, std::string_view, std::uintmax_t, std::string*, bool);
 
-		std::optional<nlohmann::json> ReadJsonObject(const std::filesystem::path& path, std::string_view context, std::uintmax_t maxBytes, std::string* error)
+		std::optional<nlohmann::json> ReadJsonObject(const std::filesystem::path& path, std::string_view context, std::uintmax_t maxBytes, std::string* error, bool allowComments)
 		{
-			auto document = ReadJsonFile(path, context, maxBytes, error);
+			auto document = ReadJsonFile(path, context, maxBytes, error, allowComments);
 			if (document && !document->is_object()) {
 				ReportReadFailure(path, context, "root is not a JSON object", error);
 				return std::nullopt;

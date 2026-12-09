@@ -6,7 +6,6 @@
 #include <utility>
 
 #include "BaselineManager.h"
-#include "CSEditor/SceneManager/SceneSettingsManager.h"
 #include "Features/PostProcessing.h"
 #include "Globals.h"
 #include "Presets/UnifiedPresetCatalog.h"
@@ -108,12 +107,12 @@ bool PostProcessingPresets::WriteBaseline(const std::filesystem::path& packRoot)
 	if (!postProcessing.loaded)
 		return false;
 
-	json settings;
-	{
-		// The base settings, not whatever a scene layer has applied over them right now.
-		SceneSettingsManager::SceneLayerGuard sceneLayerGuard;
-		postProcessing.SaveSettings(settings);
-	}
+	json savedSettings;
+	globals::state->SaveToJson(savedSettings);
+	const auto found = savedSettings.find(postProcessing.GetName());
+	if (found == savedSettings.end() || !found->is_object())
+		return false;
+	json settings = *found;
 	if (!WriteDocument(packRoot, ToBaselineDocument(std::move(settings))))
 		return false;
 

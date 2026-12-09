@@ -6,187 +6,242 @@
 #include <format>
 #include <imgui.h>
 #include <imgui_internal.h>
-#include <limits>
 #include <ranges>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "CSEditor/Browser/BrowserWidgets.h"
 #include "CSEditor/EditorWindow.h"
-#include "CSEditor/SceneManager/FeatureOverwritesPanel.h"
+#include "CSEditor/SceneManager/SceneLayerHeader.h"
 #include "CSEditor/SceneManager/SceneSettingsManager.h"
+#include "CSEditor/SceneManager/SceneSettingsUI.h"
 #include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
 #include "Feature.h"
 #include "FeatureConstraints.h"
 #include "FeatureIssues.h"
 #include "Features/CSEditor.h"
-#include "Features/PerformanceOverlay.h"
 #include "Fonts.h"
 #include "Globals.h"
 #include "I18n/I18n.h"
 #include "IconsTabler.h"
 #include "Menu.h"
+#include "Menu/FlipImpactDisplay.h"
 #include "Menu/HomePageRenderer.h"
 #include "Menu/IconLoader.h"
 #include "Menu/Icons/helpers/IconFonts.h"
+#include "Menu/Icons/helpers/SceneActionIcons.h"
+#include "Menu/Icons/helpers/SettingsActionIcons.h"
 #include "Menu/MenuIcons.h"
+#include "Menu/PerformanceRenderer.h"
+#include "Menu/Presets/PresetExportPanel.h"
 #include "Menu/PresetsPageRenderer.h"
 #include "Menu/ProfilingRenderer.h"
 #include "Menu/SettingReveal.h"
 #include "Menu/SettingsPageRenderer.h"
-#include "Menu/StatusBarRenderer.h"
 #include "Menu/ThemeManager.h"
 #include "State.h"
 #include "Util.h"
-#include "Utils/SettingsCatalog.h"
+#include "Utils/MathUtils.h"
 #include "Utils/UI.h"
 #include "Utils/UIAnim.h"
-#include "Utils/UISurface.h"
 
 namespace
 {
-	// Built-in pages reached from the status bar's icon buttons rather than a list row
-	constexpr std::array kBottomMenuIds = { MenuPageIds::kSettings, MenuPageIds::kProfiling };
+	constexpr char kUnloadedCategory[] = "Unloaded Features";
 
-	bool IsBottomMenu(std::string_view menuId)
+	std::string GetMenuId(const FeatureListRenderer::MenuFuncInfo& item)
 	{
-		return std::ranges::find(kBottomMenuIds, menuId) != kBottomMenuIds.end();
-	}
-
-	/**
-	 * @brief Clears a feature's user edits through the menu's undo hook, so it shows what defaults and Baseline packs set.
-	 * The scene layer's cached apply document takes the restored values too, or the next scene apply would replay the old ones.
-	 */
-	void RestoreFeatureDefaults(const FeatureListRenderer::Hooks& hooks, Feature* feat)
-	{
-		const auto restore = [feat] {
-			globals::state->RestoreFeatureLayers(feat);
-			globals::sceneSettingsManager->CaptureExternalFeatureChanges(feat, true);
-		};
-		if (hooks.runFeatureCommand)
-			hooks.runFeatureCommand(feat, restore);
-		else
-			restore();
-	}
-
-	/// State of the auto-hide feature list (Menu::Settings::AutoHideFeatureList): whether it is meant to be shown,
-	/// how far it has slid in, and the timers that keep it from flickering.
-	struct AutoHideDrawer
-	{
-		bool open = false;
-		float progress = 0.0f;     ///< 0 = hidden, 1 = fully shown
-		double hoverSince = -1.0;  ///< When the cursor reached the edge zone; -1 while it is not there
-		double leaveSince = -1.0;  ///< When the cursor left the shown list; -1 while it is there
-		bool keepOpen = false;     ///< Last frame, something in the list was active or a popup was open
-	};
-	AutoHideDrawer g_drawer;
-
-	/// Whether the feature list's border (the table's resize handle) was held last frame.
-	bool g_listBorderHeld = false;
-	/// Width the pinned list had when a click on its border hid it; 0 while it is not hidden that way.
-	float g_collapsedListWidth = 0.0f;
-
-	/// True on the frame after a click, not a drag, on the feature list's border. Call each frame inside its table.
-	bool ListBorderClicked()
-	{
-		// The table reports the border it was resizing by on the previous frame
-		const bool held = ImGui::GetCurrentTable()->LastResizedColumn == 0;
-		const bool released = std::exchange(g_listBorderHeld, held) && !held;
-		const auto& io = ImGui::GetIO();
-		return released && io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Left] < io.MouseDragThreshold * io.MouseDragThreshold;
-	}
-
-	/// Page ID the status bar's Settings / Profiling buttons asked to open (or toggle) this frame; empty when none.
-	std::string g_requestedPage;
-	/// ID of the built-in page open as of the last frame; empty while a feature or detached page is shown.
-	std::string g_openPageId;
-
-	/// What the cached menu list was built from; any difference rebuilds it.
-	struct MenuListKey
-	{
-		std::uint32_t filter = 0;
-		Menu::FeatureSortMode sort = Menu::FeatureSortMode::Category;
-		std::uint64_t i18nGeneration = 0;
-		std::uint64_t userEditsRevision = 0;
-		std::uint64_t sceneRevision = 0;
-		bool developerMode = false;
-
-		bool operator==(const MenuListKey&) const = default;
-	};
-
-	/// The menu list, built only when its inputs change rather than every frame.
-	struct MenuListCache
-	{
-		std::vector<FeatureListRenderer::MenuFuncInfo> list;
-		MenuListKey key;
-		bool valid = false;
-		int lastFrame = -1;
-	};
-	MenuListCache g_menuList;
-
-	/// Set by changes the key does not see: a category expanded or collapsed, a feature pinned or unpinned.
-	bool g_menuListDirty = true;
-
-	/// Filter counts from the last rebuild; they only change when the list does.
-	FeatureListRenderer::FilterCounts g_filterCounts;
-
-	/// The selected feature while the search, a filter or a collapsed category leaves it out of the list, so its
-	/// page stays open. Only read while the selection index is outside the list.
-	Feature* g_detachedFeature = nullptr;
-	/// The menu's hooks while RenderFeatureList runs, so a feature page drawn inside a built-in page can use them
-	const FeatureListRenderer::Hooks* g_activeHooks = nullptr;
-
-	/** @brief Stable identity of a list entry, to find it again after a rebuild; empty for labels. */
-	std::string GetEntryKey(const FeatureListRenderer::MenuFuncInfo& entry)
-	{
-		if (const auto* feature = std::get_if<Feature*>(&entry))
-			return "feature:" + (*feature)->GetShortName();
-		if (const auto* page = std::get_if<FeatureListRenderer::BuiltInMenu>(&entry))
-			return "page:" + std::string(page->id);
-		if (const auto* header = std::get_if<FeatureListRenderer::CategoryHeader>(&entry))
-			return "category:" + header->name;
+		if (const auto* feature = std::get_if<Feature*>(&item))
+			return (*feature)->GetShortName();
+		if (const auto* menu = std::get_if<FeatureListRenderer::BuiltInMenu>(&item))
+			return menu->canonicalId;
 		return {};
 	}
 
-	/**
-	 * @brief Selects the entry with this key in the rebuilt list. A feature that is no longer listed stays open
-	 * as the detached feature; anything else that vanished clears the selection.
-	 */
-	void ReselectEntry(const std::string& key, const std::vector<FeatureListRenderer::MenuFuncInfo>& menuList, size_t& selectedMenu)
+	bool DrawNavRow(const FeatureListRenderer::BuiltInMenu& menu, bool selected, bool disabled, float width = 0.0f, bool compact = false)
 	{
-		const auto it = std::ranges::find_if(menuList, [&](const auto& entry) { return GetEntryKey(entry) == key; });
-		if (it != menuList.end()) {
-			selectedMenu = static_cast<size_t>(std::distance(menuList.begin(), it));
-			return;
+		using Constants = ThemeManager::Constants;
+		const auto icon = menu.canonicalId == "Presets"       ? MenuIcons::kPresets :
+		                  menu.canonicalId == "CSEditor"      ? MenuIcons::kCSEditor :
+		                  menu.canonicalId == "Screenshot"    ? MenuIcons::kScreenshot :
+		                  menu.canonicalId == "WeatherPicker" ? MenuIcons::kSceneSelector :
+		                  menu.canonicalId == "Performance"   ? MenuIcons::kProfiling :
+		                                                        MenuIcons::kSettings;
+		const auto glyph = Icons::TI(icon);
+
+		const float scale = Util::GetUIScale();
+		const float lineHeight = ImGui::GetTextLineHeight();
+		const float height = ImGui::GetFrameHeight();
+		const float rowWidth = width > 0.0f ? width : ImGui::GetContentRegionAvail().x;
+
+		bool clicked = false;
+		{
+			// The pill draws its own highlight, so the list highlight stays out of it
+			Util::Anim::NoListHighlight ownHighlight;
+			// A dimmed pill still takes the click: the caller explains why it cannot act
+			ImGui::PushStyleColor(ImGuiCol_Header, IM_COL32_BLACK_TRANS);
+			ImGui::PushStyleColor(ImGuiCol_HeaderHovered, IM_COL32_BLACK_TRANS);
+			ImGui::PushStyleColor(ImGuiCol_HeaderActive, IM_COL32_BLACK_TRANS);
+			clicked = ImGui::Selectable("##NavRow", false, ImGuiSelectableFlags_NoPadWithHalfSpacing, ImVec2(rowWidth, height));
+			ImGui::PopStyleColor(3);
 		}
-		selectedMenu = std::numeric_limits<size_t>::max();
-		constexpr std::string_view featurePrefix = "feature:";
-		if (key.starts_with(featurePrefix))
-			g_detachedFeature = Feature::FindFeatureByShortName(key.substr(featurePrefix.size()));
+		auto* drawList = ImGui::GetWindowDrawList();
+		const ImVec2 min = ImGui::GetItemRectMin();
+		const ImVec2 max = ImGui::GetItemRectMax();
+		const float rounding = ImGui::GetStyle().FrameRounding;
+		drawList->AddRectFilled(min, max, ImGui::GetColorU32(ImGuiCol_FrameBg), rounding);
+		if (ImGui::IsItemHovered() && !disabled)
+			ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+		const auto blend = Util::Anim::ItemBlend(ImGui::GetItemID(), ImGui::IsItemHovered() && !disabled, ImGui::IsItemActive(), selected);
+		Util::Anim::FillLayer(drawList, min, max, rounding, ImGuiCol_HeaderHovered, blend.hover);
+		Util::Anim::FillLayer(drawList, min, max, rounding, ImGuiCol_HeaderActive, blend.press);
+		if (selected || blend.selected > 0.0f) {
+			// The selected pill is one shape that glides between the pills; one that was just left fades out in place
+			const auto pill = selected ? Util::Anim::SelectionGlide(ImHashStr("NavPillGlide"), min, max) : Util::Anim::GlideRect{ min, max };
+			const float alpha = selected ? 1.0f : blend.selected;
+			ImVec4 accent = Util::Colors::GetAccent();
+			accent.w = Util::Surface::FillOpacity(Constants::SEGMENT_SELECTED_FILL_ALPHA) * alpha;
+			drawList->AddRectFilled(pill.min, pill.max, ImGui::GetColorU32(accent), rounding);
+			accent.w = Constants::SEGMENT_SELECTED_OUTLINE_ALPHA * alpha;
+			const float stroke = Constants::CONTROL_OUTLINE_WIDTH * scale;
+			const float halfStroke = stroke * 0.5f;
+			drawList->AddRect(ImVec2(pill.min.x + halfStroke, pill.min.y + halfStroke), ImVec2(pill.max.x - halfStroke, pill.max.y - halfStroke),
+				ImGui::GetColorU32(accent), std::max(0.0f, rounding - halfStroke), ImDrawFlags_None, stroke);
+		}
+
+		const ImVec4 textColor = ImGui::GetStyleColorVec4(disabled ? ImGuiCol_TextDisabled : ImGuiCol_Text);
+		const ImVec4 iconColor = !disabled ? Util::Colors::GetAccent() : textColor;
+		const float iconGap = Constants::ICON_LABEL_GAP * scale;
+
+		// Narrow buttons keep the icon readable and reveal the full label on hover.
+		const float fontSize = ImGui::GetFontSize();
+		const float available = std::max(0.0f, (max.x - min.x) - ImGui::GetStyle().FramePadding.x * 2.0f);
+		const float labelWidth = ImGui::CalcTextSize(menu.name.c_str()).x;
+		const float iconSize = glyph ? std::min(lineHeight, available) : 0.0f;
+		const float iconWidth = glyph ? iconSize + iconGap : 0.0f;
+		const float textWidth = std::max(0.0f, available - iconWidth);
+		const float fit = labelWidth > textWidth && labelWidth > 0.0f ? textWidth / labelWidth : 1.0f;
+		const bool iconOnly = glyph && (compact || fit < Constants::NAV_PILL_MIN_CONTENT_SCALE);
+		float x = iconOnly ? min.x + ((max.x - min.x) - iconSize) * 0.5f : min.x + ImGui::GetStyle().FramePadding.x;
+		drawList->PushClipRect(min, max, true);
+		if (glyph) {
+			Icons::DrawCenteredGlyph(drawList, ImVec2(x, min.y), ImVec2(iconSize, max.y - min.y), fontSize * iconSize / lineHeight, glyph, ImGui::GetColorU32(iconColor));
+			x += iconWidth;
+		}
+		if (!iconOnly) {
+			// Keep the label's ink centred when it shrinks to fit.
+			const float textY = min.y + (max.y - min.y) * 0.5f - Util::GetTextInkCenterY() * fit;
+			drawList->AddText(ImGui::GetFont(), fontSize * fit, ImVec2(x, textY), ImGui::GetColorU32(textColor), menu.name.c_str());
+		}
+		drawList->PopClipRect();
+		if (iconOnly && ImGui::IsItemHovered())
+			ImGui::SetTooltip("%s", menu.name.c_str());
+		return clicked;
 	}
 
-	/// The entry that was selected before the Settings page opened, so "Features" can go back to it.
-	std::string g_backKey;
-	/// Selection index g_backKey was last captured for.
-	size_t g_backTrackedIndex = std::numeric_limits<size_t>::max() - 1;
-
-	/** @brief Remembers the current non-Settings selection (only recomputed when the selection changes). */
-	void TrackBackTarget(const std::vector<FeatureListRenderer::MenuFuncInfo>& menuList, size_t selectedMenu)
+	struct SettingHint
 	{
-		if (selectedMenu == g_backTrackedIndex && selectedMenu < menuList.size())
+		std::string message;
+	};
+	SettingHint* currentSettingHint = nullptr;
+
+	void DrawDisabledSettingInformationIcon(ImDrawList* drawList, ImVec2 center, float, ImU32 color)
+	{
+		const auto glyph = Icons::TI(ICON_TI_EXCLAMATION_CIRCLE);
+		const Icons::FontGuard font(glyph);
+		const float size = ImGui::GetFontSize();
+		const ImVec2 dimensions(size, size);
+		const ImVec2 min(center.x - size * 0.5f, center.y - size * 0.5f);
+		const auto& icon = Util::IconLoader::GetIcons().settingInformationOff;
+		if (auto* texture = Util::IconLoader::ViewForSize(icon.texture, dimensions)) {
+			drawList->AddImage(texture, min, ImVec2(min.x + size, min.y + size),
+				ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), color);
+		} else {
+			drawList->AddText(Icons::GetCenteredGlyphPos(min, dimensions, glyph.utf8), color, glyph.utf8);
+		}
+	}
+
+	void DrawFeatureActionHint(const char* label, const char* details = nullptr, bool show = false, std::optional<ImVec4> detailsColor = std::nullopt)
+	{
+		if (!show && !ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
 			return;
-		g_backTrackedIndex = selectedMenu;
-		g_backKey = selectedMenu < menuList.size() ? GetEntryKey(menuList[selectedMenu]) :
-		            g_detachedFeature              ? "feature:" + g_detachedFeature->GetShortName() :
-		                                             std::string();
+		const auto itemMin = ImGui::GetItemRectMin();
+		const auto itemMax = ImGui::GetItemRectMax();
+		ImGui::PushID(ImGui::GetItemID());
+		const SKSE::stl::scope_exit restoreID([]() noexcept { ImGui::PopID(); });
+		auto* storage = ImGui::GetStateStorage();
+		const ImGuiID progressId = ImGui::GetID("##ActionHintProgress");
+		const ImGuiID frameId = ImGui::GetID("##ActionHintFrame");
+		const int frame = ImGui::GetFrameCount();
+		const float previous = storage->GetInt(frameId, -1) == frame - 1 ? storage->GetFloat(progressId) : 0.0f;
+		const float progress = std::min(previous + ImGui::GetIO().DeltaTime / ThemeManager::Constants::FEATURE_ACTION_HINT_FADE_SECONDS, 1.0f);
+		storage->SetFloat(progressId, progress);
+		storage->SetInt(frameId, frame);
+		const float easedProgress = Util::Smoothstep(0.0f, 1.0f, progress);
+		auto* viewport = ImGui::GetWindowViewport();
+		const auto& style = ImGui::GetStyle();
+		const float scale = Util::GetUIScale();
+		const ImVec2 padding(ThemeManager::Constants::FEATURE_ACTION_HINT_PADDING_X * scale,
+			ThemeManager::Constants::FEATURE_ACTION_HINT_PADDING_Y * scale);
+		const float right = itemMin.x - style.FramePadding.x - ThemeManager::Constants::FEATURE_ACTION_HINT_GAP * scale;
+		MenuFonts::FontRoleGuard font(Menu::FontRole::Subtext);
+		if (right - viewport->WorkPos.x < padding.x * 2.0f + ImGui::GetFontSize())
+			return;
+		const float wrapWidth = std::min(ImGui::GetFontSize() * ThemeManager::Constants::FEATURE_ACTION_HINT_WIDTH_EM,
+			std::max(ImGui::GetFontSize(), right - viewport->WorkPos.x - padding.x * 2.0f));
+		const auto labelSize = label ? ImGui::CalcTextSize(label, nullptr, false, wrapWidth) : ImVec2();
+		const auto detailSize = details ? ImGui::CalcTextSize(details, nullptr, false, wrapWidth) : ImVec2();
+		const float textGap = label && details ? style.ItemSpacing.y : 0.0f;
+		const ImVec2 size(std::max(labelSize.x, detailSize.x) + padding.x * 2.0f,
+			labelSize.y + detailSize.y + textGap + padding.y * 2.0f);
+		const float left = std::max(viewport->WorkPos.x, right - size.x);
+		const float anchorTop = details && !label ? ImGui::GetWindowPos().y + ImGui::GetWindowSize().y - size.y :
+		                                            (itemMin.y + itemMax.y - size.y) * 0.5f;
+		const float top = std::clamp(anchorTop, viewport->WorkPos.y,
+			std::max(viewport->WorkPos.y, viewport->WorkPos.y + viewport->WorkSize.y - size.y));
+		const float slide = ThemeManager::Constants::FEATURE_ACTION_HINT_SLIDE * scale * (1.0f - easedProgress);
+		const float animatedLeft = std::max(viewport->WorkPos.x, left - slide);
+		const ImVec2 origin(animatedLeft, top);
+		const ImVec2 end(animatedLeft + size.x, top + size.y);
+		const auto sourceItem = ImGui::GetCurrentContext()->LastItemData;
+		ImGui::SetNextWindowPos(origin);
+		ImGui::SetNextWindowSize(size);
+		constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_Tooltip | ImGuiWindowFlags_NoInputs |
+		                                   ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings |
+		                                   ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+		                                   ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoFocusOnAppearing;
+		const bool visible = ImGui::Begin("##FeatureActionHint", nullptr, flags);
+		const SKSE::stl::scope_exit restoreWindow([&] {
+			ImGui::End();
+			ImGui::GetCurrentContext()->LastItemData = sourceItem;
+		});
+		if (!visible)
+			return;
+		ImGui::BringWindowToDisplayBack(ImGui::GetCurrentWindow());
+		auto background = style.Colors[ImGuiCol_FrameBg];
+		background.w = easedProgress;
+		auto* drawList = ImGui::GetWindowDrawList();
+		drawList->PushClipRect(viewport->WorkPos, ImVec2(viewport->WorkPos.x + viewport->WorkSize.x, viewport->WorkPos.y + viewport->WorkSize.y), false);
+		const SKSE::stl::scope_exit restoreClip([drawList]() noexcept { drawList->PopClipRect(); });
+		const float rounding = ThemeManager::Constants::FEATURE_ACTION_HINT_ROUNDING * scale;
+		drawList->AddRectFilled(origin, end, ImGui::GetColorU32(background), rounding);
+		drawList->AddRect(origin, end, ImGui::GetColorU32(ImGuiCol_Border, easedProgress), rounding,
+			ImDrawFlags_None, style.PopupBorderSize);
+		if (label)
+			drawList->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(origin.x + padding.x, origin.y + padding.y),
+				ImGui::GetColorU32(ImGuiCol_Text, easedProgress), label, nullptr, wrapWidth);
+		if (details)
+			drawList->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+				ImVec2(origin.x + padding.x, origin.y + padding.y + labelSize.y + textGap),
+				detailsColor ? ImGui::GetColorU32(ImVec4(detailsColor->x, detailsColor->y, detailsColor->z, detailsColor->w * easedProgress)) :
+							   ImGui::GetColorU32(ImGuiCol_TextDisabled, easedProgress),
+				details, nullptr, wrapWidth);
 	}
 
-	/** @brief Leaves the Settings page for the page selected before it, or Home when that is unknown. */
-	void LeaveSettings(const std::vector<FeatureListRenderer::MenuFuncInfo>& menuList, size_t& selectedMenu)
+	bool IsUtilityFeature(Feature* feature)
 	{
-		const std::string key = g_backKey.empty() ? "page:" + std::string(MenuPageIds::kHome) : g_backKey;
-		ReselectEntry(key, menuList, selectedMenu);
-		g_backTrackedIndex = std::numeric_limits<size_t>::max() - 1;
+		return feature->GetCategory() == FeatureCategories::kUtility;
 	}
 
 	/** @brief "< Features" row heading the Settings section list. @return True when clicked. */
@@ -205,7 +260,6 @@ namespace
 		return clicked;
 	}
 
-	/** @brief Glyph shown on the sort button for the given feature list sort mode. */
 	Icons::GlyphRef GetSortModeIcon(Menu::FeatureSortMode mode)
 	{
 		switch (mode) {
@@ -223,13 +277,15 @@ namespace
 		return std::max(ImGui::GetStyle().FramePadding.y, ThemeManager::Constants::LEFT_PANE_EDGE_INSET * Util::GetUIScale());
 	}
 
-	/** @brief The sort button floating over the list's top-right; a child window so it takes the mouse from the rows. */
-	void DrawFloatingSortButton()
+	/** @brief Floats the sort button below pinned features without intercepting the list rows. */
+	void DrawFloatingSortButton(float textTop)
 	{
 		const float size = ImGui::GetFrameHeight();
 		const float inset = ThemeManager::Constants::LEFT_PANE_EDGE_INSET * Util::GetUIScale();
 		const ImRect visible = ImGui::GetCurrentWindow()->InnerRect;
-		const float top = visible.Min.y + GetListTextTop() + (ImGui::GetTextLineHeight() - size) * 0.5f;
+		const float top = std::max(visible.Min.y + GetListTextTop(), textTop) + (ImGui::GetTextLineHeight() - size) * 0.5f;
+		if (top + size > visible.Max.y)
+			return;
 		ImGui::SetCursorScreenPos(ImVec2(visible.Max.x - size - inset, top));
 		if (ImGui::BeginChild("##FeatureSortOverlay", ImVec2(size, size), ImGuiChildFlags_NavFlattened,
 				ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
@@ -246,32 +302,70 @@ namespace
 				ImGui::OpenPopup("##FeatureSortPopup");
 			FeatureListRenderer::DrawFilterDot(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
 			ImGui::PopStyleVar();
-			Util::HoverTip(T("menu.palette.sort_tooltip", "Sort and filter features"));
+			Util::HoverTip(T("menu.features.sort_tooltip", "Sort features"));
 			FeatureListRenderer::RenderSortPopup("##FeatureSortPopup");
 		}
 		ImGui::EndChild();
 	}
 
-	/// Set when a shortcut moved the selection, so the list scrolls the newly selected row into view.
-	bool g_scrollToSelection = false;
-
 	/**
-	 * @brief Moves the selection to the nearest feature entry in a direction, skipping category headers,
-	 * labels and built-in pages. Nothing changes when there is no feature that way.
-	 * @param direction -1 for the previous feature, +1 for the next.
-	 * @return True when the selection moved.
+	 * @brief Determines if the left feature panel should be visible based on auto-hide settings and mouse position
+	 * @return true if panel should be visible, false if it should be hidden
 	 */
-	bool StepFeatureSelection(const std::vector<FeatureListRenderer::MenuFuncInfo>& menuList, size_t& selectedMenu, int direction)
+	bool ShouldShowLeftPanel()
 	{
-		const auto count = static_cast<std::ptrdiff_t>(menuList.size());
-		auto index = selectedMenu < menuList.size() ? static_cast<std::ptrdiff_t>(selectedMenu) : (direction > 0 ? -1 : count);
-		for (index += direction; index >= 0 && index < count; index += direction) {
-			if (std::holds_alternative<Feature*>(menuList[static_cast<size_t>(index)])) {
-				selectedMenu = static_cast<size_t>(index);
-				return true;
-			}
+		bool autoHideEnabled = globals::menu->GetSettings().AutoHideFeatureList;
+		static bool leftPanelVisible = true;
+		static float hoverStartTime = 0.0f;
+		static bool wasHovering = false;
+
+		if (!autoHideEnabled) {
+			leftPanelVisible = true;
+			return true;
 		}
-		return false;
+
+		// Get mouse position and window bounds
+		ImVec2 mousePos = ImGui::GetMousePos();
+		ImVec2 windowPos = ImGui::GetWindowPos();
+		ImVec2 windowSize = ImGui::GetWindowSize();
+		float currentTime = static_cast<float>(ImGui::GetTime());
+
+		// Use constants for auto-hide behavior
+		const float activationZoneWidth = ThemeManager::Constants::AUTOHIDE_ACTIVATION_ZONE_WIDTH * Util::GetUIScale();
+		const float expandDelay = ThemeManager::Constants::AUTOHIDE_EXPAND_DELAY;
+		const float panelWidth = windowSize.x * ThemeManager::Constants::AUTOHIDE_PANEL_WIDTH_RATIO;
+
+		// Calculate relative X position
+		const float relativeX = mousePos.x - windowPos.x;
+
+		// For activation: only check if mouse is at left edge (allow any Y position for easier triggering)
+		// Prevent negative X from triggering, but don't restrict Y-axis for activation
+		bool mouseInActivationZone = relativeX >= 0.0f && relativeX < activationZoneWidth;
+
+		// For staying visible: check both X and Y to ensure mouse is actually over the panel area
+		const bool mouseOverPanelX = relativeX >= 0.0f && relativeX < panelWidth;
+		const bool mouseOverPanelY = mousePos.y >= windowPos.y && mousePos.y <= (windowPos.y + windowSize.y);
+		bool mouseOverPanel = leftPanelVisible && mouseOverPanelX && mouseOverPanelY;
+
+		// Track hover start time
+		if (mouseInActivationZone && !wasHovering) {
+			hoverStartTime = currentTime;
+			wasHovering = true;
+		} else if (!mouseInActivationZone) {
+			wasHovering = false;
+		}
+
+		// Expand only after delay has elapsed
+		bool shouldExpand = mouseInActivationZone && (currentTime - hoverStartTime >= expandDelay);
+
+		// Update visibility: expand with delay, or stay visible while mouse is over panel
+		if (shouldExpand || mouseOverPanel) {
+			leftPanelVisible = true;
+		} else if (!mouseOverPanel && !mouseInActivationZone) {
+			leftPanelVisible = false;
+		}
+
+		return leftPanelVisible;
 	}
 
 	/** @brief Badge label of a pre-release stage; null for release features. */
@@ -287,6 +381,11 @@ namespace
 		}
 	}
 
+	bool BeginTabItemWithFont(const char* label, Menu::FontRole role, ImGuiTabItemFlags flags = ImGuiTabItemFlags_None)
+	{
+		return MenuFonts::BeginTabItemWithFont(label, role, flags);
+	}
+
 	/** @brief Where the title block of a feature header sits, handed to the toolbar callback of DrawFeatureHeader. */
 	struct FeatureHeaderSlot
 	{
@@ -296,62 +395,6 @@ namespace
 		ImVec2 belowTitle;     ///< Screen position of the line under the title, where an own-row toolbar goes
 		float availableWidth;  ///< Content width the header spans
 	};
-
-	/** @brief How the feature header toolbar (Modified and cost chips, pin, actions, boot toggle) fits the width it has. */
-	struct FeatureToolbarLayout
-	{
-		bool ownRow = false;    ///< Drops below the title instead of sharing its line
-		bool chipLabel = true;  ///< Modified chip keeps its text; otherwise it shrinks to its icon
-		bool bootLabel = true;  ///< "Load at Boot" caption stays beside the toggle; otherwise the tooltip carries it
-	};
-
-	/** @brief Widths of the toolbar pieces, measured by the caller in the fonts they are drawn with. */
-	struct FeatureToolbarWidths
-	{
-		float title = 0.0f;            ///< Title, badge and version, including the gap after them
-		float gap = 0.0f;              ///< Space between toolbar pieces
-		float chipFull = 0.0f;         ///< Modified chip with its text; 0 when the feature is unmodified
-		float chipIcon = 0.0f;         ///< Modified chip reduced to its icon
-		float costChip = 0.0f;         ///< Profiling cost chip, which keeps its text so the reading stays visible; 0 when the feature has none
-		float controlsFull = 0.0f;     ///< Pin, actions menu and boot toggle with its caption
-		float controlsCompact = 0.0f;  ///< The same without the caption
-	};
-
-	/**
-	 * @brief Picks the richest toolbar that fits: the Modified chip loses its text first, then the boot caption, and only when the
-	 * title leaves no room even for that does the toolbar move to its own row, where the same steps repeat.
-	 * @param available Content width of the header
-	 */
-	FeatureToolbarLayout ChooseFeatureToolbarLayout(float available, const FeatureToolbarWidths& w)
-	{
-		const bool hasChip = w.chipFull > 0.0f;
-		const bool hasCostChip = w.costChip > 0.0f;
-		constexpr FeatureToolbarLayout steps[] = {
-			{ false, true, true },
-			{ false, false, true },
-			{ false, false, false },
-		};
-		const auto toolbarWidth = [&](const FeatureToolbarLayout& step) {
-			float width = step.bootLabel ? w.controlsFull : w.controlsCompact;
-			if (hasChip)
-				width += w.gap + (step.chipLabel ? w.chipFull : w.chipIcon);
-			if (hasCostChip)
-				width += w.gap + w.costChip;
-			return width;
-		};
-
-		for (const auto& step : steps)
-			if (w.title + toolbarWidth(step) <= available)
-				return step;
-
-		// Own row: nothing shares the line with the title, so only the toolbar itself has to fit. The smallest step is the floor.
-		for (auto step : steps) {
-			step.ownRow = true;
-			if (toolbarWidth(step) <= available)
-				return step;
-		}
-		return { true, false, false };
-	}
 
 	/**
 	 * @brief Draws a feature header: the name in large text, then the stage badge and version bottom-aligned beside it,
@@ -503,12 +546,14 @@ namespace
 
 std::string FeatureListRenderer::TranslateCategory(std::string_view category)
 {
+	if (category == kUnloadedCategory)
+		return T("menu.features.unloaded_features", "Unloaded Features");
 	if (category == FeatureCategories::kCharacters)
 		return T("feature.category.characters", "Characters");
 	if (category == FeatureCategories::kDisplay)
 		return T("feature.category.display", "Display");
-	if (category == FeatureCategories::kGrass)
-		return T("feature.category.grass", "Grass");
+	if (category == FeatureCategories::kFoliage)
+		return T("feature.category.grass", "Foliage");
 	if (category == FeatureCategories::kLandscapeAndTextures)
 		return T("feature.category.landscape_and_textures", "Landscape & Textures");
 	if (category == FeatureCategories::kLighting)
@@ -522,11 +567,19 @@ std::string FeatureListRenderer::TranslateCategory(std::string_view category)
 	if (category == FeatureCategories::kSky)
 		return T("feature.category.sky", "Sky");
 	if (category == FeatureCategories::kUtility)
-		return T("feature.category.utility", "Utility");
+		return T("feature.category.utility", "Utilities");
 	if (category == FeatureCategories::kWater)
 		return T("feature.category.water", "Water");
 
 	return std::string(category);
+}
+
+void FeatureListRenderer::DrawFilterDot(const ImVec2& buttonMin, const ImVec2& buttonMax)
+{
+	if ((globals::menu->GetSettings().FeatureListFilter & FeatureListFilter::kKnown) == 0)
+		return;
+	const float radius = ImGui::GetFrameHeight() * ThemeManager::Constants::STATUS_DOT_RATIO;
+	Util::DrawIconCircle(ImVec2(buttonMax.x - radius * 1.5f, buttonMin.y + radius * 1.5f), radius, ImGui::GetColorU32(Util::Colors::GetAccent()), true);
 }
 
 float FeatureListRenderer::MeasureStageBadge(Feature::ReleaseStage stage)
@@ -536,434 +589,6 @@ float FeatureListRenderer::MeasureStageBadge(Feature::ReleaseStage stage)
 		return 0.0f;
 	MenuFonts::FontRoleGuard badgeFont(Menu::FontRole::Subtext);
 	return Util::MeasureBadgeWidth(label);
-}
-
-void FeatureListRenderer::DrawStageBadge(Feature::ReleaseStage stage, float rowHeight)
-{
-	const char* label = GetStageBadgeLabel(stage);
-	if (!label)
-		return;
-	const auto& statusPalette = globals::menu->GetTheme().StatusPalette;
-	MenuFonts::FontRoleGuard badgeFont(Menu::FontRole::Subtext);
-	Util::Badge(label, stage == Feature::ReleaseStage::Alpha ? statusPalette.Error : statusPalette.Warning, { .rowHeight = rowHeight });
-}
-
-void FeatureListRenderer::RenderFeatureList(
-	float footerHeight,
-	size_t& selectedMenu,
-	std::string& pendingFeatureSelection,
-	std::map<std::string, bool>& categoryExpansionStates,
-	const std::function<void()>& drawSettings,
-	Hooks& hooks)
-{
-	ImGui::BeginChild("Menus Table", ImVec2(0, -footerHeight));
-	g_activeHooks = &hooks;
-
-	// A collapsed category could hide the feature being navigated to
-	if (!pendingFeatureSelection.empty()) {
-		if (const auto* feature = Feature::FindFeatureByShortName(pendingFeatureSelection); feature && feature->IsInFeatureList())
-			categoryExpansionStates[std::string(feature->GetCategory())] = true;
-		g_menuListDirty = true;
-	}
-
-	// The entry selected in the list as it stood, so a rebuild keeps the same one selected (and a detached
-	// feature the rebuilt list shows again takes its row back)
-	const std::string selectedKey = selectedMenu < g_menuList.list.size() ? GetEntryKey(g_menuList.list[selectedMenu]) :
-	                                g_detachedFeature                     ? "feature:" + g_detachedFeature->GetShortName() :
-	                                                                        std::string();
-	if (UpdateMenuList(categoryExpansionStates, drawSettings) && !selectedKey.empty())
-		ReselectEntry(selectedKey, g_menuList.list, selectedMenu);
-	const auto& menuList = g_menuList.list;
-
-	HandlePendingFeatureSelection(pendingFeatureSelection, menuList, selectedMenu);
-
-	// A status bar page button: Settings toggles, a second click goes back to where it was opened from
-	if (!g_requestedPage.empty()) {
-		const auto page = std::exchange(g_requestedPage, std::string());
-		for (size_t i = 0; i < menuList.size(); i++) {
-			const auto* menu = std::get_if<BuiltInMenu>(&menuList[i]);
-			if (!menu || menu->id != page)
-				continue;
-			if (menu->id == MenuPageIds::kSettings && selectedMenu == i)
-				LeaveSettings(menuList, selectedMenu);
-			else
-				selectedMenu = i;
-			break;
-		}
-	}
-	{
-		const auto* open = selectedMenu < menuList.size() ? std::get_if<BuiltInMenu>(&menuList[selectedMenu]) : nullptr;
-		g_openPageId = open ? std::string(open->id) : std::string();
-	}
-
-	if (hooks.featureStep != 0) {
-		g_scrollToSelection = StepFeatureSelection(menuList, selectedMenu, hooks.featureStep > 0 ? 1 : -1);
-		hooks.featureStep = 0;
-	}
-	if (selectedMenu < menuList.size())
-		g_detachedFeature = nullptr;
-
-	// The Settings page keeps its section list pinned: auto-hiding it would leave no way to move between sections
-	const auto* openPage = selectedMenu < menuList.size() ? std::get_if<BuiltInMenu>(&menuList[selectedMenu]) : nullptr;
-	const bool settingsOpen = openPage && openPage->id == MenuPageIds::kSettings && hooks.drawSettingsNav;
-	// Auto-hide takes over from a list hidden by a click
-	const bool autoHide = globals::menu->GetSettings().AutoHideFeatureList;
-	if (autoHide)
-		g_collapsedListWidth = 0.0f;
-	if ((autoHide || g_collapsedListWidth > 0.0f) && !settingsOpen) {
-		RenderAutoHidePane(menuList, selectedMenu, pendingFeatureSelection, categoryExpansionStates, hooks);
-	} else if (ImGui::BeginTable("Menus Table", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_Resizable)) {
-		ImGui::TableSetupColumn("##ListOfMenus", 0, 2);
-		ImGui::TableSetupColumn("##MenuConfig", 0, 8);
-		// The drawer starts fully shown, so the list slides away. The Settings page keeps its list pinned.
-		if (ListBorderClicked() && !settingsOpen) {
-			const ImGuiTableColumn& list = ImGui::GetCurrentTable()->Columns[0];
-			g_collapsedListWidth = std::max(1.0f, list.WorkMaxX - list.WorkMinX);
-			g_drawer = AutoHideDrawer{ .progress = 1.0f };
-		}
-		ImGui::TableNextColumn();
-		// Changes made here (search, filters, sort, a category, a pin) rebuild the list next frame
-		RenderLeftColumn(menuList, selectedMenu, categoryExpansionStates, hooks);
-		ImGui::TableNextColumn();
-		RenderRightColumn(menuList, selectedMenu, pendingFeatureSelection, hooks);
-		ImGui::EndTable();
-	}
-	g_scrollToSelection = false;  // a hidden list drops the request rather than scrolling later
-
-	g_activeHooks = nullptr;
-	ImGui::EndChild();
-}
-
-bool FeatureListRenderer::UpdateMenuList(
-	std::map<std::string, bool>& categoryExpansionStates,
-	const std::function<void()>& drawSettings)
-{
-	const auto& menuSettings = globals::menu->GetSettings();
-	MenuListKey key{
-		.filter = menuSettings.FeatureListFilter & FeatureListFilter::kKnown,
-		.sort = menuSettings.FeatureListSort,
-		.i18nGeneration = I18n::GetSingleton()->GetGeneration(),
-		.userEditsRevision = globals::state->GetUserEditsRevision(),
-		.sceneRevision = globals::sceneSettingsManager ? globals::sceneSettingsManager->GetEntryPresentationRevision() : 0,
-		.developerMode = globals::state->IsDeveloperMode(),
-	};
-
-	// A gap in frames means the menu was closed: anything could have changed meanwhile
-	const int frame = ImGui::GetFrameCount();
-	const bool reopened = frame != g_menuList.lastFrame + 1;
-	g_menuList.lastFrame = frame;
-
-	if (g_menuList.valid && !g_menuListDirty && !reopened && key == g_menuList.key) {
-		// The Settings page draws through a callback the menu makes each frame
-		for (auto& entry : g_menuList.list) {
-			if (auto* page = std::get_if<BuiltInMenu>(&entry); page && page->id == MenuPageIds::kSettings)
-				page->func = drawSettings;
-		}
-		return false;
-	}
-
-	g_menuList.list = BuildMenuList(categoryExpansionStates, drawSettings, g_filterCounts);
-	g_menuList.key = std::move(key);
-	g_menuList.valid = true;
-	g_menuListDirty = false;
-	return true;
-}
-
-std::uint32_t FeatureListRenderer::GetFilterBits(Feature* feat)
-{
-	auto* sceneManager = globals::sceneSettingsManager;
-	const auto shortName = feat->GetShortName();
-	std::uint32_t bits = 0;
-	if (feat->loaded && globals::state->IsFeatureFavorite(shortName))
-		bits |= FeatureListFilter::kFavorites;
-	if (globals::state->HasUserEdits(feat))
-		bits |= FeatureListFilter::kModified;
-	if (sceneManager && sceneManager->HasAnySceneEntriesForFeature(shortName))
-		bits |= FeatureListFilter::kScene;
-	if (feat->GetReleaseStage() != Feature::ReleaseStage::Release)
-		bits |= FeatureListFilter::kPreRelease;
-	if (!feat->loaded)
-		bits |= FeatureListFilter::kUnloaded;
-	return bits;
-}
-
-bool FeatureListRenderer::PassesFilter(std::uint32_t bits, std::uint32_t filter)
-{
-	constexpr std::uint32_t kAttributes = FeatureListFilter::kKnown & ~FeatureListFilter::kUnloaded;
-	const std::uint32_t required = filter & kAttributes;
-	return (bits & required) == required;
-}
-
-const FeatureListRenderer::FilterCounts& FeatureListRenderer::GetFilterCounts()
-{
-	return g_filterCounts;
-}
-
-std::vector<FeatureListRenderer::MenuFuncInfo> FeatureListRenderer::BuildMenuList(
-	std::map<std::string, bool>& categoryExpansionStates,
-	const std::function<void()>& drawSettings,
-	FilterCounts& counts)
-{
-	// Built-in pages, in list order: the top group (Home, Presets, CS Editor, then any page added after them),
-	// then the bottom group (kBottomMenuIds)
-	auto menuList = std::vector<MenuFuncInfo>{
-		BuiltInMenu{ MenuPageIds::kHome, T("menu.features.home", "Home"), []() { HomePageRenderer::RenderHomePage(); },
-			Icons::TI(MenuIcons::kHome), {}, false },
-		BuiltInMenu{ MenuPageIds::kPresets, T("menu.features.presets", "Presets"), []() { PresetsPageRenderer::Render(); },
-			Icons::TI(MenuIcons::kPresets), T("menu.features.presets_hint", "Control, change and manage your visual Presets to customise your CS experience"), true },
-		BuiltInMenu{ MenuPageIds::kCSEditor, T("menu.features.cs_editor", "CS Editor"), []() { globals::features::csEditor.DrawSettings(); },
-			Icons::TI(MenuIcons::kCSEditor), {}, true },
-	};
-	menuList.push_back(BuiltInMenu{ MenuPageIds::kSettings, T("menu.features.settings", "Settings"), drawSettings, Icons::TI(MenuIcons::kSettings) });
-	menuList.push_back(BuiltInMenu{ MenuPageIds::kProfiling, T("menu.features.profiling", "Profiling"), []() { ProfilingRenderer::RenderPage(); },
-		Icons::TI(MenuIcons::kProfiling), T("menu.features.profiling_hint", "The Performance Overlay, and what each feature costs per frame"), true });
-
-	auto* state = globals::state;
-	const auto filter = globals::menu->GetSettings().FeatureListFilter & FeatureListFilter::kKnown;
-	const bool showUnloaded = (filter & FeatureListFilter::kUnloaded) != 0;
-	const bool developerMode = state->IsDeveloperMode();
-	// The Modified answers for every feature at once, under one scene layer suspension
-	state->PrimeUserEdits();
-
-	// Display-name order; the names are translated, so they are taken once here rather than in the sort
-	std::vector<std::pair<std::string, Feature*>> named;
-	for (Feature* feat : Feature::GetFeatureList()) {
-		if (feat->IsInFeatureList())
-			named.emplace_back(feat->GetDisplayName(), feat);
-	}
-	std::ranges::sort(named, {}, &std::pair<std::string, Feature*>::first);
-
-	counts = {};
-	std::vector<Feature*> favorites;
-	std::vector<Feature*> listed;  // passed every filter, favorites excluded
-	for (const auto& [name, feat] : named) {
-		const auto shortName = feat->GetShortName();
-		const bool unloadedListed = !feat->loaded && !feat->IsHiddenUnreleased() &&
-		                            (!FeatureIssues::IsObsoleteFeature(shortName) || developerMode);
-		if (unloadedListed)
-			counts.unloaded++;
-		// Without the Unloaded filter only loaded features are listed; with it, only the unloaded ones
-		if (showUnloaded ? !unloadedListed : !feat->loaded)
-			continue;
-
-		const auto bits = GetFilterBits(feat);
-		const bool favorite = (bits & FeatureListFilter::kFavorites) != 0;
-		counts.favorites += favorite;
-		counts.modified += (bits & FeatureListFilter::kModified) != 0;
-		counts.scene += (bits & FeatureListFilter::kScene) != 0;
-		counts.preRelease += (bits & FeatureListFilter::kPreRelease) != 0;
-
-		if (!PassesFilter(bits, filter))
-			continue;
-		counts.shown++;
-		(favorite ? favorites : listed).push_back(feat);
-	}
-
-	// Favorites are pinned above the rest, outside any category
-	std::ranges::copy(favorites, std::back_inserter(menuList));
-
-	// Group features by category, or list them flat when sorting alphabetically
-	if (globals::menu->GetSettings().FeatureListSort == Menu::FeatureSortMode::Alphabetical) {
-		std::ranges::copy(listed, std::back_inserter(menuList));  // already in display-name order
-		return menuList;
-	}
-	std::map<std::string, std::vector<Feature*>> categorizedFeatures;  // unknown sort values fall back to categories
-	for (Feature* feat : listed)
-		categorizedFeatures[std::string(feat->GetCategory())].push_back(feat);
-
-	// Each header counts the features it lists
-	Menu::categoryCounts.clear();
-	for (const auto& [category, features] : categorizedFeatures)
-		Menu::categoryCounts[category] = static_cast<int>(features.size());
-
-	// Categories start expanded, except Utility (debug and developer tools)
-	const auto addCategory = [&](const std::string& category, const std::vector<Feature*>& features) {
-		menuList.push_back(CategoryHeader{ category });
-		if (categoryExpansionStates.try_emplace(category, category != FeatureCategories::kUtility).first->second)
-			std::ranges::copy(features, std::back_inserter(menuList));
-	};
-	for (const auto categoryName : FeatureCategories::kMenuOrder) {
-		if (const auto it = categorizedFeatures.find(std::string(categoryName)); it != categorizedFeatures.end())
-			addCategory(it->first, it->second);
-	}
-	// Then any category not in the predefined order
-	for (const auto& [category, features] : categorizedFeatures) {
-		if (std::ranges::find(FeatureCategories::kMenuOrder, std::string_view(category)) == FeatureCategories::kMenuOrder.end())
-			addCategory(category, features);
-	}
-
-	return menuList;
-}
-
-void FeatureListRenderer::HandlePendingFeatureSelection(
-	std::string& pendingFeatureSelection,
-	const std::vector<MenuFuncInfo>& menuList,
-	size_t& selectedMenu)
-{
-	if (pendingFeatureSelection.empty())
-		return;
-
-	// Issues live on the Home page now
-	if (pendingFeatureSelection == MenuPageIds::kIssues)
-		pendingFeatureSelection = std::string(MenuPageIds::kHome);
-
-	// The Performance Overlay has no list entry of its own: it opens on its card of the Profiling page
-	if (pendingFeatureSelection == globals::features::performanceOverlay.GetShortName()) {
-		ProfilingRenderer::SelectTab(ProfilingRenderer::Tab::PerformanceOverlay);
-		pendingFeatureSelection = std::string(MenuPageIds::kProfiling);
-	}
-
-	// General and Advanced are sections of Settings now: their page IDs open it at the matching section
-	if (const auto section = SettingsPageRenderer::GetAliasSection(pendingFeatureSelection)) {
-		globals::menu->GetSettings().LastSettingsSection = std::string(*section);
-		pendingFeatureSelection = std::string(MenuPageIds::kSettings);
-	}
-
-	// Feature short names first, then canonical page IDs, then page display names for callers that pass a label
-	const auto select = [&](auto&& matches, const char* kind) {
-		const auto it = std::ranges::find_if(menuList, matches);
-		if (it == menuList.end())
-			return false;
-		selectedMenu = static_cast<size_t>(std::distance(menuList.begin(), it));
-		logger::info("Navigated to {} {}", pendingFeatureSelection, kind);
-		return true;
-	};
-	const auto isFeature = [&](const MenuFuncInfo& item) {
-		const auto* feature = std::get_if<Feature*>(&item);
-		return feature && (*feature)->GetShortName() == pendingFeatureSelection;
-	};
-	const auto isPageId = [&](const MenuFuncInfo& item) {
-		const auto* page = std::get_if<BuiltInMenu>(&item);
-		return page && page->id == pendingFeatureSelection;
-	};
-	const auto isPageName = [&](const MenuFuncInfo& item) {
-		const auto* page = std::get_if<BuiltInMenu>(&item);
-		return page && page->name == pendingFeatureSelection;
-	};
-	if (!select(isFeature, "feature menu") && !select(isPageId, "page") && !select(isPageName, "page")) {
-		// A feature the filters leave out still opens, without changing the user's filters
-		if (auto* feature = Feature::FindFeatureByShortName(pendingFeatureSelection)) {
-			selectedMenu = std::numeric_limits<size_t>::max();
-			g_detachedFeature = feature;
-			logger::info("Navigated to {} feature menu (not listed)", pendingFeatureSelection);
-		}
-	}
-	pendingFeatureSelection.clear();  // Clear after processing
-}
-
-static void SnapScrollToRows(const std::vector<float>& rowTops);
-
-void FeatureListRenderer::RenderLeftColumn(
-	const std::vector<MenuFuncInfo>& menuList,
-	size_t& selectedMenu,
-	std::map<std::string, bool>& categoryExpansionStates,
-	Hooks& hooks)
-{
-	const auto builtInAt = [&](size_t i) { return std::get_if<BuiltInMenu>(&menuList[i]); };
-	const auto* selectedPage = selectedMenu < menuList.size() ? std::get_if<BuiltInMenu>(&menuList[selectedMenu]) : nullptr;
-	// The Settings page swaps the feature list for its own section list
-	const bool settingsOpen = selectedPage && selectedPage->id == MenuPageIds::kSettings && hooks.drawSettingsNav;
-
-	// With the status bar off, Settings and Profiling live in a row at the pane's bottom, so the list leaves room for it
-	const bool pageButtonsHere = !globals::menu->GetSettings().Theme.ShowFooter;
-	const float pageButtonsHeight = pageButtonsHere ? StatusBarRenderer::GetPageButtonsHeight() : 0.0f;
-
-	// Top group: the built-in pages outside the bottom group, in list order, as buttons sharing one line.
-	// Home has no button; its header icon opens it.
-	std::array<size_t, 4> topIds{};
-	size_t topCount = 0;
-	for (size_t i = 0; i < menuList.size() && topCount < topIds.size(); i++) {
-		if (const auto* menu = builtInAt(i); menu && !IsBottomMenu(menu->id) && menu->id != MenuPageIds::kHome)
-			topIds[topCount++] = i;
-	}
-	if (topCount > 0) {
-		const bool canOpenEditor = EditorWindow::CanBeOpen();
-		std::array<Util::Segment, topIds.size()> segments;
-		int selected = -1;
-		for (size_t n = 0; n < topCount; n++) {
-			const auto& menu = *builtInAt(topIds[n]);
-			segments[n] = { .label = menu.name.c_str(), .icon = menu.icon };
-			// The CS Editor segment opens its window instead of a page
-			if (menu.id == MenuPageIds::kCSEditor) {
-				segments[n].disabled = !canOpenEditor;
-				segments[n].tooltip = canOpenEditor ? T("menu.features.cs_editor_tooltip", "Opens the CS Editor window") :
-				                                      T("menu.features.cs_editor_needs_save", "Load a save to open the CS Editor");
-			} else if (selectedMenu == topIds[n]) {
-				selected = static_cast<int>(n);
-			}
-		}
-
-		// Keep the pane's edge from clipping the track
-		const float inset = ThemeManager::Constants::LEFT_PANE_EDGE_INSET * Util::GetUIScale();
-		const float width = ImGui::GetContentRegionAvail().x - inset * 2.0f;
-		ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x + inset, ImGui::GetCursorScreenPos().y + inset));
-		if (const int clicked = Util::SegmentedControl("##PageSwitcher", std::span(segments.data(), topCount), selected, { .width = width }); clicked >= 0) {
-			const auto& menu = *builtInAt(topIds[clicked]);
-			if (menu.id != MenuPageIds::kCSEditor)
-				selectedMenu = topIds[clicked];
-			else
-				CSEditor::OpenEditorWindow();
-		}
-		ImGui::Spacing();
-	}
-
-	if (!settingsOpen)
-		TrackBackTarget(menuList, selectedMenu);
-
-	if (settingsOpen) {
-		if (DrawBackRow())
-			LeaveSettings(menuList, selectedMenu);
-		if (ImGui::BeginChild("##SettingsNavScroll", ImVec2(0.0f, -pageButtonsHeight))) {
-			hooks.drawSettingsNav();
-			// Room below the last row, so its selection highlight is not clipped by the pane's bottom edge
-			ImGui::Dummy(ImVec2(0.0f, ThemeManager::Constants::LEFT_PANE_EDGE_INSET * Util::GetUIScale()));
-			// Escape with nothing being typed goes back to the features
-			if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::IsAnyItemActive() &&
-				ImGui::GetCurrentContext()->ActiveIdPreviousFrame == 0 && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-				Menu::GetSingleton()->ConsumeEscape();
-				LeaveSettings(menuList, selectedMenu);
-			}
-		}
-		ImGui::EndChild();
-	} else {
-		auto& filter = globals::menu->GetSettings().FeatureListFilter;
-		if (ImGui::BeginChild("##FeatureListScroll", ImVec2(0.0f, -pageButtonsHeight), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollWithMouse)) {
-			// A category header keeps half its pad above its text
-			const auto first = std::ranges::find_if(menuList, [](const auto& entry) { return !std::holds_alternative<BuiltInMenu>(entry); });
-			const float headerPad = first != menuList.end() && std::holds_alternative<CategoryHeader>(*first) ?
-			                            ThemeManager::Constants::CATEGORY_HEADER_PAD * Util::GetUIScale() * 0.5f :
-			                            0.0f;
-			ImGui::SetCursorPosY(ImGui::GetCursorPosY() + GetListTextTop() - headerPad);
-			std::vector<float> rowTops;
-			rowTops.reserve(menuList.size());
-			for (size_t i = 0; i < menuList.size(); i++) {
-				if (!builtInAt(i)) {
-					const float top = ImGui::GetCursorPosY();
-					std::visit(ListMenuVisitor{ i, selectedMenu, categoryExpansionStates, hooks }, menuList[i]);
-					if (ImGui::GetCursorPosY() > top)
-						rowTops.push_back(top);
-				}
-			}
-			// Room below the last row, so its selection highlight is not clipped by the pane's bottom edge
-			ImGui::Dummy(ImVec2(0.0f, ThemeManager::Constants::LEFT_PANE_EDGE_INSET * Util::GetUIScale()));
-			SnapScrollToRows(rowTops);
-			if (g_filterCounts.shown == 0 && filter != 0) {
-				BrowserUI::EmptyState(T("menu.features.no_matches", "No features match"),
-					T("menu.features.no_matches_hint", "Turn off a filter to list more features."));
-				const char* clearLabel = T("menu.features.clear_filters", "Clear filters");
-				const float clearWidth = ImGui::CalcTextSize(clearLabel).x;
-				ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (ImGui::GetContentRegionAvail().x - clearWidth) * 0.5f));
-				if (BrowserUI::Link("##ClearFilters", clearLabel)) {
-					filter = 0;
-				}
-			}
-			DrawFloatingSortButton();
-		}
-		ImGui::EndChild();
-	}
-
-	if (pageButtonsHere)
-		StatusBarRenderer::RenderPageButtons();
 }
 
 /**
@@ -1041,12 +666,6 @@ static void SnapScrollToRows(const std::vector<float>& rowTops)
 		}
 	}
 
-	// A keyboard selection is being scrolled into view: let ImGui do it rather than fight it
-	if (g_scrollToSelection) {
-		s_target = -1.0f;
-		return;
-	}
-
 	if (s_target < 0.0f)
 		return;
 
@@ -1065,206 +684,448 @@ static void SnapScrollToRows(const std::vector<float>& rowTops)
 	s_expected = next;
 }
 
-void FeatureListRenderer::RequestPage(std::string_view pageId)
+void FeatureListRenderer::DrawStageBadge(Feature::ReleaseStage stage, float rowHeight)
 {
-	g_requestedPage = std::string(pageId);
-}
-
-bool FeatureListRenderer::IsPageOpen(std::string_view pageId)
-{
-	return g_openPageId == pageId;
-}
-
-void FeatureListRenderer::DrawFilterDot(const ImVec2& buttonMin, const ImVec2& buttonMax)
-{
-	if ((globals::menu->GetSettings().FeatureListFilter & FeatureListFilter::kKnown) == 0)
+	const char* label = GetStageBadgeLabel(stage);
+	if (!label)
 		return;
-	const float radius = ImGui::GetFrameHeight() * ThemeManager::Constants::STATUS_DOT_RATIO;
-	Util::DrawIconCircle(ImVec2(buttonMax.x - radius * 1.5f, buttonMin.y + radius * 1.5f), radius, ImGui::GetColorU32(Util::Colors::GetAccent()), true);
+	const auto& statusPalette = globals::menu->GetTheme().StatusPalette;
+	MenuFonts::FontRoleGuard badgeFont(Menu::FontRole::Subtext);
+	Util::Badge(label, stage == Feature::ReleaseStage::Alpha ? statusPalette.Error : statusPalette.Warning, { .rowHeight = rowHeight });
 }
 
-void FeatureListRenderer::RenderSortPopup(const char* popupId)
-{
-	if (!ImGui::BeginPopup(popupId))
-		return;
-	const FilterCounts& counts = g_filterCounts;
-	auto& menuSettings = globals::menu->GetSettings();
-
-	ImGui::SeparatorText(T("menu.settings.feature_list_order", "Feature List Order"));
-	using enum Menu::FeatureSortMode;
-	auto& sort = menuSettings.FeatureListSort;
-	if (ImGui::Selectable(T("menu.features.sort_by_category", "By Category"), sort == Category))
-		sort = Category;
-	if (ImGui::Selectable(T("menu.features.sort_alphabetically", "Alphabetical"), sort == Alphabetical))
-		sort = Alphabetical;
-
-	ImGui::SeparatorText(T("menu.features.filter_section", "Filter"));
-	auto& filter = menuSettings.FeatureListFilter;
-	struct Item
-	{
-		std::uint32_t bit;
-		int count;
-		const char* label;
-		const char* tooltip;
-	};
-	const Item items[] = {
-		{ FeatureListFilter::kFavorites, counts.favorites, T("menu.features.filter_label_pinned", "Pinned"),
-			T("menu.features.filter_pinned", "Pinned features") },
-		{ FeatureListFilter::kModified, counts.modified, T("menu.features.filter_label_modified", "Modified"),
-			T("menu.features.filter_modified", "Modified: settings differ from defaults and your Baseline presets") },
-		{ FeatureListFilter::kScene, counts.scene, T("menu.features.filter_label_scene", "Scene"),
-			T("menu.features.filter_scene", "Scene: has Scene Manager settings") },
-		{ FeatureListFilter::kPreRelease, counts.preRelease, T("menu.features.filter_label_pre_release", "Pre-release"),
-			T("menu.features.filter_pre_release", "Pre-release: alpha and beta features") },
-		{ FeatureListFilter::kUnloaded, counts.unloaded, T("menu.features.filter_label_unloaded", "Unloaded"),
-			T("menu.features.filter_unloaded", "Unloaded: missing, failed, or disabled at boot. Only these are listed while it is on") },
-	};
-	// Filters combine, so toggling one leaves the popup open
-	ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
-	for (const auto& item : items) {
-		const bool active = (filter & item.bit) != 0;
-		const std::string countText = std::to_string(item.count);
-		// A filter with nothing to show stays greyed unless it is on, so it can still be turned off
-		if (ImGui::MenuItem(item.label, countText.c_str(), active, item.count > 0 || active))
-			filter ^= item.bit;
-		Util::AddTooltip(item.tooltip, Util::kTooltipWhenDisabled);
-	}
-	ImGui::PopItemFlag();
-
-	ImGui::Separator();
-	if (ImGui::MenuItem(T("menu.features.clear_filter_chips", "Clear filters"), nullptr, false, (filter & FeatureListFilter::kKnown) != 0))
-		filter = 0;
-	ImGui::EndPopup();
-}
-
-void FeatureListRenderer::RenderAutoHidePane(
-	const std::vector<MenuFuncInfo>& menuList,
-	size_t& selectedMenu,
+void FeatureListRenderer::RenderFeatureList(
+	float footerHeight,
+	std::string& selectedMenuId,
+	std::string& featureSearch,
 	std::string& pendingFeatureSelection,
 	std::map<std::string, bool>& categoryExpansionStates,
-	Hooks& hooks)
+	const std::function<void()>& drawSettings,
+	const std::function<void()>& drawSettingsNav, bool editorLayout, bool sidebarVisible, bool resetLayout, Hooks* hooks)
 {
-	using Constants = ThemeManager::Constants;
-	const float scale = Util::GetUIScale();
-	// A list hidden by a click matches the pinned list it turns back into: its width, and a table cell's padding above
-	const bool collapsed = g_collapsedListWidth > 0.0f;
-	const float cellTop = collapsed ? ImGui::GetStyle().CellPadding.y : 0.0f;
-	const ImVec2 areaMin(ImGui::GetCursorScreenPos().x, ImGui::GetCursorScreenPos().y + cellTop);
-	const ImVec2 avail(ImGui::GetContentRegionAvail().x, ImGui::GetContentRegionAvail().y - cellTop);
-	const float drawerWidth = collapsed ? g_collapsedListWidth : std::max(avail.x * Constants::AUTOHIDE_PANEL_WIDTH_RATIO, Constants::AUTOHIDE_PANEL_MIN_WIDTH * scale);
-	const float gutter = ImGui::GetStyle().CellPadding.x;
-	// A list hidden by a click takes its side of the gutter along
-	const float travel = drawerWidth + (collapsed ? gutter : 0.0f);
+	ImGui::BeginChild("Menus Table", ImVec2(0, -footerHeight));
 
-	auto& drawer = g_drawer;
-	const double now = ImGui::GetTime();
-	const ImVec2 mouse = ImGui::GetIO().MousePos;
-	const bool inY = ImGui::IsMousePosValid(&mouse) && mouse.y >= areaMin.y && mouse.y <= areaMin.y + avail.y;
-	const bool inEdge = inY && mouse.x >= areaMin.x - Constants::AUTOHIDE_EDGE_SLOP * scale && mouse.x < areaMin.x + Constants::AUTOHIDE_ACTIVATION_ZONE_WIDTH * scale;
-	const bool inDrawer = inY && mouse.x >= areaMin.x && mouse.x < areaMin.x + drawerWidth;
+	// A search filter or a collapsed category could hide the feature being navigated to
+	if (!pendingFeatureSelection.empty()) {
+		featureSearch.clear();
+		if (const auto* feature = Feature::FindFeatureByShortName(pendingFeatureSelection))
+			categoryExpansionStates[feature->loaded ? std::string(feature->GetCategory()) : kUnloadedCategory] = true;
+	}
 
-	// A list hidden by a click comes back on a click on the edge grip; once fully in, the pinned list takes over
-	const bool onGrip = collapsed && !drawer.open && ImGui::IsWindowHovered() && inY &&
-	                    mouse.x >= areaMin.x - Constants::AUTOHIDE_EDGE_SLOP * scale &&
-	                    mouse.x < areaMin.x + std::max(gutter, Constants::AUTOHIDE_GRIP_WIDTH * scale);
-	if (collapsed) {
-		if (onGrip) {
-			ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-			drawer.open = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
-		} else if (drawer.open && drawer.progress >= 1.0f) {
-			g_collapsedListWidth = 0.0f;
+	const auto buildVisibleMenus = [&] {
+		auto menus = BuildMenuList(categoryExpansionStates, drawSettings, drawSettingsNav);
+		return menus;
+	};
+	auto menuList = buildVisibleMenus();
+	size_t selectedMenu = 0;
+	for (size_t i = 0; i < menuList.size(); ++i)
+		if (GetMenuId(menuList[i]) == selectedMenuId) {
+			selectedMenu = i;
+			break;
 		}
-	} else if (!drawer.open) {
-		// Opens after the cursor has rested on the edge for a moment, so passing by does not flash the list
-		if (!inEdge)
-			drawer.hoverSince = -1.0;
-		else if (drawer.hoverSince < 0.0)
-			drawer.hoverSince = now;
-		else if (now - drawer.hoverSince >= Constants::AUTOHIDE_OPEN_DELAY)
-			drawer.open = true;
-	} else if (inDrawer || drawer.keepOpen) {
-		drawer.leaveSince = -1.0;
-	} else if (drawer.leaveSince < 0.0) {
-		drawer.leaveSince = now;
-	} else if (now - drawer.leaveSince >= Constants::AUTOHIDE_CLOSE_DELAY) {
-		drawer.open = false;
-		drawer.leaveSince = drawer.hoverSince = -1.0;
+
+	HandlePendingFeatureSelection(pendingFeatureSelection, menuList, selectedMenu);
+	if (hooks && hooks->featureStep && !menuList.empty()) {
+		const int direction = hooks->featureStep > 0 ? 1 : -1;
+		for (size_t step = 1; step <= menuList.size(); ++step) {
+			const auto next = static_cast<size_t>((static_cast<ptrdiff_t>(selectedMenu) + direction * static_cast<ptrdiff_t>(step) +
+													  static_cast<ptrdiff_t>(menuList.size())) %
+												  static_cast<ptrdiff_t>(menuList.size()));
+			if (std::holds_alternative<Feature*>(menuList[next])) {
+				selectedMenu = next;
+				break;
+			}
+		}
+		hooks->featureStep = 0;
 	}
 
-	// Exponential smoothing: frame-rate independent, fast at first and settling softly
-	const float target = drawer.open ? 1.0f : 0.0f;
-	drawer.progress = Util::Anim::Smooth(drawer.progress, target, Constants::AUTOHIDE_ANIM_SPEED);
+	// Determine if left panel should be visible based on auto-hide settings
+	const bool settingsOpen = GetMenuId(menuList[selectedMenu]) == MenuPageIds::kSettings;
+	const bool leftPanelVisible = settingsOpen || (sidebarVisible && ShouldShowLeftPanel());
+	auto& sidebar = globals::menu->GetSidebarState(editorLayout);
+	const float progress = settingsOpen ? 1.0f : sidebar.progress;
+	const float easedProgress = Util::Smoothstep(0.0f, 1.0f, progress);
+	const ImVec2 available = ImGui::GetContentRegionAvail();
+	const float expandedWidth = available.x + (editorLayout ? 0.0f : sidebar.windowOffset);
+	const bool initialSidebarWidth = sidebar.availableWidth <= 0.0f;
+	const float sidebarWidth = editorLayout ? ThemeManager::Constants::EDITOR_MENU_SIDEBAR_WIDTH * Util::GetUIScale() :
+	                                          expandedWidth * sidebar.widthRatio;
+	const float fullSidebarWidth = sidebar.width > 0.0f ? sidebar.width + (editorLayout ? 0.0f : sidebarWidth - sidebar.contentWidth) :
+	                                                      sidebarWidth + ImGui::GetStyle().ItemSpacing.x;
+	const bool retractWindow = !editorLayout && !ImGui::GetCurrentWindow()->RootWindow->DockIsActive;
+	const float slideOffset = settingsOpen ? 0.0f : retractWindow ? sidebar.windowOffset :
+	                                                                std::floor(fullSidebarWidth * (1.0f - easedProgress));
+	const ImVec2 origin = ImGui::GetCursorScreenPos();
+	const ImVec2 tableOrigin(origin.x - slideOffset, origin.y);
+	ImGui::SetCursorScreenPos(tableOrigin);
+	if (ImGui::BeginTable("Menus Table", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_Resizable, ImVec2(available.x + slideOffset, 0.0f))) {
+		if (!editorLayout) {
+			if (auto* savedLayout = ImGui::TableSettingsFindByID(ImGui::GetCurrentTable()->ID);
+				savedLayout && savedLayout->ColumnsCount == 2 && savedLayout->GetColumnSettings()[0].IsStretch) {
+				auto* columns = savedLayout->GetColumnSettings();
+				const float totalWeight = columns[0].WidthOrWeight + columns[1].WidthOrWeight;
+				const float ratio = totalWeight > 0.0f ? columns[0].WidthOrWeight / totalWeight : sidebar.widthRatio;
+				columns[0].WidthOrWeight = std::floor(expandedWidth * ratio);
+				columns[0].IsStretch = false;
+				savedLayout->RefScale = ImGui::GetFontSize();
+				ImGui::TableLoadSettings(ImGui::GetCurrentTable());
+			}
+		}
+		ImGui::TableSetupColumn("##ListOfMenus", ImGuiTableColumnFlags_WidthFixed, sidebarWidth);
+		ImGui::TableSetupColumn("##MenuConfig", ImGuiTableColumnFlags_WidthStretch);
+		// BeginTable clears ResizedColumn, so LastResizedColumn preserves the just-applied drag width.
+		if ((!editorLayout && !initialSidebarWidth && ImGui::GetCurrentTable()->LastResizedColumn != 0) || (editorLayout && resetLayout))
+			ImGui::TableSetColumnWidth(0, sidebarWidth);
+		if (progress > 0.0f) {
+			const auto previousSort = globals::menu->GetSettings().FeatureListSort;
+			RenderLeftColumn(menuList, selectedMenu, featureSearch, categoryExpansionStates, !editorLayout, drawSettingsNav);
+			if (globals::menu->GetSettings().FeatureListSort != previousSort) {
+				// Sort order changed: rebuild now and re-select the same feature
+				std::string reselect;
+				if (const auto* feat = selectedMenu < menuList.size() ? std::get_if<Feature*>(&menuList[selectedMenu]) : nullptr)
+					reselect = (*feat)->GetShortName();
+				menuList = buildVisibleMenus();
+				HandlePendingFeatureSelection(reselect, menuList, selectedMenu);
+			}
+		} else {
+			// When left panel is hidden, right column takes full width
+			ImGui::TableNextColumn();
+		}
+		RenderRightColumn(menuList, selectedMenu, pendingFeatureSelection, hooks);
+		{
+			const auto* table = ImGui::GetCurrentTable();
+			const float columnWidth = table->Columns[0].WidthRequest;
+			if (!editorLayout && (initialSidebarWidth || table->LastResizedColumn == 0) && expandedWidth > 0.0f)
+				sidebar.widthRatio = columnWidth / expandedWidth;
+			sidebar.contentWidth = columnWidth;
+			sidebar.availableWidth = expandedWidth;
+			sidebar.width = table->Columns[1].WorkMinX - tableOrigin.x;
+		}
 
-	// Under auto-hide the page takes the full width, so it never reflows while the list slides over its left edge; a
-	// list hidden by a click pushes it aside. It keeps the gutter a table cell would give it, where the grip sits.
-	const float pageInset = gutter + (collapsed ? std::floor(travel * drawer.progress) : 0.0f);
-	ImGui::SetCursorScreenPos(areaMin);
-	ImGui::Indent(pageInset);
-	// Under the pinned layout's table ID the page stays the same window, so it keeps its scroll and open sections
-	if (collapsed)
-		ImGui::PushOverrideID(ImGui::GetID("Menus Table"));
-	RenderRightColumn(menuList, selectedMenu, pendingFeatureSelection, hooks);
-	if (collapsed)
-		ImGui::PopID();
-	ImGui::Unindent(pageInset);
-
-	if (drawer.progress <= 0.0f) {
-		// A thin grip on the edge hints that the list is there
-		const float grip = Constants::AUTOHIDE_GRIP_WIDTH * scale;
-		ImVec4 gripColor = Util::Colors::GetSecondary();
-		if (!onGrip)
-			gripColor.w *= Constants::AUTOHIDE_GRIP_ALPHA;
-		ImGui::GetWindowDrawList()->AddRectFilled(areaMin, ImVec2(areaMin.x + grip, areaMin.y + avail.y), ImGui::GetColorU32(gripColor));
-		drawer.keepOpen = false;
-		return;
+		ImGui::EndTable();
+	}
+	{
+		const float step = ImGui::GetIO().DeltaTime * Util::Anim::Speed() / ThemeManager::Constants::SIDEBAR_SLIDE_DURATION;
+		sidebar.progress = Util::Anim::ReducedMotion() ? (leftPanelVisible ? 1.0f : 0.0f) :
+		                                                 std::clamp(sidebar.progress + (leftPanelVisible ? step : -step), 0.0f, 1.0f);
 	}
 
-	ImGui::SetCursorScreenPos(ImVec2(areaMin.x - travel * (1.0f - drawer.progress), areaMin.y));
-	// Auto-hide's drawer covers the page, so it is opaque and bordered; a list hidden by a click sits beside it
-	ImVec4 background = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
-	background.w = collapsed ? 0.0f : 1.0f;
-	ImGui::PushStyleColor(ImGuiCol_ChildBg, background);
-	if (ImGui::BeginChild("##FeatureListDrawer", ImVec2(drawerWidth, avail.y), collapsed ? ImGuiChildFlags_None : ImGuiChildFlags_Borders)) {
-		RenderLeftColumn(menuList, selectedMenu, categoryExpansionStates, hooks);
-		// An active field or an open popup holds the list open even with the cursor elsewhere
-		drawer.keepOpen = ImGui::IsAnyItemActive() || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+	if (selectedMenu < menuList.size())
+		selectedMenuId = GetMenuId(menuList[selectedMenu]);
+	ImGui::EndChild();
+}
+
+std::vector<FeatureListRenderer::MenuFuncInfo> FeatureListRenderer::BuildMenuList(
+	std::map<std::string, bool>& categoryExpansionStates,
+	const std::function<void()>& drawSettings,
+	const std::function<void()>&)
+{
+	// Build the menu list
+	auto& featureList = Feature::GetFeatureList();
+	auto sortedFeatureList{ featureList };  // need a copy so the load order is not lost
+	std::ranges::sort(sortedFeatureList, [](Feature* a, Feature* b) {
+		return a->GetDisplayName() < b->GetDisplayName();
+	});
+
+	auto menuList = std::vector<MenuFuncInfo>{
+		BuiltInMenu{ T("menu.features.home", "Home"), []() { HomePageRenderer::RenderHomePage(); }, "Home" },
+		BuiltInMenu{ T("menu.features.presets", "Presets"), []() { PresetsPageRenderer::Render(); }, "Presets" },
+		BuiltInMenu{ T("menu.features.settings", "Settings"), drawSettings, "Settings" },
+		BuiltInMenu{ T("menu.features.performance", "Performance"), [] { PerformanceRenderer::Render(); }, "Performance" },
+		BuiltInMenu{ T("menu.features.cs_editor", "Pseudo Pshaders Editor"), []() { globals::features::csEditor.DrawSettings(); }, "CSEditor" }
+	};  // NOTE: The menu list is rebuilt every frame, so category expansion states
+	// persist correctly. This is acceptable since the list is small and built
+	// infrequently, but could be optimized if performance becomes an issue.
+
+	const auto isFavorite = [](Feature* feat) {
+		return feat->IsInMenu() && feat->loaded && globals::state->IsFeatureFavorite(feat->GetShortName());
+	};
+
+	// Favorites are pinned above the rest, outside any category
+	std::ranges::copy(sortedFeatureList | std::ranges::views::filter(isFavorite), std::back_inserter(menuList));
+
+	// Group features by category, or list them flat when sorting alphabetically
+	const auto sortMode = globals::menu->GetSettings().FeatureListSort;
+	std::map<std::string, std::vector<Feature*>> categorizedFeatures;
+	for (Feature* feat : sortedFeatureList) {
+		if (feat->IsInMenu() && feat->loaded && !isFavorite(feat)) {
+			switch (sortMode) {
+			case Menu::FeatureSortMode::Alphabetical:
+				menuList.push_back(feat);  // already in display-name order
+				break;
+			case Menu::FeatureSortMode::Category:
+			default:  // unknown values from a hand-edited config fall back to categories
+				categorizedFeatures[std::string(feat->GetCategory())].push_back(feat);
+				break;
+			}
+		}
+	}
+
+	// Sort features within each category
+	for (auto& [category, features] : categorizedFeatures) {
+		std::ranges::sort(features, [](Feature* a, Feature* b) {
+			return a->GetDisplayName() < b->GetDisplayName();
+		});
+	}
+
+	// Add categorized features to menu with collapsible headers
+	for (const auto categoryName : FeatureCategories::kMenuOrder) {
+		const std::string category(categoryName);
+		if (categorizedFeatures.find(category) != categorizedFeatures.end() && !categorizedFeatures[category].empty()) {
+			// Initialize expansion state if not exists
+			if (categoryExpansionStates.find(category) == categoryExpansionStates.end()) {
+				categoryExpansionStates[category] = true;
+			}
+
+			// Add category header
+			menuList.push_back(CategoryHeader{ category, static_cast<int>(categorizedFeatures[category].size()) });
+
+			std::ranges::copy(categorizedFeatures[category], std::back_inserter(menuList));
+		}
+	}
+
+	// Add any categories not in the predefined order
+	for (const auto& [category, features] : categorizedFeatures) {
+		if (std::ranges::find(FeatureCategories::kMenuOrder, std::string_view(category)) == FeatureCategories::kMenuOrder.end() && !features.empty()) {
+			// Initialize expansion state if not exists
+			if (categoryExpansionStates.find(category) == categoryExpansionStates.end()) {
+				categoryExpansionStates[category] = true;
+			}
+
+			// Add category header
+			menuList.push_back(CategoryHeader{ category, static_cast<int>(features.size()) });
+
+			std::ranges::copy(features, std::back_inserter(menuList));
+		}
+	}
+
+	auto unloadedFeatures = sortedFeatureList | std::ranges::views::filter([](Feature* feat) {
+		return !feat->loaded && feat->IsInMenu() && !feat->IsHiddenUnreleased() && (!FeatureIssues::IsObsoleteFeature(feat->GetShortName()) || globals::state->IsDeveloperMode());
+	});
+	if (std::ranges::distance(unloadedFeatures) != 0) {
+		categoryExpansionStates.try_emplace(kUnloadedCategory, true);
+		menuList.push_back(CategoryHeader{ kUnloadedCategory, static_cast<int>(std::ranges::distance(unloadedFeatures)) });
+		std::ranges::copy(unloadedFeatures, std::back_inserter(menuList));
+	}
+
+	return menuList;
+}
+
+void FeatureListRenderer::HandlePendingFeatureSelection(
+	std::string& pendingFeatureSelection,
+	const std::vector<MenuFuncInfo>& menuList,
+	size_t& selectedMenu)
+{
+	if (!pendingFeatureSelection.empty()) {
+		for (size_t i = 0; i < menuList.size(); ++i) {
+			if (std::holds_alternative<Feature*>(menuList[i])) {
+				Feature* feature = std::get<Feature*>(menuList[i]);
+				if (feature->GetShortName() == pendingFeatureSelection) {
+					selectedMenu = i;
+					logger::info("Navigated to {} feature menu", pendingFeatureSelection);
+					break;
+				}
+			} else if (const auto* page = std::get_if<BuiltInMenu>(&menuList[i]); page && (page->canonicalId == pendingFeatureSelection || page->name == pendingFeatureSelection)) {
+				// Built-in pages such as Presets are addressed by their display name.
+				selectedMenu = i;
+				logger::info("Navigated to {} page", pendingFeatureSelection);
+				break;
+			}
+		}
+		pendingFeatureSelection.clear();  // Clear after processing
+	}
+}
+
+void FeatureListRenderer::RenderLeftColumn(
+	const std::vector<MenuFuncInfo>& menuList,
+	size_t& selectedMenu,
+	std::string& featureSearch,
+	std::map<std::string, bool>& categoryExpansionStates, bool showVersions, const std::function<void()>& drawSettingsNav)
+{
+	ImGui::TableNextColumn();
+	if (ImGui::BeginChild("##Navigation", ImVec2(0, 0), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar)) {
+		const float scale = Util::GetUIScale();
+		const float inset = ThemeManager::Constants::LEFT_PANE_EDGE_INSET * scale;
+		ImGui::SetCursorPosY(ImGui::GetCursorPosY() + inset);
+		ImGui::Indent(inset);
+		const auto pageIndex = [&](std::string_view id) {
+			for (size_t i = 0; i < menuList.size(); ++i)
+				if (GetMenuId(menuList[i]) == id)
+					return i;
+			return menuList.size();
+		};
+		const auto drawPage = [&](std::string_view id, float width = 0.0f) {
+			const auto index = pageIndex(id);
+			if (index < menuList.size()) {
+				if (const auto* builtIn = std::get_if<BuiltInMenu>(&menuList[index]))
+					RenderBuiltInRow(*builtIn, index, selectedMenu, width, !showVersions);
+				else if (const auto* feature = std::get_if<Feature*>(&menuList[index]))
+					RenderBuiltInRow(BuiltInMenu{ (*feature)->GetDisplayName(), {}, (*feature)->GetShortName() }, index, selectedMenu, width, !showVersions);
+			}
+		};
+		const float width = ImGui::GetContentRegionAvail().x - inset;
+		const float gap = std::max(ImGui::GetStyle().ItemSpacing.x, ImGui::GetStyle().ItemSpacing.y);
+		const float rowHeight = ImGui::GetFrameHeight();
+		const auto drawPair = [&](std::string_view left, std::string_view right) {
+			const bool hasRight = pageIndex(right) < menuList.size();
+			const ImVec2 track = ImGui::GetCursorScreenPos();
+			const float pillWidth = hasRight ? (width - gap) * 0.5f : width;
+			ImGui::SetCursorScreenPos(track);
+			drawPage(left, pillWidth);
+			if (hasRight) {
+				ImGui::SetCursorScreenPos(ImVec2(track.x + pillWidth + gap, track.y));
+				drawPage(right, pillWidth);
+			}
+			ImGui::SetCursorScreenPos(ImVec2(track.x, track.y + rowHeight + gap));
+		};
+		drawPair(MenuPageIds::kPresets, MenuPageIds::kCSEditor);
+		drawPair("Screenshot", "WeatherPicker");
+		drawPair(MenuPageIds::kProfiling, MenuPageIds::kSettings);
+		ImGui::Unindent(inset);
+		ImGui::Spacing();
+
+		static std::string previousPage = "Home";
+		const bool settingsOpen = GetMenuId(menuList[selectedMenu]) == MenuPageIds::kSettings;
+		if (!settingsOpen)
+			previousPage = GetMenuId(menuList[selectedMenu]);
+		if (settingsOpen) {
+			if (DrawBackRow()) {
+				const auto back = pageIndex(previousPage);
+				selectedMenu = back < menuList.size() ? back : pageIndex(MenuPageIds::kHome);
+			}
+			if (ImGui::BeginChild("##SettingsNavScroll")) {
+				drawSettingsNav();
+				ImGui::Dummy(ImVec2(0.0f, inset));
+				if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::IsAnyItemActive() &&
+					ImGui::GetCurrentContext()->ActiveIdPreviousFrame == 0 && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+					globals::menu->ConsumeEscape();
+					const auto back = pageIndex(previousPage);
+					selectedMenu = back < menuList.size() ? back : pageIndex(MenuPageIds::kHome);
+				}
+			}
+			ImGui::EndChild();
+		} else {
+			if (ImGui::BeginChild("##FeatureListScroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollWithMouse)) {
+				const auto first = std::ranges::find_if(menuList, [](const auto& entry) { return !std::holds_alternative<BuiltInMenu>(entry); });
+				const float headerPad = first != menuList.end() && std::holds_alternative<CategoryHeader>(*first) ?
+				                            ThemeManager::Constants::CATEGORY_HEADER_PAD * scale * 0.5f :
+				                            0.0f;
+				ImGui::SetCursorPosY(ImGui::GetCursorPosY() + GetListTextTop() - headerPad);
+				const auto filter = globals::menu->GetSettings().FeatureListFilter & FeatureListFilter::kKnown;
+				if (filter != 0)
+					globals::state->PrimeUserEdits();
+				const auto matches = [&](Feature* feature) {
+					if (feature->GetShortName() == "Screenshot" || feature->GetShortName() == "WeatherPicker")
+						return false;
+					return Util::FeatureMatchesSearch(feature, featureSearch) &&
+					       PassesFilter(GetFilterBits(feature), filter);
+				};
+				bool expanded = true;
+				bool hasMatches = false;
+				std::vector<float> rowTops;
+				rowTops.reserve(menuList.size());
+				const auto drawRow = [&](auto&& draw) {
+					const float top = ImGui::GetCursorPosY();
+					draw();
+					if (ImGui::GetCursorPosY() > top)
+						rowTops.push_back(top);
+				};
+				float sortTextTop = ImGui::GetCursorScreenPos().y + headerPad;
+				bool sortPositionSet = false;
+				for (size_t i = 0; i < menuList.size(); ++i) {
+					if (std::holds_alternative<BuiltInMenu>(menuList[i]))
+						continue;
+					if (const auto* category = std::get_if<CategoryHeader>(&menuList[i])) {
+						int count = 0;
+						for (size_t next = i + 1; next < menuList.size(); ++next) {
+							const auto* feature = std::get_if<Feature*>(&menuList[next]);
+							if (!feature)
+								break;
+							count += matches(*feature);
+						}
+						if (count == 0)
+							continue;
+						if (!sortPositionSet) {
+							sortTextTop = ImGui::GetCursorScreenPos().y + ThemeManager::Constants::CATEGORY_HEADER_PAD * scale * 0.5f;
+							sortPositionSet = true;
+						}
+						drawRow([&] { ListMenuVisitor{ i, selectedMenu, categoryExpansionStates, showVersions }(CategoryHeader{ category->name, count }); });
+						expanded = categoryExpansionStates[category->name];
+						continue;
+					}
+					if (std::holds_alternative<std::string>(menuList[i])) {
+						expanded = true;
+						drawRow([&] { std::visit(ListMenuVisitor{ i, selectedMenu, categoryExpansionStates, showVersions }, menuList[i]); });
+						continue;
+					}
+					if (const auto* feature = std::get_if<Feature*>(&menuList[i]); feature && matches(*feature)) {
+						hasMatches = true;
+						if (!sortPositionSet && !globals::state->IsFeatureFavorite((*feature)->GetShortName())) {
+							sortTextTop = ImGui::GetCursorScreenPos().y;
+							sortPositionSet = true;
+						}
+						if (expanded)
+							drawRow([&] { std::visit(ListMenuVisitor{ i, selectedMenu, categoryExpansionStates, showVersions }, menuList[i]); });
+						if (!sortPositionSet)
+							sortTextTop = ImGui::GetCursorScreenPos().y;
+					}
+				}
+				if (!hasMatches && filter != 0) {
+					BrowserUI::EmptyState(T("menu.features.no_matches", "No features match"),
+						T("menu.features.no_matches_hint", "Turn off a filter to list more features."));
+					if (BrowserUI::Link("##ClearFilters", T("menu.features.clear_filters", "Clear filters")))
+						globals::menu->GetSettings().FeatureListFilter = 0;
+				}
+				ImGui::Dummy(ImVec2(0.0f, inset));
+				SnapScrollToRows(rowTops);
+				DrawFloatingSortButton(sortTextTop);
+			}
+			ImGui::EndChild();
+		}
 	}
 	ImGui::EndChild();
-	ImGui::PopStyleColor();
+}
+
+void FeatureListRenderer::RenderBuiltInRow(const BuiltInMenu& menu, size_t listId, size_t& selectedMenu, float width, bool compact)
+{
+	ImGui::PushID(menu.canonicalId.c_str());
+	if (menu.canonicalId == MenuPageIds::kCSEditor) {
+		const bool canOpen = EditorWindow::CanBeOpen();
+		if (DrawNavRow(menu, false, !canOpen, width, compact)) {
+			if (canOpen) {
+				auto* editor = EditorWindow::GetSingleton();
+				if (editor->open)
+					editor->RequestBrowserMode(EditorWindow::BrowserMode::Editor);
+				else
+					CSEditor::OpenEditorWindow();
+			} else
+				EditorWindow::GetSingleton()->WarnOpeningBlocked();
+		}
+	} else if (DrawNavRow(menu, selectedMenu == listId, false, width, compact))
+		selectedMenu = listId;
+	ImGui::PopID();
 }
 
 void FeatureListRenderer::RenderRightColumn(
 	const std::vector<MenuFuncInfo>& menuList,
 	size_t selectedMenu,
-	std::string& pendingFeatureSelection,
-	const Hooks& hooks)
+	std::string& pendingFeatureSelection, const Hooks* hooks)
 {
+	ImGui::TableNextColumn();
+
 	if (selectedMenu < menuList.size()) {
-		// A newly opened page fades in; the key is the page itself, so a rebuilt list does not restart it
-		const ImGuiID pageId = std::visit(
-			[](const auto& entry) -> ImGuiID {
-				using Entry = std::decay_t<decltype(entry)>;
-				if constexpr (std::is_same_v<Entry, FeatureListRenderer::BuiltInMenu>)
-					return ImGui::GetID(entry.id.data(), entry.id.data() + entry.id.size());
-				else if constexpr (std::is_same_v<Entry, Feature*>)
-					return ImGui::GetID(entry);
-				else
-					return 0;
-			},
-			menuList[selectedMenu]);
-		Util::Anim::PageFade fade(pageId);
+		const auto* feature = std::get_if<Feature*>(&menuList[selectedMenu]);
+		SceneSettingsUI::UpdateFeaturePage(feature ? *feature : nullptr);
+		Util::Anim::PageFade fade(ImGui::GetID(GetMenuId(menuList[selectedMenu]).c_str()));
 		std::visit(DrawMenuVisitor{ pendingFeatureSelection, hooks }, menuList[selectedMenu]);
-	} else if (g_detachedFeature) {
-		Util::Anim::PageFade fade(ImGui::GetID(g_detachedFeature));
-		DrawMenuVisitor{ pendingFeatureSelection, hooks }(g_detachedFeature);
 	} else {
-		BrowserUI::EmptyState(T("menu.features.select_item_left", "Please select an item on the left."));
+		ImGui::TextDisabled("%s", T("menu.features.select_item_left", "Please select an item on the left."));
 	}
 }
 
-void FeatureListRenderer::ListMenuVisitor::operator()(const BuiltInMenu&)
+void FeatureListRenderer::ListMenuVisitor::operator()(const BuiltInMenu& menu)
 {
-	// Built-in pages are the page switcher's segments, never list rows
+	RenderBuiltInRow(menu, listId, selectedMenuRef);
 }
 
 void FeatureListRenderer::ListMenuVisitor::operator()(const std::string& label)
@@ -1275,19 +1136,21 @@ void FeatureListRenderer::ListMenuVisitor::operator()(const std::string& label)
 
 void FeatureListRenderer::ListMenuVisitor::operator()(const CategoryHeader& header)
 {
+	// Get expansion state from the persisted map
 	bool isExpanded = categoryExpansionStates[header.name];
+
+	// Draw category header with custom styling using util:UI function
+	// Use Heading font for category headers
 	{
 		MenuFonts::FontRoleGuard fontGuard(Menu::FontRole::Heading);
-		const int count = Menu::categoryCounts[header.name];
 		const auto categoryLabel = TranslateCategory(header.name);
-		Util::DrawCategoryHeader(header.name.c_str(), categoryLabel.c_str(), isExpanded, count);
+		Util::DrawCategoryHeader(header.name.c_str(), categoryLabel.c_str(), isExpanded, header.count);
 	}
 
-	// The list adds or drops the category's features on its next rebuild
-	if (isExpanded != categoryExpansionStates[header.name]) {
-		categoryExpansionStates[header.name] = isExpanded;
-		g_menuListDirty = true;
-	}
+	// Update expansion state
+	if (categoryExpansionStates[header.name] != isExpanded)
+		ImGui::MarkIniSettingsDirty();
+	categoryExpansionStates[header.name] = isExpanded;
 }
 
 void FeatureListRenderer::ListMenuVisitor::operator()(Feature* feat)
@@ -1296,59 +1159,126 @@ void FeatureListRenderer::ListMenuVisitor::operator()(Feature* feat)
 
 	const auto featureName = feat->GetShortName();
 	ImGui::PushID(featureName.c_str());
-	const bool isDisabled = globals::state->IsFeatureDisabled(featureName);
-	const bool isLoaded = feat->loaded;
-	const bool hasFailedMessage = !feat->failedLoadedMessage.empty();
-	const auto& palette = globals::menu->GetSettings().Theme.StatusPalette;
+	bool isDisabled = globals::state->IsFeatureDisabled(featureName);
+	bool isLoaded = feat->loaded;
+	bool hasFailedMessage = !feat->failedLoadedMessage.empty();
+	auto& themeSettings = globals::menu->GetSettings().Theme;
 
 	ImVec4 textColor;
-	if (isDisabled)
-		textColor = palette.Disable;
-	else if (isLoaded)
-		textColor = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-	else if (hasFailedMessage)
-		textColor = feat->version.empty() ? palette.Disable : palette.Error;
-	else  // Installed but not loaded: pending a restart (green); otherwise simply missing (grey)
-		textColor = feat->installed ? palette.RestartNeeded : palette.Disable;
 
-	// The ID comes from the short name, so it survives a language change.
-	// Alphabetical order has no category headers, so each row carries its category icon in a fixed column left of the name.
-	const bool showCategoryIcon = globals::menu->GetSettings().FeatureListSort == Menu::FeatureSortMode::Alphabetical;
-	const float iconColumn = ImGui::GetTextLineHeight() * ThemeManager::Constants::FEATURE_ROW_CATEGORY_ICON_SCALE;
-	const float spaceWidth = ImGui::CalcTextSize(" ").x;
-	const std::string iconPad = showCategoryIcon ? std::string(static_cast<size_t>(std::ceil((iconColumn + spaceWidth) / spaceWidth)), ' ') : std::string();
-	ImGui::PushStyleColor(ImGuiCol_Text, textColor);
-	if (Util::Selectable(std::format("{}{} ###Row", iconPad, feat->GetDisplayName()).c_str(), selectedMenuRef == listId))
-		selectedMenuRef = listId;
-	ImGui::PopStyleColor();
-	if (showCategoryIcon) {
-		if (auto* texture = Util::GetCategoryIcon(std::string(feat->GetCategory()).c_str())) {
-			// Drawn in the space the label's leading pad leaves
-			const ImVec2 itemMin = ImGui::GetItemRectMin();
-			const float textX = itemMin.x + Util::Surface::ListHighlightTextInset();
-			const float pad = (ImGui::GetItemRectSize().y - iconColumn) * 0.5f;
-			ImGui::GetWindowDrawList()->AddImage(texture, ImVec2(textX, itemMin.y + pad),
-				ImVec2(textX + iconColumn, itemMin.y + pad + iconColumn), ImVec2(0, 0), ImVec2(1, 1),
-				ImGui::GetColorU32(IM_COL32_WHITE, ThemeManager::Constants::FEATURE_ROW_CATEGORY_ICON_ALPHA));
-		}
+	// Determine the text color based on the state
+	if (isDisabled) {
+		textColor = themeSettings.StatusPalette.Disable;
+	} else if (feat->GetUnavailableMessage()) {
+		textColor = themeSettings.StatusPalette.Error;
+	} else if (isLoaded) {
+		textColor = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+	} else if (hasFailedMessage) {
+		textColor = feat->version.empty() ? themeSettings.StatusPalette.Disable : themeSettings.StatusPalette.Error;
+	} else if (!feat->conflictMessage.empty()) {
+		textColor = themeSettings.StatusPalette.Warning;
+	} else {
+		// Installed but not loaded means the feature is only pending a restart (green),
+		// otherwise it is simply missing (grey).
+		textColor = feat->installed ? themeSettings.StatusPalette.RestartNeeded : themeSettings.StatusPalette.Disable;
 	}
-	if (g_scrollToSelection && selectedMenuRef == listId && !ImGui::IsItemVisible())
-		ImGui::SetScrollHereY();
+
+	// Create selectable item with semantic color
+	const float edgeInset = std::max(ImGui::GetStyle().FramePadding.x, ThemeManager::Constants::ANIM_SELECTED_BAR_WIDTH * Util::GetUIScale());
+	ImGui::SetCursorPosX(ImGui::GetCursorPosX() + edgeInset);
+	const float rowTop = ImGui::GetCursorScreenPos().y;
+	const float rowHeight = ImGui::GetTextLineHeight();
+	const auto status = globals::state->GetSettingsStatus(feat);
+	const bool highlighted = status.user || status.preset;
+	auto* drawList = ImGui::GetWindowDrawList();
+	// The selectable uses its own splitter for the animated selection.
+	static ImDrawListSplitter background;
+	if (highlighted) {
+		background.Split(drawList, 2);
+		background.SetCurrentChannel(drawList, 1);
+	}
+	ImGui::PushStyleColor(ImGuiCol_Text, textColor);
+	if (Util::Selectable(fmt::format("{} ###{}", feat->GetDisplayName(), featureName).c_str(), selectedMenuRef == listId, ImGuiSelectableFlags_SpanAllColumns)) {
+		selectedMenuRef = listId;
+	}
+	ImGui::PopStyleColor();
+	if (highlighted) {
+		using C = ThemeManager::Constants;
+		const auto color = status.user ? Util::Colors::GetSuccess() : Util::Colors::GetWarning();
+		const auto min = ImGui::GetItemRectMin();
+		const auto max = ImGui::GetItemRectMax();
+		const float fade = std::min(rowHeight, (max.x - min.x) * C::FEATURE_ROW_EDIT_FADE_LIMIT);
+		const float peak = min.x + fade;
+		const float radius = std::min({ ImGui::GetStyle().FrameRounding, fade, (max.y - min.y) * 0.5f });
+		background.SetCurrentChannel(drawList, 0);
+		const int first = drawList->VtxBuffer.Size;
+		// Start the triangle fan at the fade boundary so neither gradient crosses it.
+		drawList->PathLineTo({ peak, min.y });
+		drawList->PathArcToFast({ max.x - radius, min.y + radius }, radius, 9, 12);
+		drawList->PathArcToFast({ max.x - radius, max.y - radius }, radius, 0, 3);
+		drawList->PathLineTo({ peak, max.y });
+		drawList->PathArcToFast({ min.x + radius, max.y - radius }, radius, 3, 6);
+		drawList->PathArcToFast({ min.x + radius, min.y + radius }, radius, 6, 9);
+		drawList->PathFillConvex(ImGui::GetColorU32(ImVec4(color.x, color.y, color.z, color.w * C::LIST_HIGHLIGHT_FILL_ALPHA)));
+		drawList->AddRect(min, max, ImGui::GetColorU32(ImVec4(color.x, color.y, color.z, color.w * C::FEATURE_ROW_EDIT_ALPHA)),
+			radius, ImDrawFlags_None, C::CONTROL_OUTLINE_WIDTH * Util::GetUIScale());
+		for (int i = first; i < drawList->VtxBuffer.Size; ++i) {
+			auto& vertex = drawList->VtxBuffer[i];
+			const float x = vertex.pos.x;
+			const float strength = x < peak ? std::lerp(0.5f, 1.0f, ImSaturate((x - min.x) / std::max(1.0f, fade))) :
+			                                  ImSaturate((max.x - x) / std::max(1.0f, max.x - peak));
+			const auto alpha = static_cast<ImU32>(static_cast<float>(vertex.col >> IM_COL32_A_SHIFT) * strength);
+			vertex.col = (vertex.col & ~IM_COL32_A_MASK) | (alpha << IM_COL32_A_SHIFT);
+		}
+		background.Merge(drawList);
+	}
 	RenderRowContextMenu(feat);
 
-	// The stage badge sits right after the name, regardless of loaded state; the indicator icons follow it
+	// Drawn first, so a long name cannot push the lock past the edge of the list.
+	if (const auto lock = isLoaded ? Feature::FindSettingsLock(featureName) : Feature::SettingsLock{}) {
+		{
+			const float height = ImGui::GetTextLineHeight();
+			const Icons::GlyphRef glyph = Icons::TI(ICON_TI_LOCK);
+			Icons::FontGuard lockFont(glyph, ThemeManager::Constants::FEATURE_ROW_PIN_SCALE);
+			const ImVec2 lockBox(ImGui::CalcTextSize(glyph.utf8).x, height);
+			ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+			const ImVec2 origin(ImGui::GetCursorScreenPos().x, rowTop + (rowHeight - height) * 0.5f);
+			ImGui::SetCursorScreenPos(origin);
+			ImGui::Dummy(lockBox);
+			ImGui::GetWindowDrawList()->AddText(Icons::GetCenteredGlyphPos(origin, lockBox, glyph.utf8),
+				ImGui::GetColorU32(Util::Colors::GetWarning()), glyph.utf8);
+		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::TextUnformatted(I18n::GetSingleton()->Format("menu.features.controlled_by", { { "owner", lock.owner->GetDisplayName() } }, "Controlled by {owner}").c_str());
+			ImGui::TextUnformatted(lock.reason);
+		}
+	}
+
+	if (showVersions && globals::menu->GetSettings().FeatureListSort == Menu::FeatureSortMode::Alphabetical) {
+		if (const auto icon = Util::GetCategoryIcon(feat->GetCategory())) {
+			ImGui::SameLine();
+			const float iconSize = ImGui::GetTextLineHeight();
+			ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, rowTop + (rowHeight - iconSize) * 0.5f));
+			ImGui::Image(icon, ImVec2(iconSize, iconSize));
+		}
+	}
+
+	// Display the stage marker behind the name, regardless of loaded state
 	if (const auto stage = feat->GetReleaseStage(); stage != Feature::ReleaseStage::Release) {
-		ImGui::SameLine(0.0f, 0.0f);
-		DrawStageBadge(stage, ImGui::GetTextLineHeight());
+		MenuFonts::FontRoleGuard badgeFont(Menu::FontRole::Subtext);
+		BrowserUI::InlineBadge(stage == Feature::ReleaseStage::Alpha ? T("menu.features.badge_alpha", "Alpha") : T("menu.features.badge_beta", "Beta"),
+			Feature::GetReleaseStageColor(stage), rowHeight, rowTop);
 	}
 
 	// Indicator icons stack after the name and badge: a standard gap before the first, a space between the rest
 	const float lineHeight = ImGui::GetTextLineHeight();
+	const float spaceWidth = ImGui::CalcTextSize(" ").x;
 	bool firstIcon = true;
 	const auto nextIconBox = [&](float width) {
 		ImGui::SameLine(0.0f, firstIcon ? -1.0f : spaceWidth);
 		firstIcon = false;
-		const ImVec2 origin = ImGui::GetCursorScreenPos();
+		const ImVec2 origin(ImGui::GetCursorScreenPos().x, rowTop + (rowHeight - lineHeight) * 0.5f);
+		ImGui::SetCursorScreenPos(origin);
 		ImGui::Dummy(ImVec2(width, lineHeight));
 		return origin;
 	};
@@ -1372,19 +1302,20 @@ void FeatureListRenderer::ListMenuVisitor::operator()(Feature* feat)
 	if (auto* sceneManager = globals::sceneSettingsManager; sceneManager->HasAnySceneEntriesForFeature(featureName)) {
 		const bool applying = sceneManager->IsFeatureOverridingBase(featureName);
 		indicatorDot(ImGui::GetColorU32(Util::Colors::GetInfo()), applying);
-		Util::HoverTip(applying ?
-						   T("menu.features.scene_indicator_overriding",
-							   "Scene Manager is overriding settings here. Blue settings show its values.") :
-						   T("menu.features.scene_indicator_configured",
-							   "Has Scene Manager settings for other times, weathers or locations."));
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextUnformatted(applying ?
+									   T("menu.features.scene_indicator_overriding",
+										   "Scene Manager is overriding settings here. Blue settings show its values.") :
+									   T("menu.features.scene_indicator_configured",
+										   "Has Scene Manager settings for other times, weathers or locations."));
 
 		if (sceneManager->HasSketches(featureName)) {
 			indicatorDot(ImGui::GetColorU32(Util::Colors::GetSuccess()), true);
-			Util::HoverTip(T("menu.features.scene_indicator_sketched",
-				"Has settings sketched over the Scene Manager's values. They revert once you leave this feature."));
+			if (auto _tt = Util::HoverTooltipWrapper())
+				ImGui::TextUnformatted(T("menu.features.scene_indicator_sketched",
+					"Has settings sketched over the Scene Manager's values. They revert once you leave this feature."));
 		}
 	}
-
 	ImGui::PopID();
 }
 
@@ -1394,7 +1325,6 @@ void FeatureListRenderer::ListMenuVisitor::RenderRowContextMenu(Feature* feat) c
 		return;
 
 	{
-		// Scoped so the font pops before EndPopup closes the popup
 		MenuFonts::FontRoleGuard menuFont(Menu::FontRole::Body);
 		auto* state = globals::state;
 		const auto featureName = feat->GetShortName();
@@ -1407,14 +1337,31 @@ void FeatureListRenderer::ListMenuVisitor::RenderRowContextMenu(Feature* feat) c
 		if (!isLoaded)
 			Util::AddTooltip(T("menu.features.pin_needs_loaded", "Only loaded features can be pinned"), Util::kTooltipWhenDisabled);
 
-		// The same condition as the feature page's Restore Defaults, plus something to restore
-		const bool canRestore = isLoaded && !isDisabled && feat->UsesMainSettings();
-		if (ImGui::MenuItem(T("menu.features.restore_defaults", "Restore Defaults"), nullptr, false, canRestore && state->HasUserEdits(feat))) {
-			RestoreFeatureDefaults(hooks, feat);
+		if (SceneSettingsUI::CanEditFeaturePage(feat)) {
+			const bool editing = SceneSettingsUI::IsFeatureToolbarOpen(featureName);
+			if (ImGui::MenuItem(T("feature.scene_manager.name", "Scene Manager"), nullptr, editing, isLoaded && !isDisabled)) {
+				if (editing)
+					SceneSettingsUI::HideFeaturePageEditing(featureName);
+				else {
+					globals::menu->SelectFeatureMenu(featureName);
+					SceneSettingsUI::BeginFeaturePageEditing(feat);
+				}
+			}
 		}
-		Util::AddTooltip(canRestore ? T("menu.features.restore_defaults_tooltip", "Restore defaults: clears your edits to this feature, back to what defaults and your Baseline presets set") :
+
+		// Row actions always target the entire feature.
+		const bool canRestore = isLoaded && !isDisabled && feat->UsesMainSettings();
+		const auto status = state->GetSettingsStatus(feat);
+		if (ImGui::MenuItem(T("menu.features.restore_defaults", "Restore Defaults"), nullptr, false,
+				canRestore && status.restoreDefaults)) {
+			globals::state->RestoreFeatureLayers(feat);
+		}
+		Util::AddTooltip(canRestore ? T("menu.features.restore_defaults_tooltip", "Restore this feature's defaults, taking priority over Base Settings presets until you reapply them.") :
 									  T("menu.features.restore_unavailable", "Only loaded features that keep their settings in the user config can be restored"),
 			Util::kTooltipWhenDisabled);
+		if (ImGui::MenuItem(T("menu.reapply_preset_settings", "Reapply Preset Settings"), nullptr, false,
+				canRestore && status.applyPreset))
+			feat->ReapplyOverrideSettings();
 
 		if (ImGui::MenuItem(T("menu.features.load_at_boot", "Load at Boot"), nullptr, !isDisabled)) {
 			const bool enabled = feat->ToggleAtBootSetting();
@@ -1432,11 +1379,6 @@ void FeatureListRenderer::ListMenuVisitor::RenderRowContextMenu(Feature* feat) c
 void FeatureListRenderer::DrawMenuVisitor::operator()(const BuiltInMenu& menu)
 {
 	if (ImGui::BeginChild("##FeatureConfigFrame", { 0, 0 }, true)) {
-		if (menu.showHeader) {
-			BrowserUI::PageHeader(menu.icon, menu.name.c_str(), menu.hint.c_str(), menu.id == MenuPageIds::kProfiling);
-			ImGui::Separator();
-			ImGui::Spacing();
-		}
 		menu.func();
 	}
 	ImGui::EndChild();
@@ -1444,244 +1386,208 @@ void FeatureListRenderer::DrawMenuVisitor::operator()(const BuiltInMenu& menu)
 
 void FeatureListRenderer::DrawMenuVisitor::operator()(const std::string&)
 {
-	// Labels are never selectable
+	// std::unreachable() from c++23
+	// you are not supposed to have selected a label!
 }
 
 void FeatureListRenderer::DrawMenuVisitor::operator()(const CategoryHeader&)
 {
-	BrowserUI::EmptyState(T("menu.features.select_feature_left", "Please select a feature from the left."));
+	// Category headers are not selectable in the right panel
+	ImGui::TextDisabled("%s", T("menu.features.select_feature_left", "Please select a feature from the left."));
 }
 
 void FeatureListRenderer::DrawMenuVisitor::operator()(Feature* feat)
 {
-	if (ImGui::BeginChild("##FeatureConfigFrame", { 0, 0 }, true))
-		DrawFeatureContent(feat);
-	ImGui::EndChild();
-	// Outside the child window so the warning can appear as a top-level popup
-	DrawConstraintWarningDialog(pendingFeatureSelection);
-}
-
-void FeatureListRenderer::DrawMenuVisitor::DrawFeatureContent(Feature* feat, bool showHeader)
-{
-	const bool isDisabled = globals::state->IsFeatureDisabled(feat->GetShortName());
-	const bool isLoaded = feat->loaded;
-	const bool hasFailedMessage = !feat->failedLoadedMessage.empty();
-
-	if (hooks.onFeatureShown)
-		hooks.onFeatureShown(feat);
-
-	if (showHeader)
-		RenderFeatureHeader(feat, isDisabled, isLoaded);
-	RenderFeatureSettings(feat, isDisabled, isLoaded, hasFailedMessage);
-}
-
-void FeatureListRenderer::DrawEmbeddedFeaturePage(Feature* feat)
-{
-	static const Hooks noHooks{};
-	std::string pendingFeatureSelection;
-	// No title bar here: the page it sits on already names it, and its tools live on the page's cards
-	DrawMenuVisitor{ pendingFeatureSelection, g_activeHooks ? *g_activeHooks : noHooks }.DrawFeatureContent(feat, false);
-	DrawConstraintWarningDialog(pendingFeatureSelection);
-	if (!pendingFeatureSelection.empty())
-		globals::menu->SelectFeatureMenu(pendingFeatureSelection);
-}
-
-void FeatureListRenderer::RunFeatureCommand(Feature* feat, const std::function<void()>& command)
-{
-	if (g_activeHooks && g_activeHooks->runFeatureCommand)
-		g_activeHooks->runFeatureCommand(feat, command);
-	else
-		command();
-}
-
-namespace
-{
-	/** @brief Table of a feature's edited settings with their current and base values, for the Modified chip's tooltip. */
-	void RenderUserEditsList(Feature* feat)
-	{
-		const auto edits = globals::state->GetUserEdits(feat);
-		const auto* base = globals::state->GetFeatureBase(feat->GetName());
-		const auto rows = Util::Settings::GetExportSettings(feat->GetShortName(), edits);
-		if (rows.empty() || !ImGui::BeginTable("##UserEdits", 3, ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg))
-			return;
-		ImGui::TableSetupColumn(T("menu.features.modified_list_setting", "Setting"));
-		ImGui::TableSetupColumn(T("menu.features.modified_list_value", "Value"));
-		ImGui::TableSetupColumn(T("menu.features.modified_list_default", "Default"));
-		ImGui::TableHeadersRow();
-		for (const auto& row : rows) {
-			const nlohmann::json::json_pointer pointer(row.path);
-			ImGui::TableNextRow();
-			ImGui::TableNextColumn();
-			ImGui::TextUnformatted(row.label.c_str());
-			ImGui::TableNextColumn();
-			ImGui::TextUnformatted(Util::Settings::FormatValue(edits.at(pointer)).c_str());
-			ImGui::TableNextColumn();
-			if (base && base->contains(pointer))
-				ImGui::TextDisabled("%s", Util::Settings::FormatValue(base->at(pointer)).c_str());
-		}
-		ImGui::EndTable();
-	}
-}
-
-void FeatureListRenderer::DrawMenuVisitor::RenderFeatureHeader(Feature* feat, bool isDisabled, bool isLoaded)
-{
-	auto& themeSettings = globals::menu->GetSettings().Theme;
+	SettingHint hint;
+	const auto previousHint = std::exchange(currentSettingHint, &hint);
+	const SKSE::stl::scope_exit restoreHint([previousHint]() noexcept { currentSettingHint = previousHint; });
+	if (hooks && hooks->onFeatureShown)
+		hooks->onFeatureShown(feat);
 	const auto featureName = feat->GetShortName();
-	const ImGuiStyle& style = ImGui::GetStyle();
-
-	const float buttonSpacing = ThemeManager::Constants::BUTTON_SPACING;
-	const float iconSize = ImGui::GetFrameHeight();
-	const float bootToggleWidth = iconSize * ThemeManager::Constants::FEATURE_TOGGLE_WIDTH_RATIO;
-	const float bootToggleHeight = iconSize * ThemeManager::Constants::FEATURE_TOGGLE_HEIGHT_RATIO;
-
-	const bool canExport = !isDisabled && isLoaded && FeatureOverwritesPanel::HasExportableSettings(feat);
-	// Restore clears the user's edits in the user config, which a feature with its own store does not use.
-	const bool canRestore = !isDisabled && isLoaded && feat->UsesMainSettings();
-	// Offered while the user's edits hide values one of their Baseline packs sets.
-	const bool canUseBaselines = canRestore && globals::state->HasEditsUnderBaselines(feat);
-
-	// The boot toggle is labelled so it does not read as an on/off switch for the effect itself
-	const char* bootLabel = T("menu.features.load_at_boot", "Load at Boot");
-	const float bootLabelWidth = [bootLabel] {
-		MenuFonts::FontRoleGuard subtext(Menu::FontRole::Subtext);
-		return ImGui::CalcTextSize(bootLabel).x;
-	}();
-
-	// Right side: pin, overflow menu, then the boot toggle; the caption is the first thing to go when space runs out
-	const float iconButtonsWidth = isLoaded ? (iconSize + buttonSpacing) * 2.0f : 0.0f;
-	const float controlsCompactWidth = iconButtonsWidth + bootToggleWidth;
-	const float controlsFullWidth = controlsCompactWidth + bootLabelWidth + style.ItemInnerSpacing.x;
-
-	const auto description = feat->GetFeatureSummary().first;
-
-	// Quiet marker while the feature differs from its defaults; clicking restores them like the actions menu does
-	const bool showModified = canRestore && globals::state->HasUserEdits(feat);
-	const char* modifiedLabel = T("menu.features.modified_chip", "Modified");
-	const ImVec4 secondary = Util::Colors::GetSecondary();
-	float chipFullWidth = 0.0f;
-	float chipIconWidth = 0.0f;
-	if (showModified) {
-		MenuFonts::FontRoleGuard subtext(Menu::FontRole::Subtext);
-		chipFullWidth = BrowserUI::MeasureChip(modifiedLabel, true);
-		chipIconWidth = BrowserUI::MeasureChip("", true);
+	const bool disabled = globals::state->IsFeatureDisabled(featureName);
+	if (feat->loaded && feat->UsesMainSettings() && !disabled && !SceneSettingsUI::IsFeaturePageEditing(feat))
+		globals::menu->WatchFeatureUndo(feat);
+	const auto& style = ImGui::GetStyle();
+	const float railWidth = BrowserUI::IconButtonSize() + style.FramePadding.x * 2.0f;
+	const bool showRail = featureName != "SceneManager";
+	ImGui::PushID(featureName.c_str());
+	if (ImGui::BeginChild("##FeatureConfigFrame", ImVec2(0, 0), true,
+			ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+		const float width = std::max(ImGui::GetFontSize(), ImGui::GetContentRegionAvail().x - (showRail ? railWidth + style.ItemSpacing.x : 0.0f));
+		if (ImGui::BeginChild("##FeaturePageContent", ImVec2(width, 0), false,
+				ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground)) {
+			if (showRail)
+				RenderFeatureHeader(feat, feat->loaded);
+			SceneSettingsUI::DrawFeaturePageControls(feat, !disabled && feat->loaded);
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(style.ItemSpacing.x, 0.0f));
+			const bool settingsVisible = ImGui::BeginChild("##FeatureSettingsScroll", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoBackground);
+			ImGui::PopStyleVar();
+			if (settingsVisible) {
+				if (!showRail) {
+					const auto start = ImGui::GetCursorPos();
+					RenderFeatureHeader(feat, feat->loaded);
+					const auto afterHeader = ImGui::GetCursorPos();
+					ImGui::SetCursorPos(ImVec2(start.x + ImGui::GetContentRegionAvail().x - BrowserUI::IconButtonSize() - style.FramePadding.x,
+						start.y + style.FramePadding.y));
+					RenderFavoriteButton(feat);
+					ImGui::SetCursorPos(afterHeader);
+				}
+				RenderFeatureSettings(feat, disabled, feat->loaded, !feat->failedLoadedMessage.empty());
+			}
+			ImGui::EndChild();
+		}
+		ImGui::EndChild();
+		if (showRail) {
+			ImGui::SameLine();
+			RenderFeatureActions(feat, disabled, feat->loaded);
+		}
 	}
+	ImGui::EndChild();
+	ImGui::PopID();
+	DrawConstraintWarningDialog(pendingFeatureSelection);
+}
 
-	// What the feature's own passes cost per frame; opens the breakdown. Only features with timed passes show it.
-	const bool showCost = !isDisabled && isLoaded;
+void FeatureListRenderer::DrawMenuVisitor::RenderFeatureHeader(Feature* feat, bool loaded)
+{
+	auto [description, details] = feat->GetFeatureSummary();
+	const auto stage = feat->GetReleaseStage();
+	const auto featureName = feat->GetShortName();
+	const bool showCost = loaded && feat != &globals::features::csEditor && !globals::state->IsFeatureDisabled(featureName);
 	const float costChipWidth = showCost ? ProfilingRenderer::MeasureFeatureCostChip(featureName) : 0.0f;
 
-	// The toolbar is laid out once the title block's real width is known, so it can shrink or wrap instead of overlapping it
+	// The cost chip follows the title, or drops under it when the title leaves no room
 	const auto drawToolbar = [&](const FeatureHeaderSlot& slot) {
-		const auto layout = ChooseFeatureToolbarLayout(slot.availableWidth,
-			{ .title = slot.trailingX - slot.titleMin.x,
-				.gap = style.ItemSpacing.x,
-				.chipFull = chipFullWidth,
-				.chipIcon = chipIconWidth,
-				.costChip = costChipWidth,
-				.controlsFull = controlsFullWidth,
-				.controlsCompact = controlsCompactWidth });
-
-		// On the title's line the chips hug the baseline and the controls centre on the title; on their own row all share it
-		const float chipY = layout.ownRow ? slot.belowTitle.y : slot.titleMin.y + slot.titleHeight - iconSize;
-		const float rowY = layout.ownRow ? slot.belowTitle.y : slot.titleMin.y + (slot.titleHeight - iconSize) * 0.5f;
-
-		// Chips run left to right from the title's end, or from the left edge on their own row
-		float chipX = layout.ownRow ? slot.titleMin.x : slot.trailingX;
-
-		if (showModified) {
-			ImGui::SetCursorScreenPos(ImVec2(chipX, chipY));
-			bool restore = false;
-			{
-				MenuFonts::FontRoleGuard subtext(Menu::FontRole::Subtext);
-				ImGui::PushStyleColor(ImGuiCol_Text, secondary);
-				restore = BrowserUI::Chip("##FeatureModified", layout.chipLabel ? modifiedLabel : "", Icons::TI(ICON_TI_PENCIL), &secondary);
-				ImGui::PopStyleColor();
-			}
-			chipX = ImGui::GetItemRectMax().x + style.ItemSpacing.x;
-			if (auto _tt = Util::HoverTooltipWrapper()) {
-				if (!layout.chipLabel)
-					ImGui::TextUnformatted(modifiedLabel);
-				ImGui::TextUnformatted(T("menu.features.modified_chip_tooltip", "Differs from the defaults and your Baseline presets. Click to restore defaults."));
-				if (ImGui::GetIO().KeyShift)
-					RenderUserEditsList(feat);
-				else
-					ImGui::TextDisabled("%s", T("menu.features.modified_chip_shift_hint", "Hold Shift to list the edited settings."));
-			}
-			if (restore)
-				RestoreDefaults(feat);
-		}
-
-		// The layout reserved its room, so the limit only guards the narrowest floor, where it stops at the header's edge
-		if (costChipWidth > 0.0f) {
-			ImGui::SetCursorScreenPos(ImVec2(chipX, chipY));
-			ProfilingRenderer::RenderFeatureCostChip(featureName, slot.titleMin.x + slot.availableWidth + 1.0f);
-		}
-
-		float x = slot.titleMin.x + slot.availableWidth - (layout.bootLabel ? controlsFullWidth : controlsCompactWidth);
-
-		if (isLoaded) {
-			ImGui::SetCursorScreenPos(ImVec2(x, rowY));
-			RenderFavoriteButton(feat);
-			x += iconSize + buttonSpacing;
-
-			ImGui::SetCursorScreenPos(ImVec2(x, rowY));
-			RenderActionsMenu(feat, canExport, canRestore, canUseBaselines);
-			x += iconSize + buttonSpacing;
-		}
-
-		// Enable/Disable at boot toggle, with its caption while it fits; one tooltip covers both
-		bool bootEnabled = !isDisabled;
-		ImGui::BeginGroup();
-		if (layout.bootLabel) {
-			MenuFonts::FontRoleGuard subtext(Menu::FontRole::Subtext);
-			ImGui::SetCursorScreenPos(ImVec2(x, rowY + (iconSize - ImGui::GetTextLineHeight()) * 0.5f));
-			ImGui::PushStyleColor(ImGuiCol_Text, secondary);
-			ImGui::TextUnformatted(bootLabel);
-			ImGui::PopStyleColor();
-			x += bootLabelWidth + style.ItemInnerSpacing.x;
-		}
-
-		// Apply disabled styling if feature has failed to load
-		const bool failed = !feat->failedLoadedMessage.empty();
-		if (failed)
-			ImGui::PushStyleColor(ImGuiCol_Text, themeSettings.StatusPalette.Error);
-
-		// The toggle is shorter than the icon buttons; centre it on them instead of aligning the tops
-		ImGui::SetCursorScreenPos(ImVec2(x, rowY + (iconSize - bootToggleHeight) * 0.5f));
-		if (Util::FeatureToggle("##BootToggle", &bootEnabled)) {
-			bool newState = feat->ToggleAtBootSetting();
-			logger::info("{}: {} at boot.", featureName, newState ? "Enabled" : "Disabled");
-		}
-
-		if (failed)
-			ImGui::PopStyleColor();
-		ImGui::EndGroup();
-
-		if (auto _tt = Util::HoverTooltipWrapper()) {
-			if (!layout.bootLabel)
-				ImGui::TextUnformatted(bootLabel);
-			ImGui::Text(
-				T("menu.features.boot_toggle_tooltip",
-					"Toggle feature loading at boot.\n"
-					"Current state: %s\n"
-					"Restart required for changes to take effect.\n"
-					"Disabling removes performance impact."),
-				bootEnabled ? T("menu.features.enabled", "Enabled") : T("menu.features.disabled", "Disabled"));
-		}
-
-		return layout.ownRow ? iconSize + style.ItemSpacing.y * 0.5f : 0.0f;
+		if (costChipWidth <= 0.0f)
+			return 0.0f;
+		const auto& style = ImGui::GetStyle();
+		const float iconSize = ImGui::GetFrameHeight();
+		const bool ownRow = slot.trailingX - slot.titleMin.x + costChipWidth > slot.availableWidth;
+		ImGui::SetCursorScreenPos(ownRow ? slot.belowTitle : ImVec2(slot.trailingX, slot.titleMin.y + slot.titleHeight - iconSize));
+		ProfilingRenderer::RenderFeatureCostChip(featureName, slot.titleMin.x + slot.availableWidth + 1.0f);
+		return ownRow ? iconSize + style.ItemSpacing.y * 0.5f : 0.0f;
 	};
 
-	// Title, version, toolbar and description; the toolbar callback runs between the title and the description
-	DrawFeatureHeader(feat->GetDisplayName(), isLoaded ? feat->version : "", description, feat->GetReleaseStage(), drawToolbar);
+	DrawFeatureHeader(feat->GetDisplayName(), loaded && !IsUtilityFeature(feat) ? feat->version : "", description,
+		stage, drawToolbar);
+}
 
-	const ImVec2 cursorPosAfterHeader = ImGui::GetCursorScreenPos();
+void FeatureListRenderer::DrawMenuVisitor::RenderFeatureActions(Feature* feat, bool disabled, bool loaded)
+{
+	const auto name = feat->GetShortName();
+	const auto& style = ImGui::GetStyle();
+	const float size = BrowserUI::IconButtonSize();
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, style.FramePadding);
+	ImGui::PushStyleColor(ImGuiCol_ChildBg, style.Colors[ImGuiCol_FrameBg]);
+	const bool visible = ImGui::BeginChild("##FeatureActionRail", ImVec2(size + style.FramePadding.x * 2.0f, 0),
+		ImGuiChildFlags_AlwaysUseWindowPadding, ImGuiWindowFlags_NoScrollbar);
+	ImGui::PopStyleColor();
+	ImGui::PopStyleVar();
+	if (visible) {
+		const float actionsHeight = std::max(1.0f, ImGui::GetContentRegionAvail().y - size - style.ItemSpacing.y);
+		if (ImGui::BeginChild("##FeatureActionButtons", ImVec2(0.0f, actionsHeight), ImGuiChildFlags_None,
+				ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar)) {
+			const auto action = [&](const char* id, Icons::GlyphRef icon, const char* label, bool enabled, bool selected, auto&& run,
+									const std::optional<Util::FeatureFlipImpact::Impact>& impact = std::nullopt) {
+				ImGui::BeginDisabled(!enabled);
+				if (BrowserUI::IconButton(id, icon, nullptr, selected,
+						impact ? ImGui::GetColorU32(FlipImpactDisplay::Color(impact->tier)) : 0))
+					run();
+				ImGui::EndDisabled();
+				if (impact) {
+					const auto details = FlipImpactDisplay::Tooltip(*impact);
+					DrawFeatureActionHint(label, details.c_str(), false, FlipImpactDisplay::Color(impact->tier));
+				} else {
+					DrawFeatureActionHint(label);
+				}
+			};
+			if (!feat->IsAlwaysEnabled())
+				action("##Boot", Icons::TI(ICON_TI_BULB), T("menu.features.enable_at_boot", "Enable at Boot"), true, !disabled, [&] { feat->ToggleAtBootSetting(); }, FlipImpactDisplay::Of(*feat));
+			RenderFavoriteButton(feat);
+			auto* manager = globals::sceneSettingsManager;
+			if (SceneSettingsUI::CanEditFeaturePage(feat))
+				action("##Scene", Icons::TI(ICON_TI_STACK_2), T("feature.scene_manager.name", "Scene Manager"), loaded && !disabled,
+					SceneSettingsUI::IsFeaturePageEditing(feat), [&] {
+						if (SceneSettingsUI::IsFeaturePageEditing(feat))
+							SceneSettingsUI::HideFeaturePageEditing();
+						else
+							SceneSettingsUI::BeginFeaturePageEditing(feat);
+					});
+			if (!SceneSettingsUI::IsFeaturePageEditing(feat) && manager->HasCurrentSceneSettingsForFeature(name)) {
+				bool active = !manager->IsFeaturePaused(name);
+				const auto origin = ImGui::GetCursorPos();
+				const ImVec2 toggleSize(size, size * ThemeManager::Constants::FEATURE_SCENE_TOGGLE_HEIGHT_RATIO);
+				ImGui::SetCursorPosY(origin.y + (size - toggleSize.y) * 0.5f);
+				if (Util::FeatureToggle("##PauseSceneSettings", &active, toggleSize))
+					manager->SetFeaturePaused(name, !active);
+				DrawFeatureActionHint(T("menu.features.scene_specific_settings", "Active Scene Settings"), active ?
+																											   T("menu.features.scene_active_tooltip", "Active - click to pause") :
+																											   T("menu.features.scene_paused_tooltip", "Paused - click to resume"));
+				ImGui::SetCursorPos(ImVec2(origin.x, origin.y + size + style.ItemSpacing.y));
+			}
+			const bool page = feat->HasScopedDefaultSettings() && !ImGui::GetIO().KeyShift;
+			const auto status = globals::state->GetSettingsStatus(feat, page);
+			if (feat->UsesMainSettings()) {
+				action("##Defaults", SettingsActionIcons::kRestoreDefaults, page ? T("menu.features.restore_defaults_tab", "Restore Defaults (Tab)") : T("menu.features.restore_defaults", "Restore Defaults"),
+					loaded && !disabled && status.restoreDefaults,
+					false, [&] { globals::state->RestoreFeatureLayers(feat, page); });
+				action("##RestoreSaved", SettingsActionIcons::kRestoreSaved, page ? T("menu.features.restore_saved_tab", "Restore Saved Settings (Tab)") : T("menu.restore_settings", "Restore Saved Settings"),
+					loaded && !disabled && status.restoreSaved,
+					false, [&] {
+						if (page)
+							feat->RestoreCurrentPageSavedSettings();
+						else
+							globals::state->RestoreSavedFeatureSettings(feat);
+					});
+			}
+			const auto pageKeys = page ? feat->GetCurrentPageSettingKeys() : std::vector<std::string>{};
+			if (feat->UsesMainSettings())
+				action("##ApplyBaseline", SettingsActionIcons::kReapplyOverride, page ? T("menu.features.reapply_preset_tab", "Reapply Preset Settings (Tab)") : T("menu.reapply_preset_settings", "Reapply Preset Settings"),
+					loaded && !disabled && status.applyPreset,
+					false, [&] {
+						if (page)
+							feat->ReapplyCurrentPageOverrideSettings();
+						else
+							feat->ReapplyOverrideSettings();
+					});
+			if (SceneSettingsUI::IsFeaturePageEditing(feat)) {
+				action("##ExportCS", SceneActionIcons::kExport, T("cs_editor.export_preset", "Export Preset..."),
+					loaded && !disabled, false, [&] {
+						if (manager->HasPendingContextEdit())
+							SceneSettingsUI::WarnPendingContextEdit();
+						else
+							PresetExportPanel::OpenCS(name, page ? std::optional{ pageKeys } : std::nullopt);
+					});
+			} else if (feat->UsesMainSettings()) {
+				action("##ExportBaseline", SceneActionIcons::kExport, T("cs_editor.export_preset", "Export Preset..."),
+					loaded && !disabled, false, [&] { PresetExportPanel::OpenBaseline(name, page ? std::optional{ pageKeys } : std::nullopt); });
+			}
+		}
+		ImGui::EndChild();
+		const bool showInformation = globals::menu->GetSettings().ShowSettingInformation;
+		const bool hasHint = showInformation && currentSettingHint && !currentSettingHint->message.empty();
+		auto informationColor = hasHint ? Util::Colors::GetInfo() : style.Colors[ImGuiCol_TextDisabled];
+		if (!showInformation)
+			informationColor.w *= style.DisabledAlpha * style.DisabledAlpha;
+		const ImU32 iconColor = ImGui::GetColorU32(informationColor);
+		const bool toggleInformation = showInformation ?
+		                                   BrowserUI::IconButton("##SettingInformation", Icons::TI(ICON_TI_EXCLAMATION_CIRCLE), nullptr, false, iconColor) :
+		                                   BrowserUI::PaintedIconButton("##SettingInformation", DrawDisabledSettingInformationIcon, iconColor, nullptr);
+		if (toggleInformation)
+			globals::state->SetSettingInformationVisible(!showInformation);
+		if (showInformation && hasHint) {
+			DrawFeatureActionHint(nullptr, currentSettingHint->message.c_str(), true);
+		} else if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+			DrawFeatureActionHint(nullptr, showInformation ? T("menu.features.setting_information_hint", "Click to hide setting messages.") : T("menu.features.setting_information_disabled", "Setting messages disabled. Click to show them."), true);
+		}
+	}
+	ImGui::EndChild();
+}
 
-	// Drawn after all header items so the modal cannot clobber their hover state.
-	if (canExport)
-		FeatureOverwritesPanel::DrawExport();
-
-	ImGui::SetCursorScreenPos(cursorPosAfterHeader);
+void FeatureListRenderer::SetSettingHint(std::string message)
+{
+	if (!currentSettingHint)
+		return;
+	*currentSettingHint = { std::move(message) };
 }
 
 void FeatureListRenderer::DrawFeatureBody(Feature* feat)
@@ -1690,8 +1596,6 @@ void FeatureListRenderer::DrawFeatureBody(Feature* feat)
 
 	const ImVec2 cursorPosBefore = ImGui::GetCursorPos();
 	{
-		// Sketches live only while their feature is on screen; the next Update drops any other.
-		globals::sceneSettingsManager->RetainSketches(feat->GetShortName());
 		SceneWidgetInterceptor::Scope baselineScope({ .feature = feat, .baseline = true });
 		// ImGui raises this flag for any value edit; set only inside the call, it means this feature changed.
 		// Buttons that rewrite settings (a reset, a preset) raise no flag, so a finished click is checked instead.
@@ -1709,24 +1613,27 @@ void FeatureListRenderer::DrawFeatureBody(Feature* feat)
 			if (interactionEnded) {
 				// Those buttons also bypass the interceptor, so the scene layer's cached apply document must
 				// take their values before anything replays it.
-				globals::sceneSettingsManager->CaptureExternalFeatureChanges(feat, true);
+				globals::sceneSettingsManager->CaptureExternalFeatureChanges(feat);
 			}
 			// Diffed only once an edit settles (a release, or a middle-click reset that never activates), so an edit back to the saved value clears it.
 			if (interactionEnded || (edited && !context.ActiveId))
 				state->CheckFeatureSettingsChanged(feat);
 			else if (edited)
-				state->MarkSettingsChanged(feat);
+				state->MarkSettingsChanged();
+			if (interactionEnded)
+				state->InvalidateEditsUnderBaselines(feat);
 		}
 	}
 	const ImVec2 cursorPosAfter = ImGui::GetCursorPos();
 
 	DetectReactiveConstraints();
 
-	constexpr float cursorEpsilon = 0.1f;
-	const bool cursorMoved = std::abs(cursorPosAfter.x - cursorPosBefore.x) > cursorEpsilon ||
-	                         std::abs(cursorPosAfter.y - cursorPosBefore.y) > cursorEpsilon;
-	if (!cursorMoved)
-		BrowserUI::EmptyState(T("menu.features.no_settings_available", "There are no settings available for this feature."));
+	const float cursorEpsilon = 0.1f;
+	bool cursorMoved = (std::abs(cursorPosAfter.x - cursorPosBefore.x) > cursorEpsilon ||
+						std::abs(cursorPosAfter.y - cursorPosBefore.y) > cursorEpsilon);
+	if (!cursorMoved) {
+		ImGui::TextColored(globals::menu->GetSettings().Theme.StatusPalette.Disable, "%s", T("menu.features.no_settings_available", "There are no settings available for this feature."));
+	}
 }
 
 void FeatureListRenderer::DrawMenuVisitor::RenderFeatureSettings(Feature* feat, bool isDisabled, bool isLoaded, bool hasFailedMessage)
@@ -1734,13 +1641,39 @@ void FeatureListRenderer::DrawMenuVisitor::RenderFeatureSettings(Feature* feat, 
 	auto& themeSettings = globals::menu->GetSettings().Theme;
 
 	if (isDisabled) {
-		RenderDisabledAtBootNotice(feat);
+		BrowserUI::EmptyState(T("menu.features.settings_hidden_disabled", "Feature settings are hidden because this feature is disabled at boot."),
+			T("menu.features.enable_at_boot_hint", "Load it at boot to use it the next time the game starts."));
+		ImGui::Spacing();
+		const char* label = T("menu.features.enable_at_boot", "Enable at Boot");
+		const float width = ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (ImGui::GetContentRegionAvail().x - width) * 0.5f));
+		const auto impact = FlipImpactDisplay::Of(*feat);
+		if (impact)
+			ImGui::PushStyleColor(ImGuiCol_Text, FlipImpactDisplay::Color(impact->tier));
+		const bool bootToggled = Util::Button(label);
+		if (impact) {
+			ImGui::PopStyleColor();
+			if (auto _tt = Util::HoverTooltipWrapper())
+				ImGui::TextUnformatted(FlipImpactDisplay::Tooltip(*impact).c_str());
+		}
+		if (bootToggled)
+			feat->ToggleAtBootSetting();
+	} else if (const auto unavailableMessage = feat->GetUnavailableMessage()) {
+		ImGui::PushTextWrapPos(0.0f);
+		ImGui::TextColored(themeSettings.StatusPalette.Error, "%s", unavailableMessage);
+		ImGui::PopTextWrapPos();
 	} else {
 		if (isLoaded) {
-			DrawFeatureBody(feat);
+			SceneLayerHeader::DrawPresetHandoff(feat->GetShortName());
+			if (SceneSettingsUI::IsFeaturePageEditing(feat))
+				SceneSettingsUI::DrawFeaturePageBody(feat);
+			else
+				DrawFeatureBody(feat);
 		} else {
 			if (FeatureIssues::IsObsoleteFeature(feat->GetShortName())) {
 				feat->DrawUnloadedUI();
+			} else if (!feat->conflictMessage.empty()) {
+				ImGui::TextColored(themeSettings.StatusPalette.Warning, "%s", feat->conflictMessage.c_str());
 			} else if (feat->installed) {
 				ImGui::Text("%s", T("menu.features.available_after_restart", "This feature will be available after restart."));
 			} else {
@@ -1750,9 +1683,12 @@ void FeatureListRenderer::DrawMenuVisitor::RenderFeatureSettings(Feature* feat, 
 					auto featureModLink = feat->GetFeatureModLink();
 					const auto downloadText = std::vformat(
 						T("menu.features.download_link", "Click here to download this feature ({})"), std::make_format_args(featureModLink));
-					if (Util::Selectable(downloadText.c_str()))
-						ShellExecuteA(nullptr, "open", featureModLink.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-					Util::HoverTip(T("menu.features.download_tooltip", "Download the feature from the mod page."));
+					if (Util::RoundedSelectable(downloadText.c_str(), false)) {
+						ShellExecuteA(NULL, "open", featureModLink.c_str(), NULL, NULL, SW_SHOWNORMAL);
+					}
+					if (auto _tt = Util::HoverTooltipWrapper()) {
+						ImGui::Text("%s", T("menu.features.download_tooltip", "Download the feature from the mod page."));
+					}
 				}
 			}
 		}
@@ -1765,102 +1701,67 @@ void FeatureListRenderer::DrawMenuVisitor::RenderFeatureSettings(Feature* feat, 
 	}
 }
 
-void FeatureListRenderer::DrawMenuVisitor::RunFeatureCommand(Feature* feat, const std::function<void()>& command) const
+void FeatureListRenderer::DrawMenuVisitor::RenderUseBaselinesButton(Feature* feat)
 {
-	if (hooks.runFeatureCommand)
-		hooks.runFeatureCommand(feat, command);
-	else
-		command();
-}
-
-void FeatureListRenderer::DrawMenuVisitor::RestoreDefaults(Feature* feat) const
-{
-	RestoreFeatureDefaults(hooks, feat);
-}
-
-void FeatureListRenderer::DrawMenuVisitor::RenderActionsMenu(Feature* feat, bool canExport, bool canRestore, bool canUseBaselines)
-{
-	if (Util::IconButton("##FeatureActions", Icons::TI(ICON_TI_DOTS), nullptr))
-		ImGui::OpenPopup("##FeatureActionsMenu");
-	Util::HoverTip(T("menu.features.actions_tooltip", "More actions"));
-
-	if (!ImGui::BeginPopup("##FeatureActionsMenu"))
-		return;
+	const float size = ImGui::GetFrameHeight();
 	{
-		MenuFonts::FontRoleGuard menuFont(Menu::FontRole::Body);
+		auto style = Util::TransparentIconButtonStyle();
+		if (Util::LabeledButton("##UseBaselines", Icons::TI(ICON_TI_STACK_2), ImVec2(size, size)))
+			globals::state->ClearFeatureEditsUnderBaselines(feat);
+	}
 
-		if (ImGui::MenuItem(T("feature.scene_manager.overwrites.export.button_title", "Export Feature Overwrite..."), nullptr, false, canExport))
-			FeatureOverwritesPanel::BeginExport(feat);
-		Util::AddTooltip(canExport ? T("feature.scene_manager.overwrites.export.button_tooltip",
-										 "Writes this feature's settings into a Baseline preset pack, applied from the Presets page. "
-										 "Scene layers are left out.\n"
-										 "For a full preset with scene layers, use Export Preset in the CS Editor (Ctrl+Shift+S).") :
-									 T("menu.features.export_unavailable", "Only loaded features with settings an overwrite can carry can be exported"),
-			Util::kTooltipWhenDisabled);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T("menu.features.use_baselines_tooltip",
+							  "Use Base Settings preset values: your changes override settings your Base Settings presets set. "
+							  "Click to drop those changes and use the presets' values. Your other changes stay."));
+	}
+}
 
-		if (ImGui::MenuItem(T("menu.features.use_baselines", "Use Baseline Values"), nullptr, false, canUseBaselines))
-			RunFeatureCommand(feat, [feat] { globals::state->ClearFeatureEditsUnderBaselines(feat); });
-		Util::AddTooltip(canUseBaselines ? T("menu.features.use_baselines_tooltip",
-											   "Use Baseline preset values: your changes override settings your Baseline presets set. "
-											   "Click to drop those changes and use the presets' values. Your other changes stay.") :
-										   T("menu.features.use_baselines_unavailable", "None of your changes here override a setting your Baseline presets set"),
-			Util::kTooltipWhenDisabled);
-
-		const bool hasEdits = canRestore && globals::state->HasUserEdits(feat);
-		if (ImGui::MenuItem(T("menu.features.restore_defaults", "Restore Defaults"), nullptr, false, hasEdits)) {
-			RestoreDefaults(feat);
+void FeatureListRenderer::DrawMenuVisitor::RenderRestoreDefaultsButton(Feature* feat)
+{
+	const float size = ImGui::GetFrameHeight();
+	{
+		auto style = Util::TransparentIconButtonStyle();
+		if (Util::LabeledButton("##RestoreDefaults", SettingsActionIcons::kRestoreDefaults, ImVec2(size, size))) {
+			// Restored defaults remain personal values above enabled Base Settings.
+			globals::state->RestoreFeatureLayers(feat);
 		}
-		Util::AddTooltip(hasEdits   ? T("menu.features.restore_defaults_tooltip", "Restore defaults: clears your edits to this feature, back to what defaults and your Baseline presets set") :
-						 canRestore ? T("menu.features.restore_nothing", "Nothing to restore: this feature already matches its defaults and your Baseline presets") :
-									  T("menu.features.restore_unavailable", "Only loaded features that keep their settings in the user config can be restored"),
-			Util::kTooltipWhenDisabled);
 	}
-	ImGui::EndPopup();
-}
 
-void FeatureListRenderer::DrawMenuVisitor::RenderDisabledAtBootNotice(Feature* feat)
-{
-	BrowserUI::EmptyState(T("menu.features.settings_hidden_disabled", "Feature settings are hidden because this feature is disabled at boot."),
-		T("menu.features.enable_at_boot_hint", "Load it at boot to use it the next time the game starts."));
-	ImGui::Spacing();
-	const char* label = T("menu.features.enable_at_boot", "Enable at Boot");
-	const float width = ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2.0f;
-	ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (ImGui::GetContentRegionAvail().x - width) * 0.5f));
-	if (Util::Button(label)) {
-		const bool enabled = feat->ToggleAtBootSetting();
-		logger::info("{}: {} at boot.", feat->GetShortName(), enabled ? "Enabled" : "Disabled");
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T("menu.features.restore_defaults_tooltip", "Restore this feature's defaults, taking priority over Base Settings presets until you reapply them."));
 	}
-}
-
-void FeatureListRenderer::ToggleFavorite(Feature* feat)
-{
-	const auto featureName = feat->GetShortName();
-	globals::state->SetFeatureFavorite(featureName, !globals::state->IsFeatureFavorite(featureName));
-	globals::state->CheckCoreSettingsChanged();
-	// The favorites move rows around; the rebuild keeps whatever is selected selected
-	g_menuListDirty = true;
 }
 
 void FeatureListRenderer::DrawMenuVisitor::RenderFavoriteButton(Feature* feat)
 {
-	const bool isFavorite = globals::state->IsFeatureFavorite(feat->GetShortName());
-	if (Util::IconButton("###Favorite", Icons::TI(isFavorite ? ICON_TI_PINNED_OFF : ICON_TI_PIN), nullptr))
-		ToggleFavorite(feat);
-
-	Util::HoverTip(isFavorite ? T("menu.features.unpin_tooltip", "Unpin: moves this feature back into the main list") : T("menu.features.pin_tooltip", "Pin: lists this feature at the top of the feature list"));
+	const auto featureName = feat->GetShortName();
+	const bool isFavorite = globals::state->IsFeatureFavorite(featureName);
+	const Util::DisableGuard disabled(!feat->loaded);
+	if (BrowserUI::IconButton("##Favorite", Icons::TI(ICON_TI_PIN), nullptr, false,
+			ImGui::GetColorU32(isFavorite ? Util::Colors::GetAccent() : Util::Colors::GetSecondary())))
+		if (globals::state->SetFeatureFavorite(featureName, !isFavorite))
+			globals::menu->SelectFeatureMenu(featureName);
+	DrawFeatureActionHint(isFavorite ? T("menu.features.remove_from_favorites", "Unpin Feature") : T("menu.features.add_to_favorites", "Pin Feature"));
 }
 
 void FeatureListRenderer::DrawConstraintWarningDialog(std::string& pendingFeatureSelection)
 {
-	if (!g_reactiveWarningShow)
+	if (!g_reactiveWarningShow) {
 		return;
+	}
 
 	constexpr const char* popupId = "###SettingChangeWarning";
 	const std::string popupTitle = fmt::format("{}{}", T("menu.features.setting_change_warning_title", "Setting Change Warning"), popupId);
 
-	// Idempotent while the popup is open, so it is safe to call every frame while the flag is set
+	// OpenPopup is idempotent while the popup is already open, so calling it
+	// every frame while the flag is set is safe and ensures we don't miss the
+	// one-frame window where ImGui expects it.
 	ImGui::OpenPopup(popupId);
-	ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+
+	// Center the popup (ImGuiCond_Always matches the Clear Cache dialog pattern)
+	ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+	ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
 
 	if (Util::BeginPopupModalWithRoundedClose(popupTitle.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
 		ImGui::TextWrapped("%s", T("menu.features.settings_adjusted_warning", "Some of your settings have been automatically adjusted due to feature incompatibilities."));
@@ -1882,24 +1783,34 @@ void FeatureListRenderer::DrawConstraintWarningDialog(std::string& pendingFeatur
 			for (const auto& [settingId, result] : g_reactiveWarningConstraints) {
 				ImGui::TableNextRow();
 
-				// Impacted feature: click to navigate to it
+				// --- Column 0: Impacted Feature (clickable -> navigate to that feature) ---
 				ImGui::TableSetColumnIndex(0);
-				auto* target = Feature::FindFeatureByShortName(settingId.featureShortName);
-				const std::string targetDisplayName = target ? target->GetDisplayName() : settingId.featureShortName;
-				if (Util::Selectable(fmt::format("{}##imp{}", targetDisplayName, rowIndex).c_str())) {
-					navigationTarget = settingId.featureShortName;
-					break;
+				{
+					// Look up the display name of the target feature from its short name
+					std::string targetDisplayName = settingId.featureShortName;
+					for (auto* f : Feature::GetFeatureList()) {
+						if (f->GetShortName() == settingId.featureShortName) {
+							targetDisplayName = f->GetDisplayName();
+							break;
+						}
+					}
+					if (ImGui::Selectable(fmt::format("{}##imp{}", targetDisplayName, rowIndex).c_str())) {
+						navigationTarget = settingId.featureShortName;
+						break;
+					}
+					if (auto _tt = Util::HoverTooltipWrapper()) {
+						ImGui::Text(T("menu.features.click_to_navigate", "Click to navigate to %s"), targetDisplayName.c_str());
+					}
 				}
-				if (auto _tt = Util::HoverTooltipWrapper())
-					ImGui::Text(T("menu.features.click_to_navigate", "Click to navigate to %s"), targetDisplayName.c_str());
 
+				// --- Column 1: Setting name ---
 				ImGui::TableSetColumnIndex(1);
 				ImGui::Text("%s", settingId.settingPath.c_str());
 
-				// Constraining features: click the first to navigate to it
+				// --- Column 2: Constrained By (source features, clickable) ---
 				ImGui::TableSetColumnIndex(2);
 				if (!result.sources.empty()) {
-					if (Util::Selectable(fmt::format("{}##src{}", result.sources[0].featureName, rowIndex).c_str())) {
+					if (ImGui::Selectable(fmt::format("{}##src{}", result.sources[0].featureName, rowIndex).c_str())) {
 						navigationTarget = result.sources[0].featureShortName;
 						break;
 					}
@@ -1907,14 +1818,16 @@ void FeatureListRenderer::DrawConstraintWarningDialog(std::string& pendingFeatur
 						ImGui::Text(T("menu.features.click_to_navigate", "Click to navigate to %s"), result.sources[0].featureName.c_str());
 						if (result.sources.size() > 1) {
 							ImGui::Separator();
-							for (size_t i = 1; i < result.sources.size(); ++i)
+							for (size_t i = 1; i < result.sources.size(); ++i) {
 								ImGui::Text(T("menu.features.also_feature", "Also: %s"), result.sources[i].featureName.c_str());
+							}
 						}
 						ImGui::Separator();
 						ImGui::Text("%s", result.sources[0].reason.c_str());
 					}
 				}
 
+				// --- Column 3: Forced value ---
 				ImGui::TableSetColumnIndex(3);
 				ImGui::Text("%s", FeatureConstraints::FormatConstraintValue(result.forcedValue).c_str());
 
@@ -1945,18 +1858,24 @@ void FeatureListRenderer::DrawConstraintWarningDialog(std::string& pendingFeatur
 
 		ImGui::Spacing();
 
+		// "Don't show again" checkbox -- same pattern as Clear Cache dialog
 		ImGui::Checkbox(T("menu.features.dont_show_warning", "Don't show this warning again"), &g_dontShowAgainCheckbox);
 
 		ImGui::Spacing();
 
-		constexpr float buttonWidth = ThemeManager::Constants::POPUP_BUTTON_WIDTH;
-		const float offset = (ImGui::GetWindowWidth() - buttonWidth) * 0.5f;
+		// Centered OK button
+		const float buttonWidth = ThemeManager::Constants::POPUP_BUTTON_WIDTH * Util::GetUIScale();
+		const float windowWidth = ImGui::GetWindowWidth();
+		const float offset = (windowWidth - buttonWidth) * 0.5f;
 		if (offset > 0)
 			ImGui::SetCursorPosX(offset);
 
 		if (Util::Button(T("menu.features.ok_button", "OK"), ImVec2(buttonWidth, 0))) {
-			if (g_dontShowAgainCheckbox)
-				globals::menu->GetSettings().SkipConstraintWarning = true;
+			if (g_dontShowAgainCheckbox) {
+				if (auto* menu = globals::menu) {
+					menu->GetSettings().SkipConstraintWarning = true;
+				}
+			}
 			g_reactiveWarningShow = false;
 			g_reactiveWarningConstraints.clear();
 			ImGui::CloseCurrentPopup();
@@ -1964,8 +1883,119 @@ void FeatureListRenderer::DrawConstraintWarningDialog(std::string& pendingFeatur
 
 		ImGui::EndPopup();
 	} else {
-		// Closed from outside (e.g. a click away): drop the pending warning
+		// Popup was closed externally (e.g. clicked outside), reset state
 		g_reactiveWarningShow = false;
 		g_reactiveWarningConstraints.clear();
 	}
+}
+
+std::uint32_t FeatureListRenderer::GetFilterBits(Feature* feat)
+{
+	auto* sceneManager = globals::sceneSettingsManager;
+	const auto shortName = feat->GetShortName();
+	std::uint32_t bits = 0;
+	if (feat->loaded && globals::state->IsFeatureFavorite(shortName))
+		bits |= FeatureListFilter::kFavorites;
+	if (globals::state->HasUserEdits(feat))
+		bits |= FeatureListFilter::kModified;
+	if (sceneManager && sceneManager->HasAnySceneEntriesForFeature(shortName))
+		bits |= FeatureListFilter::kScene;
+	if (feat->GetReleaseStage() != Feature::ReleaseStage::Release)
+		bits |= FeatureListFilter::kPreRelease;
+	if (!feat->loaded)
+		bits |= FeatureListFilter::kUnloaded;
+	if (SceneSettingsUI::CanEditFeaturePage(feat))
+		bits |= FeatureListFilter::kSceneEditable;
+	return bits;
+}
+
+bool FeatureListRenderer::PassesFilter(std::uint32_t bits, std::uint32_t filter)
+{
+	const std::uint32_t required = filter & FeatureListFilter::kKnown;
+	return (bits & required) == required;
+}
+
+void FeatureListRenderer::ToggleFavorite(Feature* feat)
+{
+	const auto name = feat->GetShortName();
+	globals::state->SetFeatureFavorite(name, !globals::state->IsFeatureFavorite(name));
+}
+
+void FeatureListRenderer::RenderSortPopup(const char* popupId)
+{
+	if (!ImGui::BeginPopup(popupId))
+		return;
+	auto& menuSettings = globals::menu->GetSettings();
+
+	using enum Menu::FeatureSortMode;
+	auto& sort = menuSettings.FeatureListSort;
+	if (ImGui::MenuItem(T("menu.features.sort_by_category", "By Category"), nullptr, sort == Category))
+		globals::state->SetFeatureListSort(false);
+	if (ImGui::MenuItem(T("menu.features.sort_alphabetically", "Alphabetical"), nullptr, sort == Alphabetical))
+		globals::state->SetFeatureListSort(true);
+	ImGui::Separator();
+	auto& filter = menuSettings.FeatureListFilter;
+	if (ImGui::MenuItem(T("feature.scene_manager.name", "Scene Manager"), nullptr, (filter & FeatureListFilter::kSceneEditable) != 0))
+		filter ^= FeatureListFilter::kSceneEditable;
+
+	ImGui::EndPopup();
+}
+
+void FeatureListRenderer::RenderFilterPopup(const char* popupId)
+{
+	if (!ImGui::BeginPopup(popupId))
+		return;
+	struct FilterCounts
+	{
+		int favorites = 0, modified = 0, scene = 0, preRelease = 0, unloaded = 0;
+	} counts;
+	globals::state->PrimeUserEdits();
+	for (auto* feature : Feature::GetFeatureList()) {
+		if (!feature->IsInMenu() || feature->IsHiddenUnreleased())
+			continue;
+		const auto bits = GetFilterBits(feature);
+		counts.favorites += (bits & FeatureListFilter::kFavorites) != 0;
+		counts.modified += (bits & FeatureListFilter::kModified) != 0;
+		counts.scene += (bits & FeatureListFilter::kScene) != 0;
+		counts.preRelease += (bits & FeatureListFilter::kPreRelease) != 0;
+		counts.unloaded += (bits & FeatureListFilter::kUnloaded) != 0;
+	}
+	auto& menuSettings = globals::menu->GetSettings();
+
+	auto& filter = menuSettings.FeatureListFilter;
+	struct Item
+	{
+		std::uint32_t bit;
+		int count;
+		const char* label;
+		const char* tooltip;
+	};
+	const Item items[] = {
+		{ FeatureListFilter::kFavorites, counts.favorites, T("menu.features.filter_label_favorites", "Pinned"),
+			T("menu.features.filter_favorites", "Pinned features") },
+		{ FeatureListFilter::kModified, counts.modified, T("menu.features.filter_label_modified", "Modified"),
+			T("menu.features.filter_modified", "Modified: settings differ from defaults and your Base Settings presets") },
+		{ FeatureListFilter::kScene, counts.scene, T("menu.features.filter_label_scene", "Scene"),
+			T("menu.features.filter_scene", "Scene: has Scene Manager settings") },
+		{ FeatureListFilter::kPreRelease, counts.preRelease, T("menu.features.filter_label_pre_release", "Pre-release"),
+			T("menu.features.filter_pre_release", "Pre-release: alpha and beta features") },
+		{ FeatureListFilter::kUnloaded, counts.unloaded, T("menu.features.filter_label_unloaded", "Unloaded"),
+			T("menu.features.filter_unloaded", "Unloaded: missing, failed, or disabled at boot. Only these are listed while it is on") },
+	};
+	// Filters combine, so toggling one leaves the popup open
+	ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
+	for (const auto& item : items) {
+		const bool active = (filter & item.bit) != 0;
+		const std::string countText = std::to_string(item.count);
+		// A filter with nothing to show stays greyed unless it is on, so it can still be turned off
+		if (ImGui::MenuItem(item.label, countText.c_str(), active, item.count > 0 || active))
+			filter ^= item.bit;
+		Util::AddTooltip(item.tooltip, Util::kTooltipWhenDisabled);
+	}
+	ImGui::PopItemFlag();
+
+	ImGui::Separator();
+	if (ImGui::MenuItem(T("menu.features.clear_filter_chips", "Clear filters"), nullptr, false, (filter & FeatureListFilter::kKnown) != 0))
+		filter = 0;
+	ImGui::EndPopup();
 }

@@ -1,6 +1,7 @@
 #include "LocalExposure.h"
 
 #include "Features/PostProcessing.h"
+#include "GpuPass.h"
 #include "HistogramAutoExposure.h"
 #include "I18n/I18n.h"
 #include "Menu/MenuIcons.h"
@@ -82,7 +83,7 @@ void LocalExposure::DrawDebugSection()
 	Util::SectionCard card("##LocalExposureBuffers", ICON_TI_EYE, T("feature.post_processing.local_exposure.debug_card_buffers", "Buffers"));
 	static float debugRescale = .3f;
 	ImGui::SliderFloat(T("feature.post_processing.local_exposure.view_resize", "View Resize"), &debugRescale, 0.f, 1.f);
-	BUFFER_VIEWER_NODE_TITLE(texLogLuminance, T("feature.post_processing.local_exposure.buffer_scene_log_luminance", "Scene Log Luminance"), debugRescale);
+	BUFFER_VIEWER_NODE_TITLE(texLogLuminance, T("feature.post_processing.local_exposure.buffer_scene_log_luminance", "Scene Log Luminance"), debugRescale * Util::GetUIScale());
 }
 
 void LocalExposure::RestoreDefaultSettings()
@@ -102,12 +103,9 @@ void LocalExposure::SaveSettings(json& o_json)
 
 void LocalExposure::SetupResources()
 {
-	auto renderer = globals::game::renderer;
+	outputReady = false;
 
-	// Get screen dimensions from game render target
-	auto gameTexMainCopy = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN_COPY];
-	D3D11_TEXTURE2D_DESC mainDesc;
-	REX::W32::AsReal(gameTexMainCopy.texture)->GetDesc(&mainDesc);
+	auto mainDesc = owner->GetPipelineTextureDesc();
 
 	uint fullW = mainDesc.Width;
 	uint fullH = mainDesc.Height;
@@ -123,6 +121,7 @@ void LocalExposure::SetupResources()
 	}
 
 	auto createMipViews = [](Texture2D& texture,
+							  const char* resourceName,
 							  DXGI_FORMAT format,
 							  uint mipCount,
 							  std::array<winrt::com_ptr<ID3D11ShaderResourceView>, s_MaxMips>& srvs,
@@ -135,12 +134,14 @@ void LocalExposure::SetupResources()
 			srvDesc.Texture2D.MostDetailedMip = i;
 			srvDesc.Texture2D.MipLevels = 1;
 			DX::ThrowIfFailed(device->CreateShaderResourceView(texture.resource.get(), &srvDesc, srvs[i].put()));
+			Util::SetResourceName(srvs[i].get(), "%s SRV mip%u", resourceName, i);
 
 			D3D11_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
 			uavDesc.Format = format;
 			uavDesc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
 			uavDesc.Texture2D.MipSlice = i;
 			DX::ThrowIfFailed(device->CreateUnorderedAccessView(texture.resource.get(), &uavDesc, uavs[i].put()));
+			Util::SetResourceName(uavs[i].get(), "%s UAV mip%u", resourceName, i);
 		}
 	};
 
@@ -156,7 +157,7 @@ void LocalExposure::SetupResources()
 		texDesc.Usage = D3D11_USAGE_DEFAULT;
 		texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
 
-		texLogLuminance = eastl::make_unique<Texture2D>(texDesc, "LocalExposure Log Luminance");
+		texLogLuminance = eastl::make_unique<Texture2D>(texDesc, "PostProcessing::LocalExposure::LogLuminance");
 
 		D3D11_SHADER_RESOURCE_VIEW_DESC fullSrvDesc = {};
 		fullSrvDesc.Format = texDesc.Format;
@@ -165,13 +166,19 @@ void LocalExposure::SetupResources()
 		fullSrvDesc.Texture2D.MipLevels = numMips;
 		texLogLuminance->CreateSRV(fullSrvDesc);
 
-		createMipViews(*texLogLuminance, DXGI_FORMAT_R16_FLOAT, numMips, logLuminanceMipSRVs, logLuminanceMipUAVs);
+		createMipViews(*texLogLuminance, "PostProcessing::LocalExposure::LogLuminance", DXGI_FORMAT_R16_FLOAT, numMips, logLuminanceMipSRVs, logLuminanceMipUAVs);
 	}
 
 	// Create the edge-aware luminance grid.
 	{
 		D3D11_TEXTURE3D_DESC texDesc = {};
-		texDesc.Width = (fullW + s_GridTileSize - 1) / s_GridTileSize;
+		if (globals::game::isVR) {
+			assert(fullW % 2u == 0u);
+			const uint eyeWidth = fullW / 2u;
+			texDesc.Width = 2u * ((eyeWidth + s_GridTileSize - 1u) / s_GridTileSize);
+		} else {
+			texDesc.Width = (fullW + s_GridTileSize - 1u) / s_GridTileSize;
+		}
 		texDesc.Height = (fullH + s_GridTileSize - 1) / s_GridTileSize;
 		texDesc.Depth = s_GridDepth;
 		texDesc.MipLevels = 1;
@@ -179,7 +186,7 @@ void LocalExposure::SetupResources()
 		texDesc.Usage = D3D11_USAGE_DEFAULT;
 		texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
 
-		texLuminanceGrid = eastl::make_unique<Texture3D>(texDesc, "LocalExposure Luminance Grid");
+		texLuminanceGrid = eastl::make_unique<Texture3D>(texDesc, "PostProcessing::LocalExposure::LuminanceGrid");
 
 		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
 		srvDesc.Format = DXGI_FORMAT_R32G32_FLOAT;
@@ -227,8 +234,8 @@ void LocalExposure::SetupResources()
 			texture->CreateUAV(uavDesc);
 		};
 
-		createBlurTexture(texBlurTemp, "LocalExposure Blur Temp");
-		createBlurTexture(texBlurredLuminance, "LocalExposure Blurred Luminance");
+		createBlurTexture(texBlurTemp, "PostProcessing::LocalExposure::BlurTemp");
+		createBlurTexture(texBlurredLuminance, "PostProcessing::LocalExposure::BlurredLuminance");
 	}
 
 	// Create linear sampler
@@ -242,14 +249,16 @@ void LocalExposure::SetupResources()
 
 		auto device = globals::d3d::device;
 		DX::ThrowIfFailed(device->CreateSamplerState(&sampDesc, linearSampler.put()));
+		Util::SetResourceName(linearSampler.get(), "PostProcessing::LocalExposure::LinearSampler");
 
 		sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_MIRROR;
 		sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_MIRROR;
 		DX::ThrowIfFailed(device->CreateSamplerState(&sampDesc, mirrorSampler.put()));
+		Util::SetResourceName(mirrorSampler.get(), "PostProcessing::LocalExposure::MirrorSampler");
 	}
 
 	// Create constant buffer
-	localExposureCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<LocalExposureCB>());
+	localExposureCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<LocalExposureCB>(), "PostProcessing::LocalExposure::Constants");
 
 	CompileComputeShaders();
 }
@@ -258,19 +267,12 @@ void LocalExposure::ClearShaderCache()
 {
 	outputReady = false;
 	BumpShaderGeneration();
-	const auto shaderPtrs = std::array{
-		&setupCS, &downsampleCS, &blurHorizontalCS, &blurVerticalCS, &gridCS
-	};
-
 	{
 		std::lock_guard lock(shaderMutex);
-		for (auto shader : shaderPtrs)
-			if ((*shader)) {
-				(*shader)->Release();
-				shader->detach();
-			}
+		Util::ClearShaders<ID3D11ComputeShader>({ setupCS, downsampleCS, blurHorizontalCS, blurVerticalCS, gridCS });
 	}
 
+	globals::shaderCache->ClearStandaloneComputeCache(L"PostProcessing/LocalExposure");
 	CompileComputeShaders();
 }
 
@@ -355,8 +357,7 @@ void LocalExposure::Draw(TextureInfo& inout_tex)
 
 	// === Pass 1: Set up scene log luminance ===
 	{
-		globals::profiler->BeginPass("PostProcessing::LocalExposure::Setup");
-		state->BeginPerfEvent("Setup Log Luminance");
+		CS_GPU_PASS("PostProcessing::LocalExposure::Setup");
 
 		srvs[0] = inout_tex.srv;
 		uavs[0] = logLuminanceMipUAVs[0].get();
@@ -366,14 +367,11 @@ void LocalExposure::Draw(TextureInfo& inout_tex)
 		context->Dispatch((fullW + 7) >> 3, (fullH + 7) >> 3, 1);
 
 		resetViews();
-		state->EndPerfEvent();
-		globals::profiler->EndPass();
 	}
 
 	// === Pass 2: Build the broad-base mip chain ===
 	{
-		globals::profiler->BeginPass("PostProcessing::LocalExposure::Pyramid");
-		state->BeginPerfEvent("Build Luminance Pyramid");
+		CS_GPU_PASS("PostProcessing::LocalExposure::Pyramid");
 
 		for (uint i = 1; i <= blurMip; i++) {
 			srvs[1] = logLuminanceMipSRVs[i - 1].get();
@@ -387,15 +385,11 @@ void LocalExposure::Draw(TextureInfo& inout_tex)
 			context->Dispatch((mipW + 7) >> 3, (mipH + 7) >> 3, 1);
 			resetViews();
 		}
-
-		state->EndPerfEvent();
-		globals::profiler->EndPass();
 	}
 
 	// === Pass 3: Blur broad luminance ===
 	{
-		globals::profiler->BeginPass("PostProcessing::LocalExposure::Blur");
-		state->BeginPerfEvent("Blur Broad Luminance");
+		CS_GPU_PASS("PostProcessing::LocalExposure::Blur");
 
 		srvs[1] = logLuminanceMipSRVs[blurMip].get();
 		uavs[0] = texBlurTemp->uav.get();
@@ -412,15 +406,11 @@ void LocalExposure::Draw(TextureInfo& inout_tex)
 		context->CSSetShader(blurVerticalCS.get(), nullptr, 0);
 		context->Dispatch((blurWidth + 7) >> 3, (blurHeight + 7) >> 3, 1);
 		resetViews();
-
-		state->EndPerfEvent();
-		globals::profiler->EndPass();
 	}
 
 	// === Pass 4: Build the edge-aware luminance grid ===
 	{
-		globals::profiler->BeginPass("PostProcessing::LocalExposure::Grid");
-		state->BeginPerfEvent("Build Edge-aware Grid");
+		CS_GPU_PASS("PostProcessing::LocalExposure::Grid");
 
 		srvs[1] = logLuminanceMipSRVs[0].get();
 		uavs[1] = texLuminanceGrid->uav.get();
@@ -430,8 +420,6 @@ void LocalExposure::Draw(TextureInfo& inout_tex)
 		context->Dispatch(texLuminanceGrid->desc.Width, texLuminanceGrid->desc.Height, 1);
 
 		resetViews();
-		state->EndPerfEvent();
-		globals::profiler->EndPass();
 	}
 
 	// Cleanup

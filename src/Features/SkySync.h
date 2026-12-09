@@ -1,7 +1,4 @@
-#pragma once
-#include <array>
-#include <optional>
-
+﻿#pragma once
 #include "RE/M/Moon.h"
 
 #include "Utils/Moon.h"
@@ -68,8 +65,10 @@ public:
 	virtual void LoadSettings(json& o_json) override;
 	virtual void SaveSettings(json& o_json) override;
 	virtual void RestoreDefaultSettings() override;
+	void RegisterUxActions() override;
 
 	virtual bool IsCore() const override { return true; }
+	virtual bool SupportsVR() override { return true; }
 
 	/**
 	 * @brief Dims sunlight color when the sun is below the horizon during sky color updates, leaving lightning undimmed.
@@ -80,11 +79,19 @@ public:
 	/** @brief While the sun is below the horizon, rebuilds the moon glare, plus the sunlight colour and VL when they are dimmed, from the weathers' night values only; runs before colour grading. */
 	void ApplyMoonlightColors(RE::Sky* sky);
 
+	/** @brief Rebuilds night sunlight and moon colours ahead of Effects11's grading, whose colour filter lifts zero. */
+	virtual void OnBeforeWeatherColorGrading(RE::Sky* sky) override { ApplyMoonlightColors(sky); }
+
 	/** @brief How far this frame's moon glare was moved to the night colour, 0 to 1, so moon grading can follow it. */
 	float GetMoonNightWeight() const { return moonNightWeight; }
 
 	/** @brief 1 when this frame's sunlight was rebuilt from night colours, else 0, so light grading can follow it. */
 	float GetLightNightWeight() const { return lightNightWeight; }
+
+	/** @brief Returns sun/Masser/Secunda transition weights, or nullopt when synchronization is inactive. */
+	std::optional<float3> GetCelestialLightWeights() const;
+	/** @brief Returns the blended world-space celestial direction before shadow elevation limits, or nullopt when inactive. */
+	std::optional<RE::NiPoint3> GetCelestialLightDirection() const;
 
 	/** @brief Installs rendering hooks and detects conflicting mods after plugin load. */
 	virtual void PostPostLoad() override;
@@ -99,6 +106,9 @@ public:
 		static inline REL::Relocation<decltype(thunk)> func;
 	};
 
+	/** @brief Returns the visible moon selected to illuminate the scene. */
+	RE::Moon* GetVisibleMoonLightSource(const RE::Sky* sky) const;
+
 	enum class Caster : uint8_t
 	{
 		Sun,
@@ -107,17 +117,12 @@ public:
 		Zenith  // fallback when no moon is up: lights as a pseudo skylight, without direct light or VL
 	};
 
-	/**
-	 * @brief Gets the world-space direction towards a sun or moon, preferring the one Sky Sync computed this frame.
-	 * @param sky The sky whose root rotation maps Sky Sync's directions into world space.
-	 * @param caster The celestial body to query; must not be Caster::Zenith.
-	 * @return The unit direction, or straight up (0,0,1) if none is available.
-	 */
-	RE::NiPoint3 GetCelestialDirection(const RE::Sky* sky, Caster caster) const;
+	/** @brief Returns a body's synchronized world direction before shadow clamping, or nullopt when inactive. */
+	std::optional<RE::NiPoint3> GetCelestialDirection(Caster caster) const;
 
 	/**
 	 * @brief Gets the world-space direction Sky Sync computed for a sun or moon this frame, without GetCelestialDirection's fallbacks.
-	 * @return The direction, or zero when the body has none this frame (hidden, or Sky Sync inactive).
+	 * @return The direction, or zero if the body is hidden or its direction was not prepared this frame.
 	 */
 	RE::NiPoint3 GetComputedDirection(const RE::Sky* sky, Caster caster) const;
 
@@ -169,7 +174,11 @@ private:
 	{
 		RE::NiPoint3 currentDir = { 0.0f, 0.0f, 1.0f };
 		RE::NiPoint3 startDir = { 0.0f, 0.0f, 1.0f };
-		RE::NiPoint3 dimDir = { 0.0f, 0.0f, 1.0f };  // direction whose elevation drives the horizon dim
+		RE::NiPoint3 dimDir = { 0.0f, 0.0f, 1.0f };        // direction whose elevation drives the horizon dim
+		RE::NiPoint3 celestialDir = { 0.0f, 0.0f, 1.0f };  // blended direction of the casters before shadow elevation limits
+		RE::NiPoint3 startCelestialDir = { 0.0f, 0.0f, 1.0f };
+		float3 lightWeights = { 1.0f, 0.0f, 0.0f };  // sun, Masser, Secunda
+		float3 startLightWeights = { 1.0f, 0.0f, 0.0f };
 		Caster target = Caster::Sun;
 		Caster source = Caster::Sun;  // target before the current transition
 		float fadeTimer = 0.0f;
@@ -223,10 +232,11 @@ private:
 	RE::TESObjectCELL* currentCell = nullptr;
 	bool currentCellInterior = false;
 	RE::TESWorldSpace* currentCellWorldspace = nullptr;
-	bool worldspaceDisabled = false;                  // currentCellWorldspace is in DisabledWorldspaces
-	mutable std::mutex worldspaceListMutex;           // settings.DisabledWorldspaces: edited on the render thread, read on the main thread
-	std::atomic<bool> worldspaceListChanged{ true };  // DisabledWorldspaces changed, so Update checks it again
-	bool active = false;                              // the last Update steered the light, so the colour hooks may apply its state
+	std::atomic<bool> worldspaceDisabled{ false };
+	std::atomic<bool> interiorCelestialsRequested{ false };
+	mutable std::mutex worldspaceListMutex;
+	std::atomic<bool> worldspaceListChanged{ true };
+	bool active = false;
 	float sunAngle = 90.0f;
 	float currentSkyRotation = D3D11_FLOAT32_MAX;
 	float cellNorthRotation = 0.0f;
@@ -328,4 +338,9 @@ private:
 	static RE::NiPoint3 CalculateAlternateSunDirection(float hour, float sunrise, float sunset, float sunAngle);
 
 	static void SetSunPosition(const RE::Sun* sun, const RE::NiPoint3& dir, float distance);
+
+	// Horizon-dip altitude correction: the sun and moons sit lower the higher the player stands above the water level.
+	static constexpr float RenderDistance = 325000.0f;
+	static RE::NiPoint3 GetApparentDirection(const RE::NiPoint3& dir, float altitude);
+	static float GetPlayerAltitude();
 };

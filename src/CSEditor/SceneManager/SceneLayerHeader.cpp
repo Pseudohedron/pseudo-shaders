@@ -8,10 +8,9 @@
 
 #include "../../I18n/I18n.h"
 #include "../Browser/BrowserWidgets.h"
-#include "../EditorWindow.h"
-#include "Features/Effects11.h"
 #include "Globals.h"
 #include "IconsTabler.h"
+#include "Menu.h"
 #include "Menu/Icons/helpers/IconFonts.h"
 #include "Presets/UnifiedPresetCatalog.h"
 #include "SceneSettingsUI.h"
@@ -73,16 +72,16 @@ namespace
 		switch (layer) {
 		case Layer::Base:
 			return T(TKEY("layer_base_tooltip"),
-				"The feature's own settings, the same as its page in the Community Shaders menu. Edited in Base Settings.");
+				"The feature's own settings on its menu page. Edit them in the Base layer.");
 		case Layer::TimeOfDay:
 			return T(TKEY("layer_time_of_day_tooltip"), "Overrides for each period of the day outdoors. Edited on the Scene Manager page.");
 		case Layer::Interior:
 			return T(TKEY("layer_interior_tooltip"), "Overrides for every interior. Edited on the Scene Manager page while indoors.");
 		case Layer::Weather:
-			return T(TKEY("layer_weather_tooltip"), "Overrides while one weather is active. Edited on that weather's Scene tab.");
+			return T(TKEY("layer_weather_tooltip"), "Overrides while one weather is active. Edit them in the feature's Weather layer or Scene Manager.");
 		default:
 			return T(TKEY("layer_location_tooltip"),
-				"Overrides for a place on your Locations list. Edited in that place's window; the narrowest place wins.");
+				"Overrides for a place on your Locations list. Edit them in the feature's Location layer or Scene Manager; the narrowest place wins.");
 		}
 	}
 
@@ -113,7 +112,7 @@ namespace
 	enum class Destination
 	{
 		None,        ///< The layer cannot hold this feature, or nothing of it applies here.
-		Base,        ///< The Base Settings window.
+		Base,        ///< The feature's Base menu page.
 		Page,        ///< The page of the layer's context that applies now.
 		PlacesList,  ///< The Locations page: no listed place applies here yet.
 	};
@@ -148,8 +147,8 @@ namespace
 	{
 		switch (link.destination) {
 		case Destination::Base:
-			if (auto* editor = EditorWindow::GetSingleton())
-				editor->OpenBaseSettings(featureShortName);
+			SceneSettingsUI::HideFeaturePageEditing(featureShortName);
+			globals::menu->OpenFeaturePage(featureShortName);
 			break;
 		case Destination::Page:
 			SceneSettingsUI::OpenSceneContext(*link.context, featureShortName);
@@ -369,22 +368,21 @@ namespace
 				"Overrides Base outdoors during {period}. Weather and location overrides still win over it.");
 		}
 	}
+}
 
-	/** @brief Lets the user hand a feature Effects 11 replaces back to CS, remembered for the active pack. */
-	void DrawE11Handoff(const std::string& featureShortName)
-	{
-		const auto& effects11 = globals::features::effects11;
-		const auto feature = E11Handoff::FromShortName(featureShortName);
-		if (!feature || !effects11.loaded || !effects11.enableEffect)
-			return;
-
-		bool handedOff = effects11.IsHandedOff(*feature);
-		if (ImGui::Checkbox(T(TKEY("e11_handoff"), "Control with Community Shaders"), &handedOff))
-			UnifiedPresetCatalog::GetSingleton().SetSceneControl(*feature, handedOff);
-		Util::AddTooltip(T(TKEY("e11_handoff_tooltip"),
-			"Effects 11 replaces this feature. Turn on to drive it from its Community Shaders settings and scene layers instead. "
-			"Remembered for the active preset, and written by Effects 11 exports."));
-	}
+/** @brief Lets the user hand a feature Effects 11 replaces back to CS, remembered for the active pack. */
+bool SceneLayerHeader::DrawPresetHandoff(const std::string& featureShortName)
+{
+	const auto* provider = UnifiedPresetCatalog::FindHandoffProvider(featureShortName);
+	if (!provider)
+		return false;
+	bool handedOff = provider->IsFeatureHandedOff(featureShortName);
+	if (ImGui::Checkbox(T(TKEY("e11_handoff"), "Control with {brand}"), &handedOff))
+		UnifiedPresetCatalog::GetSingleton().SetSceneControl(featureShortName, handedOff);
+	Util::AddTooltip(T(TKEY("e11_handoff_tooltip"),
+		"Effects 11 replaces this feature. Turn on to drive it from its {brand} settings and scene layers instead. "
+		"Remembered for the active preset, and written by Effects 11 exports."));
+	return true;
 }
 
 void SceneLayerHeader::DrawBase(const std::string& featureShortName)
@@ -392,7 +390,7 @@ void SceneLayerHeader::DrawBase(const std::string& featureShortName)
 	DrawStack(Layer::Base, Util::IsInterior(), featureShortName,
 		T(TKEY("layer_note_base"),
 			"Applies everywhere. The scene layers to the right override it while they match, and the narrowest one wins."));
-	DrawE11Handoff(featureShortName);
+	DrawPresetHandoff(featureShortName);
 
 	auto* manager = SceneSettingsManager::GetSingleton();
 	if (!manager || featureShortName.empty())
@@ -414,7 +412,7 @@ void SceneLayerHeader::DrawScene(const SceneContextId& context, const std::strin
 	// A location applies indoors and out, so it shows the stack the player is in now.
 	const bool interior = layer == Layer::Interior || (layer == Layer::Location && Util::IsInterior());
 	DrawStack(layer, interior, featureShortName, DescribeSceneLayer(*manager, context));
-	DrawE11Handoff(featureShortName);
+	DrawPresetHandoff(featureShortName);
 }
 
 void SceneLayerHeader::DrawSummary()

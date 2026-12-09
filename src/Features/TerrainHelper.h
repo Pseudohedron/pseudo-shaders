@@ -13,6 +13,7 @@ public:
 	virtual inline std::string GetShortName() override { return "TerrainHelper"; }
 	virtual inline std::string_view GetShaderDefineName() override { return "TERRAIN_HELPER"; }
 	virtual std::string_view GetCategory() const override { return FeatureCategories::kLandscapeAndTextures; }
+	bool IsInMenu() const override { return true; }
 
 	/** @brief Returns a description and list of key features for the UI summary. */
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
@@ -45,6 +46,7 @@ public:
 	virtual void DataLoaded() override;
 	/** @brief Installs the BSLightingShader material setup hook after plugin load. */
 	virtual void PostPostLoad() override;
+	virtual bool SupportsVR() override { return true; };
 	virtual std::string GetFeatureModLink() override { return MakeNexusModURL(MOD_ID); }
 
 	/**

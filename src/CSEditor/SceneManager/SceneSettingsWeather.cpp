@@ -64,8 +64,7 @@ std::optional<json> SceneSettingsManager::ResolveWeatherLowerValue(RE::FormID we
 		return std::nullopt;
 	json lowerValue = GetTimeOfDayPeriodFallbackValue(baseline,
 		address.featureShortName, address.settingPath, address.settingKey, periodIndex);
-	// Only a user entry has the weather overwrite layer beneath it. A capture deliberately passes
-	// the overwrite layer here so it resolves to the value that applies without any mod.
+	// Resetting a user value can use the applied weather preset. Fresh captures exclude that preset.
 	if (selectedSource != EntrySource::User)
 		return std::optional<json>{ std::in_place, std::move(lowerValue) };
 

@@ -9,7 +9,7 @@ namespace FeatureUndo
 {
 	UndoHistory::Target MakeTarget(Feature* feature)
 	{
-		UndoHistory::Target target{ .key = "feature:" + feature->GetShortName(), .label = feature->GetName() };
+		UndoHistory::Target target{ .key = "feature:" + feature->GetShortName(), .label = feature->GetDisplayName() };
 		target.capture = [feature]() -> UndoHistory::SnapshotPtr {
 			if (!feature->loaded)
 				return nullptr;
@@ -23,6 +23,7 @@ namespace FeatureUndo
 			nlohmann::json values = UndoHistory::Get<nlohmann::json>(snapshot);
 			feature->LoadSettings(values);
 			globals::state->CheckFeatureSettingsChanged(feature);
+			globals::state->InvalidateEditsUnderBaselines(feature);
 		};
 		return target;
 	}

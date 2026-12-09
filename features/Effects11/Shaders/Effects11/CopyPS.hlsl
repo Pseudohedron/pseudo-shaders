@@ -1,4 +1,5 @@
 Texture2D SourceTexture : register(t0);
+SamplerState LinearSampler : register(s0);
 
 cbuffer DitherParams : register(b0)
 {
@@ -38,7 +39,9 @@ float4 main(PS_INPUT input) : SV_TARGET
 	// Engine luminance targets hold the adapted luminance in .x and its tonemap reference in .y
 	return SourceTexture.Load(int3(0, 0, 0)).xxxx;
 #else
-	float3 color = SourceTexture.Load(int3(input.pos.xy, 0)).rgb;
+	// Sample by UV, not Load by pixel position -- source and destination can differ in size,
+	// and Load has no resampling so it silently returns 0 past the source's own extent.
+	float3 color = SourceTexture.SampleLevel(LinearSampler, saturate(input.txcoord0), 0).rgb;
 	color += TriDither(input.pos.xy, FrameCount) * DitherAmplitude;
 	return float4(color, 1.0);
 #endif

@@ -1,7 +1,7 @@
 // Shared moon processing utilities
 #pragma once
 
-#include "ColorSpace.h"
+#include "Utils/StringUtils.h"
 
 namespace Util::Moon
 {
@@ -13,9 +13,9 @@ namespace Util::Moon
 	static constexpr float FullMoonIntensityFactor = 1.0f;
 
 	/** @brief Base colour of Masser (the larger, reddish moon). */
-	static constexpr Util::ColorSpace::LightColor MasserBaseColor{ .color = { 142.0f / 255.0f, 96.0f / 255.0f, 90.0f / 255.0f }, .intensity = 0.5f };
+	static constexpr float4 MasserBaseColor = { 142.0f / 255.0f * 0.5f, 96.0f / 255.0f * 0.5f, 90.0f / 255.0f * 0.5f, 1.0f };
 	/** @brief Base colour of Secunda (the smaller, greyish moon). */
-	static constexpr Util::ColorSpace::LightColor SecundaBaseColor{ .color = { 117.0f / 255.0f, 115.0f / 255.0f, 109.0f / 255.0f }, .intensity = 0.25f };
+	static constexpr float4 SecundaBaseColor = { 117.0f / 255.0f * 0.25f, 115.0f / 255.0f * 0.25f, 109.0f / 255.0f * 0.25f, 1.0f };
 
 	/** @brief Lookup table mapping texture name substrings to moon phase enums. */
 	static constexpr std::array<std::pair<std::string_view, RE::Moon::Phases::Phase>, 8> PhaseLookup{
@@ -65,12 +65,7 @@ namespace Util::Moon
 		if (!textureName)
 			return RE::Moon::Phases::Phase::kFull;
 
-		const size_t len = std::strlen(textureName);
-		std::string lower;
-		lower.reserve(len);
-		for (size_t i = 0; i < len; ++i) {
-			lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(textureName[i]))));
-		}
+		const std::string lower = Util::ToLowerAscii(textureName);
 
 		for (auto& [suffix, id] : PhaseLookup) {
 			if (lower.find(suffix) != std::string::npos) {
@@ -81,36 +76,34 @@ namespace Util::Moon
 		return RE::Moon::Phases::Phase::kFull;
 	}
 
-	/** @brief Whether Moon and Stars (po3_MoonMod.dll) is loaded. */
+	/** @brief Detects the Moon and Stars plugin once after SKSE plugins have loaded. */
 	inline bool IsMoonAndStarsLoaded()
 	{
 		static const bool loaded = GetModuleHandle(L"po3_MoonMod.dll") != nullptr;
 		return loaded;
 	}
 
-	/** @brief Get the axis a moon faces along from its rotation; Moon and Stars meshes are a quarter turn off vanilla. */
-	inline RE::NiPoint3 GetFacingAxis(const RE::NiMatrix3& rotate)
+	/** @brief Returns the moon's facing axis with Moon and Stars compatibility applied. */
+	inline RE::NiPoint3 GetFacingAxis(const RE::NiMatrix3& rotation)
 	{
-		const auto dir = rotate.GetVectorY();
+		const auto dir = rotation.GetVectorY();
 		return IsMoonAndStarsLoaded() ? RE::NiPoint3{ dir.y, -dir.x, dir.z } : dir;
 	}
 
 	/**
-	 * @brief Get the normalised world-space direction vector towards a moon.
-	 * @param moon The moon object to query.
-	 * @return The unit direction vector, or straight up (0,0,1) if the moon is invalid.
+	 * @brief Compute the final blended colour contribution of a moon.
+	 *
+	 * Combines the moon's shader blend colour, base colour, phase intensity,
+	 * and alpha to produce a premultiplied RGBA colour.
+	 *
+	 * @param moon The moon object to evaluate.
+	 * @param baseColor The reference base colour for this moon (e.g. MasserBaseColor).
+	 * @param newMoon Intensity factor for the new moon phase.
+	 * @param crescent Intensity factor for crescent phases.
+	 * @param full Intensity factor for the full moon phase.
+	 * @return The premultiplied RGBA blend colour, or zero if the moon is invalid.
 	 */
-	inline RE::NiPoint3 GetDirection(const RE::Moon* moon)
-	{
-		if (!moon || !moon->root)
-			return { 0.0f, 0.0f, 1.0f };
-
-		auto dir = GetFacingAxis(moon->root->world.rotate);
-		dir.Unitize();
-		return dir;
-	}
-
-	inline Util::ColorSpace::LightColor GetLightColor(const RE::Moon* moon, const Util::ColorSpace::LightColor& baseColor, float newMoon = NewMoonIntensityFactor, float crescent = CrescentMoonIntensityFactor, float full = FullMoonIntensityFactor)
+	inline float4 GetBlendColor(const RE::Moon* moon, const float4& baseColor, float newMoon = NewMoonIntensityFactor, float crescent = CrescentMoonIntensityFactor, float full = FullMoonIntensityFactor)
 	{
 		if (!moon || !moon->moonMesh)
 			return {};
@@ -123,11 +116,8 @@ namespace Util::Moon
 		if (auto tex = prop->GetBaseTexture())
 			phase = GetPhaseIntensityFactor(GetPhaseFromTexture(tex->name.c_str()), newMoon, crescent, full);
 
-		auto result = baseColor;
-		result.tint = { prop->kBlendColor.red, prop->kBlendColor.green, prop->kBlendColor.blue };
-		result.alpha = prop->kBlendColor.alpha;
-		result.intensity *= phase * result.alpha;
-		return result;
+		float alpha = prop->kBlendColor.alpha;
+		return { prop->kBlendColor.red * baseColor.x * phase * alpha, prop->kBlendColor.green * baseColor.y * phase * alpha, prop->kBlendColor.blue * baseColor.z * phase * alpha, alpha };
 	}
 
 }

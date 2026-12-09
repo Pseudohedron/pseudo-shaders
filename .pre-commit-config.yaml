@@ -19,7 +19,7 @@ repos:
             args: [--style=file]
             types_or: [file]
             files: \.(h|hpp|c|cpp|hlsl|hlsli)$
-            exclude: ^(extern|include)/
+            exclude: ^(extern|include|vendor)/
 
     # Before prettier so the regenerated translation files get formatted.
     - repo: local

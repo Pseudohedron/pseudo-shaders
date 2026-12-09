@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <format>
 #include <mutex>
 
 namespace LightAttach
@@ -19,13 +20,16 @@ namespace LightAttach
 		// On SE 1.5.97 and VR 1.4.15 the same call sits in ShadowSceneNode::PurgeStaleLights, which the address library does not cover on VR.
 		constexpr std::uintptr_t kSePurgeEnableCallRva = 0x12BE843;
 		constexpr std::uintptr_t kVrPurgeEnableCallRva = 0x12FC2C3;
-		// Longest run of frames an unchanged light skips its walk; the fork measured 600 within 0.4 ms of 60.
-		constexpr std::uint32_t kRefreshFrames = 60;
+		// BSLight::frustrumCull value that marks a parabolic shadow caster.
+		constexpr std::uint32_t kParabolicShadowCaster = 0xFF;
 
 		std::mutex trackerLock;
 		LightAttachGate::Tracker tracker;
 		std::atomic<bool> tracking{ false };
 		std::atomic<bool> installed{ false };
+		std::atomic<std::uint64_t> walked{ 0 };
+		std::atomic<std::uint64_t> skipped{ 0 };
+		std::atomic<bool> auditDetail{ false };
 		std::uintptr_t plainLightVtable = 0;
 
 		/** @brief Captures what the attach walk reads from the light and its scene node. */
@@ -54,6 +58,114 @@ namespace LightAttach
 			return signature;
 		}
 
+		std::uint64_t Mix(std::uintptr_t a_value)
+		{
+			auto x = static_cast<std::uint64_t>(a_value) + 0x9E3779B97F4A7C15ull;
+			x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+			x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+			return x ^ (x >> 31);
+		}
+
+		/** @brief Order-independent digests of one group of lights and what the engine attached to them. */
+		struct Digest
+		{
+			std::uint64_t set = 0;
+			std::uint64_t roomsAndPortals = 0;
+			std::uint64_t geometry = 0;
+			std::uint64_t accumulation = 0;
+			std::uint64_t geometryEntries = 0;
+			std::uint64_t accumulationEntries = 0;
+			std::uint32_t lights = 0;
+			std::uint32_t emptyGeometryLists = 0;
+		};
+
+		void AddToDigest(Digest& a_digest, RE::BSLight& a_light, const RE::BSTArray<RE::NiPointer<RE::NiAVObject>>* a_accumulation, json* a_details)
+		{
+			++a_digest.lights;
+			const auto key = Mix(reinterpret_cast<std::uintptr_t>(&a_light));
+			a_digest.set ^= key;
+
+			auto rooms = key;
+			for (const auto* room : a_light.rooms)
+				rooms += Mix(reinterpret_cast<std::uintptr_t>(room));
+			for (const auto* portal : a_light.portals)
+				rooms += 3 * Mix(reinterpret_cast<std::uintptr_t>(portal));
+			const auto roomsHash = Mix(rooms);
+			a_digest.roomsAndPortals ^= roomsHash;
+
+			auto attached = key;
+			std::uint32_t count = 0;
+			for (const auto& geometryNode : a_light.geomList) {
+				if (geometryNode) {
+					attached += Mix(reinterpret_cast<std::uintptr_t>(geometryNode.get()));
+					++count;
+				}
+			}
+			a_digest.geometry ^= Mix(attached);
+			a_digest.geometryEntries += count;
+			a_digest.emptyGeometryLists += count == 0 ? 1 : 0;
+
+			if (a_accumulation) {
+				auto accumulated = key;
+				for (const auto& root : *a_accumulation) {
+					if (root) {
+						accumulated += Mix(reinterpret_cast<std::uintptr_t>(root.get()));
+						++a_digest.accumulationEntries;
+					}
+				}
+				a_digest.accumulation ^= Mix(accumulated);
+			}
+
+			if (a_details) {
+				const auto* niLight = a_light.light.get();
+				const auto position = niLight ? niLight->world.translate : RE::NiPoint3{};
+				a_details->push_back(json::array({ std::format("{:x}", reinterpret_cast<std::uintptr_t>(&a_light)), std::format("{:016x}", roomsHash), position.x, position.y, position.z, a_light.rooms.size(), a_light.portals.size(), count }));
+			}
+		}
+
+		json DigestToJson(const Digest& a_digest)
+		{
+			return json{
+				{ "lights", a_digest.lights },
+				{ "emptyGeometryLists", a_digest.emptyGeometryLists },
+				{ "geometryEntries", a_digest.geometryEntries },
+				{ "accumulationEntries", a_digest.accumulationEntries },
+				{ "setDigest", std::format("{:016x}", a_digest.set) },
+				{ "roomsAndPortalsDigest", std::format("{:016x}", a_digest.roomsAndPortals) },
+				{ "geometryDigest", std::format("{:016x}", a_digest.geometry) },
+				{ "accumulationDigest", std::format("{:016x}", a_digest.accumulation) },
+			};
+		}
+
+		/** @brief Digests of the world scene node's non-shadow and shadow lights, for comparing the gate on and off. */
+		json AuditLights()
+		{
+			Digest nonShadow;
+			Digest shadow;
+			json details = json::array();
+			json shadowDetails = json::array();
+			const bool detailed = auditDetail.load(std::memory_order_relaxed);
+			json* detailsOut = detailed ? &details : nullptr;
+			const auto node = globals::game::smState ? globals::game::smState->shadowSceneNode[0] : nullptr;
+			if (node) {
+				auto& runtime = node->GetRuntimeData();
+				for (const auto& light : runtime.activeLights) {
+					if (light && !light->IsShadowLight())
+						AddToDigest(nonShadow, *light, nullptr, detailsOut);
+				}
+				for (const auto& light : runtime.activeShadowLights) {
+					if (light)
+						AddToDigest(shadow, *light, globals::game::isVR ? nullptr : &light->GetRuntimeData().sceneAccumArray, detailed ? &shadowDetails : nullptr);
+				}
+			}
+			json audit{ { "nonShadow", DigestToJson(nonShadow) }, { "shadow", DigestToJson(shadow) } };
+			if (detailed) {
+				audit["nonShadowLights"] = std::move(details);
+				audit["shadowLights"] = std::move(shadowDetails);
+			}
+			return audit;
+		}
+
 		struct DynamicLightEnable
 		{
 			static void thunk(RE::ShadowSceneNode* a_node, RE::BSLight* a_light)
@@ -70,13 +182,13 @@ namespace LightAttach
 				}
 
 				// Menu 3D (inventory, books, lockpicking) runs through shadowSceneNode[1], where LLF reads per-geometry light lists.
-				if (a_node != globals::game::smState->shadowSceneNode[0]) {
+				if (!a_node || !globals::game::smState || a_node != globals::game::smState->shadowSceneNode[0]) {
 					func(a_node, a_light);
 					return;
 				}
 
 				// Gates plain BSLights only. A vtable read, not virtual IsShadowLight(): a chained crash-fix guard may yet skip a freed light.
-				if (!a_light || *reinterpret_cast<const std::uintptr_t*>(a_light) != plainLightVtable) {
+				if (!a_light || *reinterpret_cast<const std::uintptr_t*>(a_light) != plainLightVtable || a_light->frustrumCull == kParabolicShadowCaster) {
 					if (a_light) {
 						std::lock_guard lock(trackerLock);
 						tracker.Forget(a_light);
@@ -89,15 +201,18 @@ namespace LightAttach
 				bool walk;
 				{
 					const auto frame = globals::state->frameCountAtomic.load(std::memory_order_relaxed);
+					const auto refreshFrames = static_cast<std::uint32_t>(feature.settings.LightAttachRefreshFrames);
 					const auto before = MakeSignature(*a_node, *a_light);
 					std::lock_guard lock(trackerLock);
-					walk = tracker.ShouldWalk(a_light, before, frame, kRefreshFrames);
+					walk = tracker.ShouldWalk(a_light, before, frame, refreshFrames);
 				}
 				if (!walk) {
+					skipped.fetch_add(1, std::memory_order_relaxed);
 					return;
 				}
 
 				func(a_node, a_light);
+				walked.fetch_add(1, std::memory_order_relaxed);
 				const auto after = MakeSignature(*a_node, *a_light);
 				std::lock_guard lock(trackerLock);
 				tracker.RecordWalk(a_light, after);
@@ -126,5 +241,37 @@ namespace LightAttach
 		stl::write_thunk_call<DynamicLightEnable>(callSite);
 		installed = true;
 		logger::info("[LLF] Installed light attach gate{}", hooked ? ", chained onto another plugin's hook" : "");
+	}
+
+	void ResetTracking()
+	{
+		std::lock_guard lock(trackerLock);
+		tracker.Clear();
+	}
+
+	bool GetAuditDetail()
+	{
+		return auditDetail.load(std::memory_order_relaxed);
+	}
+
+	void SetAuditDetail(bool a_enabled)
+	{
+		auditDetail.store(a_enabled, std::memory_order_relaxed);
+	}
+
+	json GetDiagnostics()
+	{
+		std::size_t trackedLights;
+		{
+			std::lock_guard lock(trackerLock);
+			trackedLights = tracker.Size();
+		}
+		return json{
+			{ "lightAttachSupported", IsSupported() },
+			{ "lightAttachWalked", walked.load(std::memory_order_relaxed) },
+			{ "lightAttachSkipped", skipped.load(std::memory_order_relaxed) },
+			{ "lightAttachTracked", trackedLights },
+			{ "lightAttachAudit", AuditLights() },
+		};
 	}
 }

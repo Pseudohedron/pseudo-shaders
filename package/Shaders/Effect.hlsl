@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: MIT AND (LicenseRef-GPL-3.0-with-Modding-Exception WITH GPL-3.0-linking-source-exception)
 // Original code Copyright (c) 2022 Ilya Perapechka (MIT), modifications GPL-3.0 with Modding Exception (see EXCEPTIONS.md)
 
-#include "Common/ColorManagement.hlsli"
+#include "Common/Color.hlsli"
 #include "Common/FrameBuffer.hlsli"
 #include "Common/GBuffer.hlsli"
 #include "Common/Math.hlsli"
 #include "Common/MotionBlur.hlsli"
+#include "Common/NeuralRenderingCategory.hlsli"
 #include "Common/Permutation.hlsli"
+#include "Common/PreExposure.hlsli"
 #include "Common/Random.hlsli"
+#include "Common/ReverseZ.hlsli"
 #include "Common/SharedData.hlsli"
 #include "Common/Skinned.hlsli"
+#include "Common/VR.hlsli"
+
 #define EFFECT
 
 #if defined(SOFT) && defined(NORMALS) && defined(TEXTURE) && defined(FALLOFF) && defined(VC) && \
@@ -48,6 +53,9 @@ struct VS_INPUT
 	float4 BoneWeights: BLENDWEIGHT0;
 	float4 BoneIndices: BLENDINDICES0;
 #	endif
+#	if defined(VR)
+	uint InstanceID: SV_INSTANCEID;
+#	endif  // VR
 };
 #endif
 
@@ -94,19 +102,37 @@ struct VS_OUTPUT
 	float3 ScreenSpaceNormal: TEXCOORD7;
 #	endif
 #endif
+#if defined(VR)
+	float ClipDistance: SV_ClipDistance0;  // o11
+	float CullDistance: SV_CullDistance0;  // p11
+	uint EyeIndex: EYEIDX0;
+#endif  // VR
 };
 
 #ifdef VSHADER
 cbuffer VS_PerFrame : register(b12)
 {
-	row_major float4x4 ScreenProj : packoffset(c0);
-	row_major float4x4 ViewProj : packoffset(c8);
-#	if defined(SKINNED)
-	float3 BonesPivot : packoffset(c40);
-#		if defined(MOTIONVECTORS_NORMALS)
-	float3 PreviousBonesPivot : packoffset(c41);
-#		endif  // MOTIONVECTORS_NORMALS
-#	endif      // SKINNED
+#	if !defined(VR)
+	row_major float4x4 ScreenProj[1] : packoffset(c0);
+	row_major float4x4 Proj[1] : packoffset(c4);
+	row_major float4x4 ViewProj[1] : packoffset(c8);
+#		if defined(SKINNED)
+	float3 BonesPivot[1] : packoffset(c40);
+#			if defined(MOTIONVECTORS_NORMALS)
+	float3 PreviousBonesPivot[1] : packoffset(c41);
+#			endif  // MOTIONVECTORS_NORMALS
+#		endif      // SKINNED
+#	else
+	row_major float4x4 ScreenProj[2] : packoffset(c0);
+	row_major float4x4 Proj[2] : packoffset(c8);
+	row_major float4x4 ViewProj[2] : packoffset(c16);
+#		if defined(SKINNED)
+	float3 BonesPivot[2] : packoffset(c80);
+#			if defined(MOTIONVECTORS_NORMALS)
+	float3 PreviousBonesPivot[2] : packoffset(c82);
+#			endif  // MOTIONVECTORS_NORMALS
+#		endif      // SKINNED
+#	endif          // VR
 };
 
 cbuffer PerTechnique : register(b0)
@@ -125,12 +151,21 @@ cbuffer PerMaterial : register(b1)
 
 cbuffer PerGeometry : register(b2)
 {
-	row_major float3x4 World : packoffset(c0);
-	row_major float3x4 PreviousWorld : packoffset(c3);
+#	if !defined(VR)
+	row_major float3x4 World[1] : packoffset(c0);
+	row_major float3x4 PreviousWorld[1] : packoffset(c3);
 	float4 MatProj[3] : packoffset(c6);
-	float4 EyePosition : packoffset(c12);
-	float4 PosAdjust : packoffset(c13);
+	float4 EyePosition[1] : packoffset(c12);
+	float4 PosAdjust[1] : packoffset(c13);
 	float4 TexcoordOffsetMembrane : packoffset(c14);
+#	else
+	row_major float3x4 World[2] : packoffset(c0);
+	row_major float3x4 PreviousWorld[2] : packoffset(c6);
+	float4 MatProj[3] : packoffset(c12);
+	float4 EyePosition[2] : packoffset(c21);
+	float4 PosAdjust[2] : packoffset(c23);
+	float4 TexcoordOffsetMembrane : packoffset(c25);
+#	endif  // VR
 }
 
 cbuffer IndexedTexcoordBuffer : register(b11)
@@ -172,42 +207,52 @@ float GetProjectedU(float3 worldPosition, float4 texCoordOffset)
 	return abs(0.318309158 * projUvTmp4) * texCoordOffset.w + texCoordOffset.y;
 }
 
-float GetProjectedV(float3 worldPosition)
+float GetProjectedV(float3 worldPosition, uint a_eyeIndex = 0)
 {
-	return (-PosAdjust.x + (PosAdjust.z + worldPosition.z)) / PosAdjust.y;
+	return (-PosAdjust[a_eyeIndex].x + (PosAdjust[a_eyeIndex].z + worldPosition.z)) / PosAdjust[a_eyeIndex].y;
 }
 #	endif
 
 VS_OUTPUT main(VS_INPUT input)
 {
 	VS_OUTPUT vsout;
+	uint eyeIndex = Stereo::GetEyeIndexVS(
+#	if defined(VR)
+		input.InstanceID
+#	endif  // VR
+	);
 	precise float4 inputPosition = float4(input.Position.xyz, 1.0);
 
-	precise row_major float4x4 world4x4 = float4x4(World[0], World[1], World[2], float4(0, 0, 0, 1));
+	precise row_major float4x4 world4x4 = float4x4(World[eyeIndex][0], World[eyeIndex][1], World[eyeIndex][2], float4(0, 0, 0, 1));
 	precise float3x3 world3x3 =
-		transpose(float3x3(transpose(World)[0], transpose(World)[1], transpose(World)[2]));
+		transpose(float3x3(transpose(World[eyeIndex])[0], transpose(World[eyeIndex])[1], transpose(World[eyeIndex])[2]));
 
 #	if defined(SKY_OBJECT)
-	float4x4 viewProj = float4x4(ViewProj[0], ViewProj[1], ViewProj[3], ViewProj[3]);
+#		ifdef REVERSE_Z
+	float4 skyObjectDepthRow = FrameBuffer::IsReverseProjection(Proj[eyeIndex]) ? 0.0.xxxx : ViewProj[eyeIndex][3];
+#		else
+	float4 skyObjectDepthRow = ViewProj[eyeIndex][3];
+#		endif
+	float4x4 viewProj = float4x4(ViewProj[eyeIndex][0], ViewProj[eyeIndex][1], skyObjectDepthRow, ViewProj[eyeIndex][3]);
 #	else
-	row_major float4x4 viewProj = ViewProj;
+	row_major float4x4 viewProj = ViewProj[eyeIndex];
 #	endif
 
 #	if defined(SKINNED)
 	precise int4 actualIndices = 765.01.xxxx * input.BoneIndices.xyzw;
 #		if defined(MOTIONVECTORS_NORMALS)
 	float3x4 previousBoneTransformMatrix =
-		Skinned::GetBoneTransformMatrix(PreviousBones, actualIndices, PreviousBonesPivot, input.BoneWeights);
+		Skinned::GetBoneTransformMatrix(PreviousBones, actualIndices, PreviousBonesPivot[eyeIndex], input.BoneWeights);
 	precise float4 previousWorldPosition =
 		float4(mul(inputPosition, transpose(previousBoneTransformMatrix)), 1);
 #		endif
 	float3x4 boneTransformMatrix =
-		Skinned::GetBoneTransformMatrix(Bones, actualIndices, BonesPivot, input.BoneWeights);
+		Skinned::GetBoneTransformMatrix(Bones, actualIndices, BonesPivot[eyeIndex], input.BoneWeights);
 	precise float4 worldPosition = float4(mul(inputPosition, transpose(boneTransformMatrix)), 1);
 	float4 viewPos = mul(viewProj, worldPosition);
 #	else
-	precise float4 worldPosition = float4(mul(World, inputPosition), 1);
-	precise float4 previousWorldPosition = float4(mul(PreviousWorld, inputPosition), 1);
+	precise float4 worldPosition = float4(mul(World[eyeIndex], inputPosition), 1);
+	precise float4 previousWorldPosition = float4(mul(PreviousWorld[eyeIndex], inputPosition), 1);
 	precise row_major float4x4 modelView = mul(viewProj, world4x4);
 	float4 viewPos = mul(modelView, inputPosition);
 #	endif
@@ -235,9 +280,9 @@ VS_OUTPUT main(VS_INPUT input)
 
 #	if !defined(MOTIONVECTORS_NORMALS)
 	float fogColorParam = min(FogParam.w,
-		exp2(FogParam.z * log2(saturate(length(viewPos.xyz) * FogParam.y - FogParam.x))));
+		exp2(FogParam.z * log2(saturate(length(FrameBuffer::ToStandardClip(viewPos, FrameBuffer::IsReverseProjection(Proj[eyeIndex]))) * FogParam.y - FogParam.x))));
 
-	vsout.FogParam.xyz = lerp(ColorManagement::SRGBToWorking(FogNearColor.xyz), ColorManagement::SRGBToWorking(FogFarColor.xyz), fogColorParam);
+	vsout.FogParam.xyz = lerp(FogNearColor.xyz, FogFarColor.xyz, fogColorParam);
 	vsout.FogParam.w = fogColorParam;
 #	endif
 
@@ -276,7 +321,7 @@ VS_OUTPUT main(VS_INPUT input)
 #		if defined(NORMALS) && !defined(MEMBRANE)
 	texCoord.y = dot(MatProj[1].xyz, inputPosition.xyz);
 #		else
-	texCoord.y = GetProjectedV(worldPosition.xyz);
+	texCoord.y = GetProjectedV(worldPosition.xyz, eyeIndex);
 #		endif
 #	else
 #		if defined(TEXTURE)
@@ -309,7 +354,7 @@ VS_OUTPUT main(VS_INPUT input)
 
 	float3 eyePosition = 0.0.xxx;
 #	if defined(MEMBRANE) && defined(TEXTURE) && !defined(SKINNED)
-	eyePosition = EyePosition.xyz;
+	eyePosition = EyePosition[eyeIndex].xyz;
 #	endif
 
 	float3 viewPosition = inputPosition.xyz;
@@ -352,7 +397,7 @@ VS_OUTPUT main(VS_INPUT input)
 #		elif defined(FALLOFF) || (defined(SKINNED) && defined(MEMBRANE))
 	float3 screenSpaceNormal = worldNormal;
 #		else
-	float4x4 modelScreen = mul(ScreenProj, world4x4);
+	float4x4 modelScreen = mul(ScreenProj[eyeIndex], world4x4);
 	float3 screenSpaceNormal = normalize(mul(modelScreen, float4(normal, 0))).xyz;
 #		endif
 
@@ -374,6 +419,13 @@ VS_OUTPUT main(VS_INPUT input)
 	vsout.PreviousWorldPosition = previousWorldPosition;
 #	endif
 
+#	ifdef VR
+	vsout.EyeIndex = eyeIndex;
+	Stereo::VR_OUTPUT VRout = Stereo::GetVRVSOutput(vsout.Position, eyeIndex);
+	vsout.Position = VRout.VRPosition;
+	vsout.ClipDistance.x = VRout.ClipDistance;
+	vsout.CullDistance.x = VRout.CullDistance;
+#	endif  // VR
 	return vsout;
 }
 #endif
@@ -411,6 +463,9 @@ struct PS_OUTPUT
 struct PS_OUTPUT
 {
 	float4 Diffuse: SV_Target0;
+#	if defined(IBL)
+	float4 ReflectionRadiance: SV_Target7;
+#	endif
 #	if defined(MOTIONVECTORS_NORMALS)
 	float2 MotionVectors: SV_Target1;
 	float4 ScreenSpaceNormals: SV_Target2;
@@ -422,10 +477,12 @@ struct PS_OUTPUT
 
 #ifdef PSHADER
 
+#	if !defined(VR)
 cbuffer AlphaTestRefCB : register(b11)
 {
 	float AlphaTestRefRS : packoffset(c0);
 }
+#	endif  // !VR
 
 cbuffer PerTechnique : register(b0)
 {
@@ -443,6 +500,7 @@ cbuffer PerMaterial : register(b1)
 
 cbuffer PerGeometry : register(b2)
 {
+#	if !defined(VR)
 	float4 PLightPositionX[1] : packoffset(c0);
 	float4 PLightPositionY[1] : packoffset(c1);
 	float4 PLightPositionZ[1] : packoffset(c2);
@@ -455,11 +513,21 @@ cbuffer PerGeometry : register(b2)
 	float4 AlphaTestRef : packoffset(c9);
 	float4 MembraneRimColor : packoffset(c10);
 	float4 MembraneVars : packoffset(c11);
-};
-
-#	if defined(LIGHT_LIMIT_FIX)
-#		include "LightLimitFix/LightLimitFix.hlsli"
+#	else
+	float4 PLightPositionX[2] : packoffset(c0);
+	float4 PLightPositionY[2] : packoffset(c2);
+	float4 PLightPositionZ[2] : packoffset(c4);
+	float4 PLightingRadiusInverseSquared : packoffset(c6);
+	float4 PLightColorR : packoffset(c7);
+	float4 PLightColorG : packoffset(c8);
+	float4 PLightColorB : packoffset(c9);
+	float4 DLightColor : packoffset(c10);
+	float4 PropertyColor : packoffset(c11);  // VR should be 11; this could start earlier though
+	float4 AlphaTestRef : packoffset(c12);
+	float4 MembraneRimColor : packoffset(c13);
+	float4 MembraneVars : packoffset(c14);
 #	endif
+};
 
 #	define LinearSampler SampBaseSampler
 
@@ -486,35 +554,163 @@ cbuffer PerGeometry : register(b2)
 
 #	include "Common/ShadowSampling.hlsli"
 
+#	if defined(LIGHT_LIMIT_FIX)
+#		include "LightLimitFix/LightLimitFix.hlsli"
+#	endif
+
+static const float EffectDirectionalLightScale = 0.5;
+
 /** @brief Share of an authored, unlit colour kept under the given light: all of it from unit luminance up, proportionally less below. */
 float GetAuthoredColorScale(float3 light)
 {
 	return saturate(Color::RGBToLuminance(light));
 }
 
-#	if defined(LIGHTING)
-float3 GetLightingColor(float3 msPosition, float3 worldPosition, float2 screenPosition, inout float shadowVariance)
+#	if defined(EFFECTS11)
+float3 ApplyEnbAdditiveCurves(float3 color, bool isFire, bool isLightSprite)
 {
-	const float3 sceneAmbientColor = ShadowSampling::GetAmbientLighting(worldPosition);
+	if (SharedData::enbSettings.Enable) {
+		if (isFire)
+			color = pow(abs(color), SharedData::enbSettings.FireCurve) * SharedData::enbSettings.FireIntensity;
+		else if (isLightSprite)
+			color = pow(abs(color), SharedData::enbSettings.LightSpriteCurve) * SharedData::enbSettings.LightSpriteIntensity;
+	}
+	return color;
+}
+#	endif
+
+bool UseAmbientEffectLighting()
+{
+	return SharedData::csUtilitySettings.useAmbientEffectLighting && !SharedData::InInterior && !SharedData::InMapMenu &&
+	       (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld);
+}
+
+float3 GetEffectDirectionalLighting()
+{
+	float intensity = (ENABLE_LL && !SharedData::linearLightingSettings.isDirLightLinear) ? SharedData::linearLightingSettings.dirLightMult : 1.0;
+	float3 sourceColor = SharedData::DirLightColor.xyz / max(intensity, ShadowSampling::MinDirectionalLightMultiplier);
+	return Color::AdjustUtilityColor(SharedData::linearLightingSettings.isDirLightLinear ? Color::EffectLight(sourceColor, true) : Color::AuthoredColor(sourceColor), SharedData::csUtilitySettings.directionalLightColor) *
+	       intensity * SharedData::csUtilitySettings.directionalLightMult;
+}
+
+float3 GetWeatherEffectLighting(bool isSkyObject)
+{
+	const float3 weatherLightingColor = isSkyObject ? SharedData::linearLightingSettings.skyStaticsColor : SharedData::linearLightingSettings.effectLightingColor;
+#	if defined(LIGHTING)
+	return Color::WeatherEffect(ENABLE_LL ? Color::EffectLight(weatherLightingColor, true) * SharedData::linearLightingSettings.dirLightMult : DLightColor.xyz, isSkyObject, true);
+#	else
+	return Color::WeatherEffect(Color::EffectLight(weatherLightingColor, true) * SharedData::linearLightingSettings.dirLightMult, isSkyObject, true);
+#	endif
+}
+
+float3 LimitWeatherEffectLighting(float3 weatherReference, float3 sceneReference)
+{
+	if (SharedData::InInterior || !(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld))
+		return weatherReference;
+
+	// Limit the authored light before splitting it, so lost sunlight cannot reappear as ambient.
+	float available = Color::RGBToLuminance(sceneReference) * SharedData::csUtilitySettings.effectBrightness;
+	return weatherReference * saturate(available / max(Color::RGBToLuminance(weatherReference), EPSILON_DIVISION));
+}
+
+void ExtractEffectLightingReference(
+	float3 inputReference,
+	float3 ambientReference,
+	float3 directionalReference,
+	out float3 dirColor,
+	out float3 ambientColor)
+{
+	static const float minLightingLuminance = 1e-5;
+
+	float inputLuminance = Color::RGBToLuminance(inputReference);
+	float ambientLuminance = Color::RGBToLuminance(ambientReference);
+	float directionalLuminance = Color::RGBToLuminance(directionalReference);
+	float totalLuminance = ambientLuminance + directionalLuminance;
+
+	if (totalLuminance > minLightingLuminance && ambientLuminance > minLightingLuminance)
+		ambientReference *= inputLuminance / totalLuminance;
+
+	ambientColor = ambientReference;
+	dirColor = max(0.0, inputReference - ambientColor);
+}
+
+void ExtractEffectLighting(float3 inputColor, float3 ambientLighting, out float3 dirColor, out float3 ambientColor)
+{
+	ExtractEffectLightingReference(
+		Color::EffectLightToGamma(inputColor),
+		Color::EffectLightToGamma(ambientLighting),
+		Color::EffectLightToGamma(GetEffectDirectionalLighting()),
+		dirColor,
+		ambientColor);
+}
+
+#	if defined(LIGHTING)
+float3 GetLightingColor(
+	float3 msPosition,
+	float3 worldPosition,
+	float2 screenPosition,
+	uint eyeIndex,
+	float lightingInfluence,
+	out float3 shadowedWeatherReference,
+	out float3 shadowedInfluencedWeatherReference,
+	out bool applyWeatherInfluenceToShadows,
+	inout float shadowVariance,
+	bool sampleDistantShadow)
+{
+	const bool isSkyObject = Permutation::VertexShaderDescriptor & Permutation::EffectFlags::SkyObject;
+	float3 color = GetWeatherEffectLighting(isSkyObject);
 	bool suppressExternalEmittance = SharedData::InInterior && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::SuppressExternalEmittance);
+	shadowedWeatherReference = 0.0;
+	shadowedInfluencedWeatherReference = 0.0;
+	applyWeatherInfluenceToShadows = false;
 
 #		if defined(SKYLIGHTING)
 	float skylightingDiffuse = 1.0;
 	if (!SharedData::InInterior) {
+#			if defined(VR)
+		float3 positionMSSkylight = worldPosition + FrameBuffer::CameraPosAdjust[eyeIndex].xyz - FrameBuffer::CameraPosAdjust[0].xyz;
+#			else
 		float3 positionMSSkylight = worldPosition;
+#			endif
 
 		sh2 skylightingSH = Skylighting::SampleNoBias(positionMSSkylight);
 		skylightingDiffuse = Skylighting::EvaluateDiffuse(skylightingSH, float3(0, 0, 1), Skylighting::GetFadeOutFactor(positionMSSkylight));
 	}
 #		endif
 
-	// Scene lighting, not the engine's DLightColor, so features that change the sun or ambient (IBL, Physical Sky) reach effects
-	const float sceneLightingScale = suppressExternalEmittance ? 1.0 : Color::EffectLightingScale;
-	float3 dirColor = ShadowSampling::GetDirectionalLighting() * sceneLightingScale;
-	float3 ambientColor = sceneAmbientColor * sceneLightingScale;
+#		if defined(SKYLIGHTING) && !defined(INTERIOR)
+	const float3 sceneAmbientColor = ShadowSampling::GetAmbientLightingOccluded(skylightingDiffuse, worldPosition);
+#		else
+	const float3 sceneAmbientColor = ShadowSampling::GetAmbientLighting(worldPosition);
+#		endif
+
+	float3 dirColor;
+	float3 ambientColor;
+	float3 influencedDirColor = 0.0;
+	float3 influencedAmbientColor = 0.0;
+	const bool useAmbientEffectLighting = UseAmbientEffectLighting();
+	bool useWeatherEffectLighting = !suppressExternalEmittance && !useAmbientEffectLighting;
+	if (useWeatherEffectLighting) {
+		float3 weatherReference = Color::EffectLightToGamma(color);
+		float3 ambientReference = Color::EffectLightToGamma(sceneAmbientColor);
+		float3 directionalReference = Color::EffectLightToGamma(GetEffectDirectionalLighting());
+		if (!isSkyObject)
+			weatherReference = LimitWeatherEffectLighting(weatherReference, ambientReference + directionalReference);
+		ExtractEffectLightingReference(weatherReference, ambientReference, directionalReference, dirColor, ambientColor);
+		applyWeatherInfluenceToShadows = ENABLE_LL && lightingInfluence > 0.0 && lightingInfluence < 1.0;
+		if (applyWeatherInfluenceToShadows) {
+			float3 influencedReference = lerp(1.0.xxx, weatherReference, lightingInfluence);
+			ExtractEffectLightingReference(influencedReference, ambientReference, directionalReference, influencedDirColor, influencedAmbientColor);
+		}
+	} else {
+		dirColor = useAmbientEffectLighting ? GetEffectDirectionalLighting() * EffectDirectionalLightScale : ShadowSampling::GetDirectionalLighting();
+		ambientColor = sceneAmbientColor;
+	}
 
 #		if defined(EFFECTS11)
-	if (SharedData::enbSettings.Enable) {
+	if (SharedData::enbSettings.EnableParticle && !useAmbientEffectLighting) {
+		useWeatherEffectLighting = false;
+		applyWeatherInfluenceToShadows = false;
 		dirColor = ShadowSampling::GetDirectionalLighting();
 		ambientColor = sceneAmbientColor;
 		dirColor *= SharedData::enbSettings.ParticleLightingInfluence;
@@ -522,30 +718,46 @@ float3 GetLightingColor(float3 msPosition, float3 worldPosition, float2 screenPo
 	}
 #		endif
 
-	float3 viewDirection = normalize(worldPosition.xyz);
-
-	float unusedSurfaceShadow;
 	float dirShadow = 1.0;
+#		if !defined(SOFT) || !defined(LIGHT_LIMIT_FIX)
+	float3 viewDirection = normalize(worldPosition.xyz);
+	float unusedSurfaceShadow;
+#		endif
 
 	const bool inWorld = (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld);
 
-	if (inWorld && ShadowSampling::HasDirectionalShadows())
-		dirShadow = ShadowSampling::Get3DFilteredShadow(worldPosition.xyz, viewDirection, screenPosition, unusedSurfaceShadow);
+	[branch] if (inWorld && ShadowSampling::HasDirectionalShadows())
+	{
+#		if defined(SOFT) && defined(LIGHT_LIMIT_FIX)
+		float screenNoise = Random::InterleavedGradientNoise(Stereo::EyeStableNoiseCoord(screenPosition, SharedData::BufferDim.xy), SharedData::FrameCount);
+		float2 rotation;
+		sincos(Math::TAU * screenNoise, rotation.y, rotation.x);
+		float2x2 rotationMatrix = float2x2(rotation.x, rotation.y, -rotation.y, rotation.x);
+		float3 worldPositionWS = worldPosition.xyz + FrameBuffer::CameraPosAdjust[eyeIndex].xyz;
+		dirShadow = LightLimitFix::GetDirectionalShadow(worldPosition.xyz, worldPositionWS, rotationMatrix, eyeIndex);
+		dirShadow *= ShadowSampling::GetWorldShadow(worldPosition.xyz, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, eyeIndex, false, sampleDistantShadow);
+#		else
+		dirShadow = ShadowSampling::Get3DFilteredShadow(worldPosition.xyz, viewDirection, screenPosition, eyeIndex, unusedSurfaceShadow, sampleDistantShadow);
+#		endif
+	}
 
 	shadowVariance = 1.0 - sqrt(saturate(fwidth(dirShadow)));
 
-	dirColor *= dirShadow;
-
+	float sunlightFogAttenuation = 1.0;
 #		if defined(EXP_HEIGHT_FOG)
-	if (SharedData::exponentialHeightFogSettings.enabled) {
-		dirColor *= ExponentialHeightFog::GetSunlightFogAttenuation(worldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz);
-	}
+	if (SharedData::exponentialHeightFogSettings.enabled)
+		sunlightFogAttenuation = ExponentialHeightFog::GetSunlightFogAttenuation(worldPosition.xyz, FrameBuffer::CameraPosAdjust[eyeIndex].xyz);
 #		endif
+	dirColor *= dirShadow * sunlightFogAttenuation;
+	if (applyWeatherInfluenceToShadows)
+		influencedDirColor *= dirShadow * sunlightFogAttenuation;
 
 #		if defined(PHYSICAL_SKY)
 	if (SharedData::physSkyData.enabled) {
-		dirColor *= PhysSky::SampleDirLightTr(SampDepthSampler);
-		dirColor *= PhysSky::GetDirlightTransmittance(worldPosition + FrameBuffer::CameraPosAdjust.xyz, SampDepthSampler, true);
+		const float3 sunTransmittance = PhysSky::SampleDirLightTr(SampDepthSampler) *
+		                                PhysSky::GetDirlightTransmittance(worldPosition + FrameBuffer::CameraPosAdjust[eyeIndex].xyz, SampDepthSampler, true);
+		dirColor *= sunTransmittance;
+		influencedDirColor *= sunTransmittance;
 	}
 #		endif
 
@@ -554,41 +766,61 @@ float3 GetLightingColor(float3 msPosition, float3 worldPosition, float2 screenPo
 	if (!SharedData::iblSettings.EnableIBL)
 #			endif
 	{
-		ambientColor = ColorManagement::SceneColor::ScaleByLinear(ambientColor, skylightingDiffuse);
+		if (useWeatherEffectLighting)
+			ambientColor = Color::EffectLight(ambientColor);
+		ambientColor = Color::IrradianceToLinear(ambientColor);
+		ambientColor *= skylightingDiffuse;
+		ambientColor = Color::IrradianceToGamma(ambientColor);
+		if (useWeatherEffectLighting)
+			ambientColor = Color::EffectLightToGamma(ambientColor);
+		if (applyWeatherInfluenceToShadows) {
+			influencedAmbientColor = Color::EffectLight(influencedAmbientColor);
+			influencedAmbientColor = Color::IrradianceToLinear(influencedAmbientColor);
+			influencedAmbientColor *= skylightingDiffuse;
+			influencedAmbientColor = Color::IrradianceToGamma(influencedAmbientColor);
+			influencedAmbientColor = Color::EffectLightToGamma(influencedAmbientColor);
+		}
 	}
 #		endif
 
-	float3 color = dirColor + ambientColor;
+	if (useWeatherEffectLighting) {
+		shadowedWeatherReference = dirColor + ambientColor;
+		color = Color::EffectLight(shadowedWeatherReference);
+		if (applyWeatherInfluenceToShadows)
+			shadowedInfluencedWeatherReference = influencedDirColor + influencedAmbientColor;
+	} else {
+		color = dirColor + ambientColor;
+	}
+	if (useAmbientEffectLighting) {
+		float brightness = isSkyObject ? SharedData::csUtilitySettings.skyStaticBrightness : SharedData::csUtilitySettings.effectBrightness;
+		color = Color::EffectLight(Color::EffectLightToGamma(Color::WeatherEffect(color, isSkyObject)) * brightness);
+	}
 
 #		if defined(LIGHT_LIMIT_FIX)
-	if (!(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld))
+	[branch] if (!(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld))
 #		endif
 	{
-		float4 lightDistanceSquared = (PLightPositionX[0] - msPosition.xxxx) * (PLightPositionX[0] - msPosition.xxxx) + (PLightPositionY[0] - msPosition.yyyy) * (PLightPositionY[0] - msPosition.yyyy) + (PLightPositionZ[0] - msPosition.zzzz) * (PLightPositionZ[0] - msPosition.zzzz);
+		float4 lightDistanceSquared = (PLightPositionX[eyeIndex] - msPosition.xxxx) * (PLightPositionX[eyeIndex] - msPosition.xxxx) + (PLightPositionY[eyeIndex] - msPosition.yyyy) * (PLightPositionY[eyeIndex] - msPosition.yyyy) + (PLightPositionZ[eyeIndex] - msPosition.zzzz) * (PLightPositionZ[eyeIndex] - msPosition.zzzz);
 		float4 lightFadeMul = 1.0.xxxx - saturate(PLightingRadiusInverseSquared * lightDistanceSquared);
-#		if defined(ENABLE_LL)
-		lightFadeMul = pow(lightFadeMul, TransferFunctions::GAME_GAMMA);
-#		endif
 #		if defined(EFFECTS11)
-		float pointScale = SharedData::enbSettings.Enable ? SharedData::enbSettings.ParticlePointLightingInfluence : 1.0;
+		float pointScale = SharedData::enbSettings.EnableParticle ? SharedData::enbSettings.ParticlePointLightingInfluence : 1.0;
 #		else
 		float pointScale = 1.0;
 #		endif
-		color.x += dot(Color::PointLight(PLightColorR.xxx).x * lightFadeMul * Color::EffectLightingScale, 1.0.xxxx) * pointScale;
-		color.y += dot(Color::PointLight(PLightColorG.xxx).x * lightFadeMul * Color::EffectLightingScale, 1.0.xxxx) * pointScale;
-		color.z += dot(Color::PointLight(PLightColorB.xxx).x * lightFadeMul * Color::EffectLightingScale, 1.0.xxxx) * pointScale;
+		[unroll] for (uint lightIndex = 0; lightIndex < 4; lightIndex++)
+		{
+			float3 pointColor = float3(PLightColorR[lightIndex], PLightColorG[lightIndex], PLightColorB[lightIndex]);
+			color += Color::EffectPointLight(pointColor) * Color::LegacyLightFalloff(lightFadeMul[lightIndex]) * pointScale;
+		}
 	}
 
 	return color;
 }
 #	else
-/** @brief Average sun shadow along the view ray through the particle, 1 outside the world or in interiors. */
-float GetViewRayShadow(float3 worldPosition, float2 screenPosition, float depth)
+float GetViewRayShadow(float3 worldPosition, float depth, uint eyeIndex, float noise, bool sampleDistantShadow)
 {
 	static const uint sampleCount = 8;
 	static const float rcpSampleCount = 1.0 / float(sampleCount);
-
-	float noise = Random::InterleavedGradientNoise(screenPosition, SharedData::FrameCount);
 
 	// Enough for sky statics
 	float maxDistance = max(0, SharedData::GetScreenDepth(depth));
@@ -601,15 +833,29 @@ float GetViewRayShadow(float3 worldPosition, float2 screenPosition, float depth)
 
 	const bool inWorld = (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld);
 
-	if (inWorld && !SharedData::InInterior) {
+	[branch] if (inWorld && !SharedData::InInterior)
+	{
 		shadow = 0.0;
-		for (uint i = 0; i < sampleCount; i++) {
+#		if defined(LOD_SHADOWS)
+		LODShadows::RayProjection lodRay = LODShadows::PrepareRay(startPosition + FrameBuffer::CameraPosAdjust[eyeIndex].xyz,
+			endPosition + FrameBuffer::CameraPosAdjust[eyeIndex].xyz, sampleDistantShadow && ShadowSampling::HasDistantShadows());
+		[branch] if (lodRay.mode != LODShadows::RayOccluded)
+#		endif
+			for (uint i = 0; i < sampleCount; i++)
+		{
 			float t = (float(i) + noise) * rcpSampleCount;
 			float3 samplePositionWS = lerp(startPosition, endPosition, t);
-			float sampleShadow = ShadowSampling::GetWorldShadow(samplePositionWS, FrameBuffer::CameraPosAdjust.xyz);
+			float sampleShadow = 0.0;
+#		if defined(LOD_SHADOWS)
+			float visibility = LODShadows::SampleRay(lodRay, t, samplePositionWS + FrameBuffer::CameraPosAdjust[eyeIndex].xyz, LinearSampler);
+			[branch] if (visibility > 0.0)
+				sampleShadow = ShadowSampling::GetTerrainCloudShadow(samplePositionWS, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, eyeIndex, sampleDistantShadow) * visibility;
+#		else
+			sampleShadow = ShadowSampling::GetWorldShadow(samplePositionWS, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, eyeIndex, false, sampleDistantShadow);
+#		endif
 #		if defined(PHYSICAL_SKY)
 			if (SharedData::physSkyData.enabled)
-				sampleShadow *= dot(PhysSky::GetDirlightTransmittance(samplePositionWS + FrameBuffer::CameraPosAdjust.xyz, SampDepthSampler, true), 1.0f.xxx / 3.0f);
+				sampleShadow *= dot(PhysSky::GetDirlightTransmittance(samplePositionWS + FrameBuffer::CameraPosAdjust[eyeIndex].xyz, SampDepthSampler, true), 1.0f.xxx / 3.0f);
 #		endif
 			shadow += sampleShadow;
 		}
@@ -619,16 +865,44 @@ float GetViewRayShadow(float3 worldPosition, float2 screenPosition, float depth)
 	return shadow;
 }
 
-/** @brief Scene light with the view-ray shadowed share of the directional light removed; unshadowed, it equals sceneLight. */
-float3 GetShadowedSceneLight(float3 sceneLight, float3 worldPosition, float2 screenPosition, float depth, inout float shadowVariance)
+float3 GetLightingShadow(float3 color, float3 materialColor, float3 worldPosition, float2 screenPosition, float depth, uint eyeIndex, inout float shadowVariance, float noise, bool isSkyObject, bool sampleDistantShadow, bool relightSkyStatic)
 {
-	float shadow = GetViewRayShadow(worldPosition, screenPosition, depth);
+	color = Color::EffectLight(color);
+	if (isSkyObject)
+		color = Color::WeatherEffect(color, true, true);
+
+	float3 dirColor;
+	float3 ambientColor;
+#		if defined(SKYLIGHTING) && !defined(INTERIOR)
+	float3 ambientLighting = ShadowSampling::GetAmbientLightingOccluded(1.0, worldPosition);
+#		else
+	float3 ambientLighting = ShadowSampling::GetAmbientLighting(worldPosition);
+#		endif
+	const bool useAmbientEffectLighting = UseAmbientEffectLighting();
+	if (useAmbientEffectLighting) {
+		dirColor = GetEffectDirectionalLighting() * EffectDirectionalLightScale;
+		ambientColor = ambientLighting;
+	} else {
+		dirColor = GetEffectDirectionalLighting();
+		ambientColor = ambientLighting;
+	}
+
+	float shadow;
+	[branch] if (isSkyObject)
+	{
+		shadow = GetViewRayShadow(worldPosition, depth, eyeIndex, noise, sampleDistantShadow);
+	}
+	else
+	{
+		shadow = ShadowSampling::GetWorldShadow(worldPosition, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, eyeIndex, false, sampleDistantShadow);
+	}
 
 	shadowVariance = 1.0 - sqrt(saturate(fwidth(shadow)));
 
 #		if defined(EXP_HEIGHT_FOG)
-	if (SharedData::exponentialHeightFogSettings.enabled) {
-		shadow *= ExponentialHeightFog::GetSunlightFogAttenuation(worldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz);
+	[branch] if (SharedData::exponentialHeightFogSettings.enabled)
+	{
+		shadow *= ExponentialHeightFog::GetSunlightFogAttenuation(worldPosition.xyz, FrameBuffer::CameraPosAdjust[eyeIndex].xyz);
 	}
 #		endif
 
@@ -636,15 +910,48 @@ float3 GetShadowedSceneLight(float3 sceneLight, float3 worldPosition, float2 scr
 #		if defined(PHYSICAL_SKY)
 	if (SharedData::physSkyData.enabled)
 		sunlightTransmission *= PhysSky::SampleDirLightTr(SampDepthSampler);
+	if (relightSkyStatic) {
+		float3 sunLight = ShadowSampling::GetDirectionalLighting();
+		float3 sceneLight = ShadowSampling::GetSceneLightingColor(worldPosition);
+		float3 shadowedSceneLight = sceneLight * (1.0 - saturate(sunLight * (1.0 - sunlightTransmission) / max(sceneLight, EPSILON_DIVISION)));
+		color = materialColor * Color::EffectLightToGamma(shadowedSceneLight * SharedData::physSkyData.skyStaticsBrightness / Math::PI);
+	} else
 #		endif
-
-	return max(sceneLight - ShadowSampling::GetDirectionalLighting() * (1.0 - sunlightTransmission), 0.0);
+		if (useAmbientEffectLighting) {
+		dirColor *= sunlightTransmission;
+		float brightness = isSkyObject ? SharedData::csUtilitySettings.skyStaticBrightness : SharedData::csUtilitySettings.effectBrightness;
+		float3 lighting = Color::EffectLightToGamma(Color::WeatherEffect(dirColor + ambientColor, isSkyObject));
+		color = materialColor * (isSkyObject ? lighting : Color::EffectLighting(lighting)) * brightness;
+	} else {
+		float3 directionalReference = Color::EffectLightToGamma(dirColor);
+		float3 sceneReference = directionalReference + Color::EffectLightToGamma(ambientColor);
+		float3 shadowScale = 1.0 - saturate(directionalReference * (1.0 - sunlightTransmission) / max(sceneReference, EPSILON_DIVISION));
+		// Authored colours keep their hue: a per-channel ratio would tint them opposite a coloured light
+		if (isSkyObject) {
+			shadowScale = Color::RGBToLuminance(sceneReference * shadowScale) / max(Color::RGBToLuminance(sceneReference), EPSILON_DIVISION);
+			if (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld)
+				shadowScale *= GetAuthoredColorScale(sceneReference);
+#		if defined(EFFECTS11)
+			if (SharedData::enbSettings.Enable)
+				shadowScale *= SharedData::csUtilitySettings.skyStaticBrightness;
+#		endif
+		}
+		float3 reference = isSkyObject ? Color::EffectLightToGamma(color) : LimitWeatherEffectLighting(Color::EffectLightToGamma(GetWeatherEffectLighting(false)), sceneReference);
+		color = isSkyObject ? reference * shadowScale : materialColor * Color::EffectLighting(reference * shadowScale);
+	}
+	return color;
 }
 #	endif
 
-PS_OUTPUT main(PS_INPUT input)
+PS_OUTPUT ShadeEffect(PS_INPUT input, bool sampleDistantShadow)
 {
 	PS_OUTPUT psout = (PS_OUTPUT)0;
+
+#	if !defined(VR)
+	uint eyeIndex = 0;
+#	else
+	uint eyeIndex = input.EyeIndex;
+#	endif  // !VR
 
 	float4 fogMul = 1;
 #	if !defined(MULTBLEND)
@@ -674,7 +981,7 @@ PS_OUTPUT main(PS_INPUT input)
 #		endif
 	float NdotV = dot(normal, input.ViewVector.xyz);
 	float membraneColorMul = pow(saturate(1 - NdotV), MembraneVars.x);
-	float4 membraneColor = ColorManagement::SRGBToWorking(MembraneRimColor) * membraneColorMul;
+	float4 membraneColor = MembraneRimColor * membraneColorMul;
 #	elif defined(PROJECTED_UV) && defined(NORMALS)
 	float2 noiseTexCoord = 0.00333333341 * input.TexCoord0.xy;
 	float noise = TexNoiseSampler.Sample(SampNoiseSampler, noiseTexCoord).x * 0.2 + 0.4;
@@ -687,55 +994,11 @@ PS_OUTPUT main(PS_INPUT input)
 	float depth = 1;
 #	if defined(SOFT)
 	depth = TexDepthSamplerEffect.Load(int3(input.Position.xy, 0)).x;
-	softMul = saturate(-input.TexCoord0.w + LightingInfluence.y / ((1 - depth) * CameraDataEffect.z + CameraDataEffect.y));
-#	endif
-
-	float lightingInfluence = LightingInfluence.x;
-	float3 propertyColor = PropertyColor.xyz;
-	float unlitScale = 1.0;
-	float shadowVariance = 1.0;
-
-	bool isFire = false;
-	bool isLightSprite = false;
-#	if defined(ADDBLEND)
-#		if defined(EFFECTS11)
-	// ENB's classes: a palette-mapped additive effect (a spell bolt, a flame) is fire; a light sprite is a sky glow or a soft
-	// plain-textured glow. Everything else, lit, membrane, blood and projected-UV effects included, keeps its own brightness.
-#			if !defined(LIGHTING) && !defined(MEMBRANE) && !defined(BLOOD) && !defined(PROJECTED_UV)
-	const bool grayscaleToColor = Permutation::PixelShaderDescriptor & Permutation::EffectFlags::GrayscaleToColor;
-	const bool grayscaleToAlpha = Permutation::PixelShaderDescriptor & Permutation::EffectFlags::GrayscaleToAlpha;
-	const bool skyObject = Permutation::VertexShaderDescriptor & Permutation::EffectFlags::SkyObject;
-#				if defined(TEXTURE)
-	const bool plainTexture = !grayscaleToColor && !grayscaleToAlpha && !(Permutation::PixelShaderDescriptor & Permutation::EffectFlags::IgnoreTexAlpha);
-#				else
-	const bool plainTexture = false;
-#				endif
-#				if defined(PARTICLES) && defined(TEXCOORD_INDEX) && defined(INDEXED_TEXTURE) && !defined(SOFT)
-	isFire = true;
-#				else
-	isFire = grayscaleToColor && grayscaleToAlpha;
-#					if defined(SOFT)
-	isLightSprite = !isFire && (skyObject || plainTexture);
-#					else
-	isLightSprite = !isFire && skyObject;
-#					endif
-#				endif
-#			endif
-#		else
-#			if defined(SOFT)
-	if (Permutation::PixelShaderDescriptor & Permutation::EffectFlags::GrayscaleToColor && Permutation::PixelShaderDescriptor & Permutation::EffectFlags::GrayscaleToAlpha)
-		isFire = true;
-#			elif defined(PARTICLES) && defined(TEXCOORD_INDEX) && defined(INDEXED_TEXTURE)
-	isFire = true;
-#			endif
-	// Linear Lighting treats every non-fire additive effect as a light sprite
-	isLightSprite = !isFire;
+#		ifdef REVERSE_Z
+	if (FrameBuffer::IsReverseProjection())
+		depth = 1 - depth;
 #		endif
-#	endif
-
-#	if defined(EFFECTS11) && defined(IS_VOLUMETRIC_FOG)
-	const bool isEnbVolumetricFog = SharedData::enbSettings.Enable && !(Permutation::VertexShaderDescriptor & Permutation::EffectFlags::SkyObject) &&
-	                                (Permutation::PixelShaderDescriptor & Permutation::EffectFlags::GrayscaleToAlpha) && !(Permutation::PixelShaderDescriptor & Permutation::EffectFlags::GrayscaleToColor);
+	softMul = saturate(-input.TexCoord0.w + LightingInfluence.y / ((1 - depth) * CameraDataEffect.z + CameraDataEffect.y));
 #	endif
 
 	float4 baseTexColor = float4(1, 1, 1, 1);
@@ -745,10 +1008,6 @@ PS_OUTPUT main(PS_INPUT input)
 #	endif
 	{
 		baseTexColor = TexBaseSampler.Sample(SampBaseSampler, input.TexCoord0.xy);
-#	if !defined(BLOOD)
-		if (!(Permutation::PixelShaderDescriptor & Permutation::EffectFlags::GrayscaleToColor))
-			baseTexColor.xyz = ColorManagement::TextureToWorking(baseTexColor.xyz);
-#	endif
 		baseColor *= baseTexColor;
 		if (Permutation::PixelShaderDescriptor & Permutation::EffectFlags::IgnoreTexAlpha || Permutation::PixelShaderDescriptor & Permutation::EffectFlags::GrayscaleToAlpha) {
 			baseColor.w = 1;
@@ -760,11 +1019,7 @@ PS_OUTPUT main(PS_INPUT input)
 #	else
 	float4 baseColorMul = BaseColor;
 #		if defined(VC) && !defined(PROJECTED_UV)
-#			if defined(BLOOD)
 	baseColorMul *= input.Color;
-#			else
-	baseColorMul *= (Permutation::PixelShaderDescriptor & Permutation::EffectFlags::GrayscaleToColor) ? input.Color : ColorManagement::SRGBToWorking(input.Color);
-#			endif
 #		endif
 #	endif
 
@@ -783,6 +1038,60 @@ PS_OUTPUT main(PS_INPUT input)
 	}
 #	endif
 
+	float lightingInfluence = LightingInfluence.x;
+	float3 propertyColor = PropertyColor.xyz;
+#	if !defined(LIGHTING) && !defined(MEMBRANE)
+	propertyColor = Color::CompensateGammaInput(propertyColor, Color::GameGamma);
+#	endif
+	float3 shadowedWeatherReference = 0.0;
+	float3 shadowedInfluencedWeatherReference = 0.0;
+	bool applyWeatherInfluenceToShadows = false;
+	float shadowVariance = 1.0;
+
+	float screenNoise = Random::InterleavedGradientNoise(Stereo::EyeStableNoiseCoord(input.Position.xy, SharedData::BufferDim.xy), SharedData::FrameCount);
+
+	float2 rotation;
+	sincos(Math::TAU * screenNoise, rotation.y, rotation.x);
+	float2x2 rotationMatrix = float2x2(rotation.x, rotation.y, -rotation.y, rotation.x);
+
+#	if defined(EFFECTS11)
+	bool isFire = false;
+	bool isLightSprite = false;
+#		if defined(ADDBLEND) && !defined(LIGHTING) && !defined(MEMBRANE) && !defined(BLOOD) && !defined(PROJECTED_UV)
+	const bool grayscaleToColor = Permutation::PixelShaderDescriptor & Permutation::EffectFlags::GrayscaleToColor;
+	const bool grayscaleToAlpha = Permutation::PixelShaderDescriptor & Permutation::EffectFlags::GrayscaleToAlpha;
+	const bool skyObject = Permutation::VertexShaderDescriptor & Permutation::EffectFlags::SkyObject;
+#			if defined(TEXTURE)
+	const bool plainTexture = !grayscaleToColor && !grayscaleToAlpha && !(Permutation::PixelShaderDescriptor & Permutation::EffectFlags::IgnoreTexAlpha);
+#			else
+	const bool plainTexture = false;
+#			endif
+#			if defined(PARTICLES) && defined(TEXCOORD_INDEX) && defined(INDEXED_TEXTURE) && !defined(SOFT)
+	isFire = true;
+#			else
+	// ENB's classes: a palette-mapped additive effect (a spell bolt, a flame) is fire; a light sprite is a sky glow or a soft
+	// plain-textured glow. Everything else keeps its own brightness.
+	isFire = grayscaleToColor && grayscaleToAlpha;
+#				if defined(SOFT)
+	isLightSprite = !isFire && (skyObject || plainTexture);
+#				else
+	isLightSprite = !isFire && skyObject;
+#				endif
+#			endif
+#		endif
+
+#		if !defined(IS_VOLUMETRIC_FOG) && !defined(MULTBLEND) && !defined(MULTBLEND_DECAL)
+	const bool particleIntensityApplies = SharedData::enbSettings.EnableParticle && !(Permutation::VertexShaderDescriptor & Permutation::EffectFlags::SkyObject) && !isFire;
+	if (particleIntensityApplies)
+		propertyColor *= SharedData::enbSettings.ParticleIntensity;
+#		endif
+#	endif
+
+#	if defined(EFFECTS11) && defined(IS_VOLUMETRIC_FOG)
+	const bool isEnbVolumetricFog = SharedData::enbSettings.Enable && !(Permutation::VertexShaderDescriptor & Permutation::EffectFlags::SkyObject) &&
+	                                (Permutation::PixelShaderDescriptor & Permutation::EffectFlags::GrayscaleToAlpha) && !(Permutation::PixelShaderDescriptor & Permutation::EffectFlags::GrayscaleToColor);
+#	endif
+
 	float alpha = baseColor.w;
 
 #	if defined(BLOOD)
@@ -796,7 +1105,6 @@ PS_OUTPUT main(PS_INPUT input)
 		bloodMul *= (deltaY / AlphaTestRef.y);
 	}
 	baseColor.xyz = saturate(float3(2, 1, 1) - bloodMul.xxx) * (-bloodMul * AlphaTestRef.z + 1);
-	baseColor.xyz = ColorManagement::TextureToWorking(baseColor.xyz);
 #	endif
 
 	alpha *= PropertyColor.w;
@@ -818,20 +1126,122 @@ PS_OUTPUT main(PS_INPUT input)
 #	if defined(MEMBRANE)
 		grayscaleToColorUv.y = PropertyColor.x;
 #	endif
-		baseColor.xyz = baseColorScale * ColorManagement::TextureToWorking(TexGrayscaleSampler.Sample(SampGrayscaleSampler, grayscaleToColorUv).xyz);
+		baseColor.xyz = baseColorScale * TexGrayscaleSampler.Sample(SampGrayscaleSampler, grayscaleToColorUv).xyz;
 	}
 
 #	if defined(EFFECTS11) && defined(IS_VOLUMETRIC_FOG)
 	[branch] if (isEnbVolumetricFog)
-	{
 		alpha = saturate(alpha * SharedData::enbSettings.VolumetricFogOpacity);
+#	endif
+
+#	if !defined(MOTIONVECTORS_NORMALS)
+	if (alpha * fogMul.w - AlphaTestRefRS < 0) {
+		discard;
+	}
+#	endif
+
+	float3 viewPosition = mul(FrameBuffer::CameraView[eyeIndex], float4(input.WorldPosition.xyz, 1)).xyz;
+	float2 screenUV = FrameBuffer::ViewToUV(viewPosition, true, eyeIndex);
+
+	float unlitScale = 1.0;
+#	if defined(LIGHTING)
+	propertyColor = GetLightingColor(
+		input.MSPosition.xyz,
+		input.WorldPosition.xyz,
+		input.Position.xy,
+		eyeIndex,
+		lightingInfluence,
+		shadowedWeatherReference,
+		shadowedInfluencedWeatherReference,
+		applyWeatherInfluenceToShadows,
+		shadowVariance,
+		sampleDistantShadow);
+
+#		if defined(LIGHT_LIMIT_FIX)
+	bool inWorld = Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld;
+
+	uint numClusteredLights = 0;
+	uint lightOffset = 0;
+	uint clusterIndex = 0;
+	uint numStrictLights = 0;
+	if (inWorld) {
+		// Gate strict lights behind inWorld too -- they live in
+		// LightLimitFix::StrictLights which is populated from world-space
+		// CB data. Including them on non-world passes (UI overlays, blood
+		// splatter on screen-space surfaces, etc.) leaks world lighting
+		// into effects that shouldn't be lit by point/spot lights at all.
+		// Clustered lights are already inWorld-gated below; strict needs
+		// the same treatment for symmetry.
+		numStrictLights = LightLimitFix::NumStrictLights;
+		[branch] if (LightLimitFix::GetClusterIndex(screenUV, viewPosition.z, clusterIndex))
+		{
+			LightLimitFix::LightGrid clusterGrid = LightLimitFix::lightGrid[clusterIndex];
+			numClusteredLights = clusterGrid.lightCount;
+			lightOffset = clusterGrid.offset;
+		}
+	}
+	uint totalLightCount = numStrictLights + numClusteredLights;
+
+#			if defined(EFFECTS11)
+	float pointLightingScale = SharedData::enbSettings.EnableParticle ? SharedData::enbSettings.ParticlePointLightingInfluence : 1.0;
+#			else
+	float pointLightingScale = 1.0;
+#			endif
+
+	[loop] for (uint i = 0; i < totalLightCount; i++)
+	{
+		LightLimitFix::Light light;
+		if (i < numStrictLights) {
+			light = LightLimitFix::StrictLights[i];
+		} else {
+			uint clusteredLightIndex = LightLimitFix::lightList[lightOffset + (i - numStrictLights)];
+			light = LightLimitFix::lights[clusteredLightIndex];
+			if (LightLimitFix::IsLightIgnored(light))
+				continue;
+		}
+
+		float3 lightDirection = light.positionWS[eyeIndex].xyz - input.WorldPosition.xyz;
+		float lightDist = length(lightDirection);
+
+		float intensityMultiplier = LightLimitFix::GetAttenuation(lightDist, light);
+		[branch] if ((light.lightFlags & LightLimitFix::LightFlags::Shadow) && light.shadowMapIndex < SharedData::lightLimitFixSettings.ShadowMapSlots)
+			intensityMultiplier *= LightLimitFix::GetShadowLightFootprint(light.shadowMapIndex, input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust[eyeIndex].xyz);
+		if (intensityMultiplier < 1e-5)
+			continue;
+
+		const bool isPointLightLinear = light.lightFlags & LightLimitFix::LightFlags::Linear;
+		float3 lightColor = Color::EffectPointLight(light.color.xyz, isPointLightLinear, light.lightFlags) * intensityMultiplier * 0.5 * light.fade;
+		propertyColor += lightColor * pointLightingScale;
+	}
+
+#		endif
+	propertyColor = Color::EffectLightToGamma(propertyColor);
+	if (applyWeatherInfluenceToShadows) {
+		propertyColor = shadowedInfluencedWeatherReference +
+		                lightingInfluence * (propertyColor - shadowedWeatherReference);
+		lightingInfluence = 1.0;
+	}
+	propertyColor = Color::EffectLighting(propertyColor);
+	// Membranes may hold unfilled light constants, and a smaller multiply factor darkens the background
+#		if !defined(MEMBRANE) && !defined(MULTBLEND) && !defined(MULTBLEND_DECAL)
+	if (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld)
+		unlitScale = GetAuthoredColorScale(propertyColor);
+#		endif
+#	elif defined(MEMBRANE)
+	propertyColor *= 0;
+	lightingInfluence = 0;
+#	endif
+
+#	if defined(EFFECTS11) && defined(IS_VOLUMETRIC_FOG)
+	[branch] if (isEnbVolumetricFog)
+	{
+		unlitScale = 1.0;
 		float volumetricFogShadow = 1.0;
 		[branch] if (SharedData::enbSettings.VolumetricFogEnableShadows)
-			volumetricFogShadow = GetViewRayShadow(input.WorldPosition.xyz, input.Position.xy, depth);
+			volumetricFogShadow = GetViewRayShadow(input.WorldPosition.xyz, depth, eyeIndex, screenNoise, sampleDistantShadow);
 		float3 volumetricFogScale = SharedData::enbSettings.VolumetricFogIntensity * SharedData::enbSettings.VolumetricFogColorFilter;
 		[branch] if (SharedData::enbSettings.VolumetricFogEnableLighting)
 		{
-			// The vertex tint only colours the fog here; brightness comes from the scene lighting
 			float3 volumetricFogTint = BaseColor.xyz;
 			volumetricFogTint /= max(max(max(volumetricFogTint.x, volumetricFogTint.y), volumetricFogTint.z), 1.0);
 			float3 volumetricFogLight = ShadowSampling::GetDirectionalLighting() * volumetricFogShadow + ShadowSampling::GetAmbientLighting(input.WorldPosition.xyz);
@@ -846,98 +1256,59 @@ PS_OUTPUT main(PS_INPUT input)
 	}
 #	endif
 
-#	if !defined(MOTIONVECTORS_NORMALS)
-	if (alpha * fogMul.w - AlphaTestRefRS < 0) {
-		discard;
-	}
-#	endif
-
-	float3 viewPosition = mul(FrameBuffer::CameraView, float4(input.WorldPosition.xyz, 1)).xyz;
-	float2 screenUV = FrameBuffer::ViewToUV(viewPosition);
-
-	// Light only pixels that survive the alpha test.
-#	if defined(LIGHTING)
-	propertyColor = GetLightingColor(input.MSPosition.xyz, input.WorldPosition.xyz, input.Position.xy, shadowVariance);
-
-#		if defined(LIGHT_LIMIT_FIX)
-	uint lightCount = 0;
-
-	bool inWorld = Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld;
-
-#			if defined(EFFECTS11)
-	float clusteredPointScale = SharedData::enbSettings.Enable ? SharedData::enbSettings.ParticlePointLightingInfluence : 1.0;
-#			else
-	float clusteredPointScale = 1.0;
-#			endif
-
-	uint clusterIndex = 0;
-	if (inWorld && LightLimitFix::GetClusterIndex(screenUV, viewPosition.z, clusterIndex)) {
-		lightCount = LightLimitFix::lightGrid[clusterIndex].lightCount;
-		uint lightOffset = LightLimitFix::lightGrid[clusterIndex].offset;
-		[loop] for (uint i = 0; i < lightCount; i++)
-		{
-			uint clusteredLightIndex = LightLimitFix::lightList[lightOffset + i];
-			LightLimitFix::Light light = LightLimitFix::lights[clusteredLightIndex];
-			const bool localShadow = light.lightFlags & LightLimitFix::LightFlags::LocalShadow;
-			if (LightLimitFix::IsLightIgnored(light) || ((light.lightFlags & LightLimitFix::LightFlags::ShadowCaster) && !localShadow)) {
-				continue;
-			}
-			float3 lightDirection = light.positionWS.xyz - input.WorldPosition.xyz;
-			float lightDist = length(lightDirection);
-
-			float intensityMultiplier = LightLimitFix::GetAttenuation(lightDist, light);
-			[branch] if (intensityMultiplier > 1e-5 && localShadow)
-				intensityMultiplier *= LightLimitFix::GetLocalShadowWithLightFade(LinearSampler, light.localShadowIndex, input.WorldPosition.xyz, LightLimitFix::FirstPerson ? LightLimitFix::WorldEyePosition.xyz : FrameBuffer::CameraPosAdjust.xyz, lightDirection / max(lightDist, 1e-5), false, Random::InterleavedGradientNoise(input.Position.xy, SharedData::FrameCount));
-
-			float3 lightColor = Color::PointLight(light.color.xyz) * intensityMultiplier * 0.5 * light.fade * Color::EffectLightingScale;
-			propertyColor += lightColor * clusteredPointScale;
-		}
-	}
-
-#		endif
-	unlitScale = GetAuthoredColorScale(propertyColor);
-#	elif defined(MEMBRANE)
-	propertyColor *= 0;
-	lightingInfluence = 0;
-#	endif
-
-	// Effects 11 PARTICLE Intensity never reached lit particles, keep that behavior.
-#	if !defined(IS_VOLUMETRIC_FOG) && !defined(MULTBLEND) && !defined(MULTBLEND_DECAL) && !(defined(EFFECTS11) && defined(LIGHTING))
-	if (!(Permutation::VertexShaderDescriptor & Permutation::EffectFlags::SkyObject) && !isFire)
-		propertyColor *= Color::ParticleEffectMult();
-#	endif
-
+	baseColor.xyz = Color::CompensateGammaInput(baseColor.xyz, Color::GameGamma);
 	float3 lightColor = lerp(baseColor.xyz * unlitScale, propertyColor * baseColor.xyz, lightingInfluence);
 
-#	if defined(ENABLE_LL) && !defined(DEFERRED) && !defined(MEMBRANE) && !defined(BLOOD) && !defined(MULTBLEND) && !defined(MULTBLEND_DECAL)
-	if ((Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::SourceAlphaBlend) &&
-		(!Permutation::RenderToUI || (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection))) {
-		// Preserve legacy fades without remapping linear medium transmittance.
-		alpha = pow(saturate(alpha), TransferFunctions::GAME_GAMMA);
-	}
-#	endif
-
 #	if !defined(LIGHTING) && defined(VC) && defined(TEXCOORD) && defined(NORMALS) && defined(TEXTURE) && defined(FALLOFF) && defined(SOFT)
-	bool applyViewRayShadow = Permutation::PixelShaderDescriptor & Permutation::EffectFlags::GrayscaleToAlpha && lightingInfluence == 1.0;
+	const bool isSkyStatic = (Permutation::PixelShaderDescriptor & Permutation::EffectFlags::GrayscaleToAlpha) && lightingInfluence == 1.0;
+#	else
+	const bool isSkyStatic = false;
+#	endif
+#	if !defined(LIGHTING) && !defined(MEMBRANE)
+	const bool isSkyObject = isSkyStatic || (Permutation::VertexShaderDescriptor & Permutation::EffectFlags::SkyObject);
+#		if defined(ADDBLEND) || defined(MULTBLEND) || defined(MULTBLEND_DECAL)
+	const bool useAmbientLighting = UseAmbientEffectLighting() && isSkyObject;
+	const bool useWeatherLighting = false;
+#		else
+	const bool useAmbientLighting = UseAmbientEffectLighting();
+	const bool useWeatherLighting = ENABLE_LL && !SharedData::InInterior && !isSkyObject && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld);
+#		endif
+	bool applyLighting = isSkyStatic || (lightingInfluence > 0.0 && (useAmbientLighting || useWeatherLighting));
 #		if defined(EFFECTS11) && defined(IS_VOLUMETRIC_FOG)
-	// The fog block above already shadowed it
-	applyViewRayShadow = applyViewRayShadow && !isEnbVolumetricFog;
+	applyLighting = applyLighting && !isEnbVolumetricFog;
 #		endif
-	if (applyViewRayShadow) {
-		// One call site: each GetShadowedSceneLight inlines the whole view-ray shadow loop.
-		const float3 sceneLight = ShadowSampling::GetSceneLightingColor(input.WorldPosition.xyz);
-		const float3 shadowedLight = GetShadowedSceneLight(sceneLight, input.WorldPosition.xyz, input.Position.xy, depth, shadowVariance);
+	[branch] if (applyLighting)
+	{
+		float3 unlitColor = useAmbientLighting || !isSkyObject ? baseColor.xyz : lightColor;
+		bool relightSkyStatic = false;
 #		if defined(PHYSICAL_SKY)
-		if (SharedData::physSkyData.enabled && SharedData::physSkyData.lightSkyStatics)
-			lightColor = baseColor.xyz * shadowedLight * SharedData::physSkyData.skyStaticsBrightness / Math::PI;
-		else
+		relightSkyStatic = isSkyStatic && SharedData::physSkyData.enabled && SharedData::physSkyData.lightSkyStatics;
 #		endif
-			// Authored colours keep their hue: a per-channel ratio would tint them opposite a coloured light
-			lightColor *= Color::RGBToLuminance(shadowedLight) / max(Color::RGBToLuminance(sceneLight), EPSILON_DIVISION) * GetAuthoredColorScale(sceneLight);
+		float3 materialColor = baseColor.xyz * (useAmbientLighting || relightSkyStatic ? 1.0.xxx : propertyColor);
+		lightColor = lerp(unlitColor, GetLightingShadow(lightColor, materialColor, input.WorldPosition.xyz, input.Position.xy, depth, eyeIndex, shadowVariance, screenNoise, isSkyObject, sampleDistantShadow, relightSkyStatic), lightingInfluence);
+#		if defined(EFFECTS11) && !defined(IS_VOLUMETRIC_FOG) && !defined(MULTBLEND) && !defined(MULTBLEND_DECAL)
+		if (useAmbientLighting && !isSkyStatic && particleIntensityApplies)
+			lightColor *= SharedData::enbSettings.ParticleIntensity;
+#		endif
 	}
+#		if defined(PARTICLES) && !defined(ADDBLEND) && !defined(MULTBLEND) && !defined(MULTBLEND_DECAL)
+	else if (!isSkyObject && lightingInfluence > 0.0 && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld))
+	{
+		float3 lighting = Color::EffectLightToGamma(Color::WeatherEffect(Color::EffectLight(propertyColor), false, true));
+		lighting = Color::EffectLighting(lighting) * SharedData::csUtilitySettings.effectBrightness;
+		lightColor = baseColor.xyz * lerp(1.0.xxx, lighting, lightingInfluence);
+	}
+#		endif
 #	endif
 
-	lightColor = Color::EffectMult(lightColor);
+	[branch] if (isSkyStatic)
+	{
+		if (SharedData::csUtilitySettings.skyStaticTransparency == 1.0)
+			discard;
+#	if !defined(ADDBLEND) && !defined(MULTBLEND)
+		alpha *= 1.0 - SharedData::csUtilitySettings.skyStaticTransparency;
+#	endif
+	}
 
 #	if !defined(DEFERRED) && defined(PHYSICAL_SKY)
 	if (SharedData::physSkyData.enabled && (Permutation::ExtraShaderDescriptor & (Permutation::ExtraFlags::InWorld | Permutation::ExtraFlags::InReflection))) {
@@ -946,20 +1317,20 @@ PS_OUTPUT main(PS_INPUT input)
 		if (ViewAtmosphere::ReflectionEnabled()) {
 			const ViewAtmosphere::Medium medium = PhysSky::SampleReflectionMedium(physSkyViewDir, physSkyDist, SampBaseSampler, false);
 #		if defined(ADDBLEND)
-			lightColor = ColorManagement::SceneColor::ScaleByLinear(lightColor, medium.transmittance);
+			lightColor = Color::EffectLightToGamma(ColorManagement::SceneColor::ScaleByLinear(Color::EffectLight(lightColor), medium.transmittance));
 #		elif defined(MULTBLEND) || defined(MULTBLEND_DECAL)
 			lightColor = lerp(1.0.xxx, lightColor, medium.transmittance);
 #		else
-			lightColor = ColorManagement::SceneColor::ScaleAndAddLinear(lightColor, medium.transmittance, medium.luminance);
+			lightColor = Color::EffectLightToGamma(ColorManagement::SceneColor::ScaleAndAddLinear(Color::EffectLight(lightColor), medium.transmittance, medium.luminance));
 #		endif
 		} else {
 #		if defined(ADDBLEND)
-			lightColor *= PhysSky::SampleAp(physSkyViewDir, input.Position.xy, physSkyDist, SampBaseSampler).w;
+			lightColor = Color::EffectLightToGamma(Color::EffectLight(lightColor) * PhysSky::SampleAp(physSkyViewDir, input.Position.xy, physSkyDist, SampBaseSampler).w);
 #		elif !defined(MULTBLEND) && !defined(MULTBLEND_DECAL)
 			if ((Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection) != 0)
-				lightColor = PhysSky::CompositeAerialPerspectiveReflection(lightColor, physSkyViewDir, physSkyDist, SampBaseSampler);
+				lightColor = Color::EffectLightToGamma(PhysSky::CompositeAerialPerspectiveReflection(Color::EffectLight(lightColor), physSkyViewDir, physSkyDist, SampBaseSampler));
 			else
-				lightColor = PhysSky::CompositeAerialPerspective(lightColor, physSkyViewDir, input.Position.xy, screenUV, physSkyDist, SampBaseSampler);
+				lightColor = Color::EffectLightToGamma(PhysSky::CompositeAerialPerspective(Color::EffectLight(lightColor), physSkyViewDir, input.Position.xy, Stereo::ConvertToStereoUV(screenUV, eyeIndex), physSkyDist, SampBaseSampler));
 #		endif
 		}
 	}
@@ -972,21 +1343,36 @@ PS_OUTPUT main(PS_INPUT input)
 	                (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld) != 0 &&
 	                (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection) == 0;
 	if (composeMedium) {
-		const ViewAtmosphere::Medium medium = ViewMedium::SampleViewMedium(input.WorldPosition.xyz, screenUV, SampBaseSampler);
+		const ViewAtmosphere::Medium medium = ViewMedium::SampleViewMedium(input.WorldPosition.xyz, screenUV, eyeIndex, SampBaseSampler);
+#		if defined(EXP_HEIGHT_FOG) && !defined(MOTIONVECTORS_NORMALS)
+		if (ExponentialHeightFog::ShouldLayerVanillaFog()) {
+#			if defined(ADDBLEND)
+			blendedColor *= 1.0 - Color::FogAlpha(input.FogParam.w);
+#			elif defined(MULTBLEND) || defined(MULTBLEND_DECAL)
+			lightColor = lerp(lightColor, 1.0.xxx, saturate(1.5 * Color::FogAlpha(input.FogParam.w)));
+#			else
+			lightColor = Color::EffectLightToGamma(ViewMedium::BlendVanillaFog(Color::EffectLight(lightColor), input.FogParam, input.WorldPosition.xyz, false));
+#			endif
+		}
+#		endif
 #		if defined(ADDBLEND)
-		blendedColor = Color::AdditiveEffect(blendedColor, isFire, isLightSprite);
-		blendedColor = ColorManagement::SceneColor::ScaleByLinear(blendedColor, medium.transmittance);
+#			if defined(EFFECTS11)
+		blendedColor = ApplyEnbAdditiveCurves(blendedColor, isFire, isLightSprite);
+#			endif
+		blendedColor = Color::EffectLightToGamma(ColorManagement::SceneColor::ScaleByLinear(Color::EffectLight(blendedColor), medium.transmittance));
 #		elif defined(MULTBLEND) || defined(MULTBLEND_DECAL)
 		blendedColor = lerp(1.0.xxx, lightColor, medium.transmittance);
 #		else
-		blendedColor = ColorManagement::SceneColor::ScaleAndAddLinear(lightColor, medium.transmittance, medium.luminance);
+		blendedColor = Color::EffectLightToGamma(ColorManagement::SceneColor::ScaleAndAddLinear(Color::EffectLight(lightColor), medium.transmittance, medium.luminance));
 #		endif
+		// The shared medium replaces the vanilla fog fade.
+		fogMul.xyz = 1.0;
 	} else
 #	endif
 	{
 #	if !defined(MOTIONVECTORS_NORMALS)
-		float fogFactor = input.FogParam.w;
-		float3 fogColor = input.FogParam.xyz;
+		float fogFactor = Color::FogAlpha(input.FogParam.w);
+		float3 fogColor = Color::Fog(input.FogParam.xyz);
 #		if defined(IBL)
 		if (SharedData::iblSettings.EnableIBL) {
 			fogColor = ImageBasedLighting::GetFogIBLColor(fogColor, input.WorldPosition.xyz);
@@ -996,22 +1382,25 @@ PS_OUTPUT main(PS_INPUT input)
 		float vanillaFogFactor = fogFactor;
 		float3 vanillaFogColor = fogColor;
 		float expFogFactor = 0;
+		bool disableVanillaFog = false;
 		if (SharedData::exponentialHeightFogSettings.enabled) {
-			float4 exponentialHeightFog = ExponentialHeightFog::GetExponentialHeightFog(input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz, fogColor, float4(input.Position.xy * FrameBuffer::DynamicResolutionParams2.xy, input.Position.z, 1));
+			float4 exponentialHeightFog = ExponentialHeightFog::GetExponentialHeightFog(input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, fogColor, float4(input.Position.xy * FrameBuffer::DynamicResolutionParams2.xy, input.Position.z, 1));
 			expFogFactor = exponentialHeightFog.w;
-#			if defined(ADDBLEND) || defined(MULTBLEND) || defined(MULTBLEND_DECAL)
 			fogColor = exponentialHeightFog.xyz;
-			fogFactor = exponentialHeightFog.w;
-#			else
-			fogColor = exponentialHeightFog.xyz;
-			fogFactor = exponentialHeightFog.w;
-			alpha *= 1 - exponentialHeightFog.w;
+#			if !defined(ADDBLEND) && !defined(MULTBLEND) && !defined(MULTBLEND_DECAL)
+			// Weather-matched fog changes radiance, not mountain-mist material coverage.
+			if (SharedData::exponentialHeightFogSettings.useVanillaFogSettings == 0)
+				alpha *= 1 - exponentialHeightFog.w;
 #			endif
-			if (ExponentialHeightFog::ShouldDisableVanillaFog()) {
-				vanillaFogColor = lightColor;
-				vanillaFogFactor = 0;
-			}
+			disableVanillaFog = ExponentialHeightFog::ShouldDisableVanillaFog();
 		}
+		vanillaFogColor = Color::EffectLightToGamma(vanillaFogColor);
+		if (disableVanillaFog) {
+			vanillaFogColor = lightColor;
+			vanillaFogFactor = 0;
+		}
+#		else
+		fogColor = Color::EffectLightToGamma(fogColor);
 #		endif
 #		if defined(ADDBLEND)
 #			if defined(EXP_HEIGHT_FOG)
@@ -1019,7 +1408,9 @@ PS_OUTPUT main(PS_INPUT input)
 #			else
 		blendedColor = lightColor * (1 - fogFactor);
 #			endif
-		blendedColor = Color::AdditiveEffect(blendedColor, isFire, isLightSprite);
+#			if defined(EFFECTS11)
+		blendedColor = ApplyEnbAdditiveCurves(blendedColor, isFire, isLightSprite);
+#			endif
 #		elif defined(MULTBLEND) || defined(MULTBLEND_DECAL)
 #			if defined(EXP_HEIGHT_FOG)
 		blendedColor = lerp(lightColor, 1.0.xxx, saturate(1.5 * vanillaFogFactor).xxx);
@@ -1030,7 +1421,11 @@ PS_OUTPUT main(PS_INPUT input)
 #		else
 #			if defined(EXP_HEIGHT_FOG)
 		blendedColor = lerp(lightColor, vanillaFogColor, vanillaFogFactor.xxx);
-		blendedColor = lerp(blendedColor, fogColor, expFogFactor.xxx);
+		if (SharedData::exponentialHeightFogSettings.enabled) {
+			float fogFade = ExponentialHeightFog::GetLinearVanillaFogFade(input.FogAlpha);
+			blendedColor = Color::EffectLightToGamma(fogFade * lerp(Color::EffectLight(blendedColor), fogColor, expFogFactor.xxx));
+			fogMul.xyz = 1.0.xxx;
+		}
 #			else
 		blendedColor = lerp(lightColor, fogColor, fogFactor.xxx);
 #			endif
@@ -1044,13 +1439,40 @@ PS_OUTPUT main(PS_INPUT input)
 	[branch] if (SharedData::proceduralAuroraSettings.Enabled && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsAurora))
 		discard;
 
+#	if defined(ADDBLEND) || defined(MULTBLEND)
+	[branch] if (isSkyStatic)
+	{
+#		if defined(ADDBLEND)
+		blendedColor *= 1.0 - SharedData::csUtilitySettings.skyStaticTransparency;
+#		else
+		blendedColor = lerp(blendedColor, 1.0.xxx, SharedData::csUtilitySettings.skyStaticTransparency);
+#		endif
+	}
+#	endif
+
 	float4 finalColor = float4(blendedColor, alpha);
 #	if defined(MULTBLEND_DECAL)
 	finalColor.xyz *= alpha;
 #	else
 	finalColor *= composeMedium ? 1.0 : fogMul;
 #	endif
-#	if defined(EFFECTS11)
+#	if !defined(DEFERRED)
+	const bool inReflection = Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection;
+	const bool linearRenderTarget = ENABLE_LL &&
+	                                inReflection &&
+	                                !(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::GammaRenderTarget);
+	[branch] if (linearRenderTarget)
+	{
+		float3 linearDiffuse = Color::SceneGammaToLinear(blendedColor);
+#		if defined(MULTBLEND_DECAL)
+		linearDiffuse *= alpha;
+#		else
+		linearDiffuse *= fogMul.xyz;
+#		endif
+		finalColor.xyz = linearDiffuse;
+	}
+#	endif
+#	if defined(EFFECTS11) && defined(SKY_OBJECT)
 	[branch] if (SharedData::enbSettings.Enable && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsAurora))
 		finalColor.xyz = pow(max(finalColor.xyz, 0.0), SharedData::enbSettings.AuroraCurve) * SharedData::enbSettings.AuroraIntensity;
 #	endif
@@ -1063,13 +1485,21 @@ PS_OUTPUT main(PS_INPUT input)
 		} else if (SharedData::lightLimitFixSettings.LightsVisualisationMode == 1) {
 			psout.Diffuse.xyz = Color::TurboColormap(0.0);
 		} else {
-			psout.Diffuse.xyz = Color::TurboColormap((float)lightCount / MAX_CLUSTER_LIGHTS);
+			psout.Diffuse.xyz = Color::TurboColormap((float)numClusteredLights / MAX_CLUSTER_LIGHTS);
 		}
 	}
 #	endif
 
-#	if defined(DEFERRED)
+#	if defined(DEFERRED) || !defined(MOTIONVECTORS_NORMALS)
+	float3 auxiliaryColor = ENABLE_LL ? Color::SceneGammaToLinear(blendedColor) : blendedColor;
+#		if defined(MULTBLEND_DECAL)
+	auxiliaryColor *= alpha;
+#		else
+	auxiliaryColor *= fogMul.xyz;
+#		endif
+#	endif
 
+#	if defined(DEFERRED)
 #		if defined(MOTIONVECTORS_NORMALS)
 #			if (defined(MEMBRANE) && defined(SKINNED) && defined(NORMALS))
 	float3 screenSpaceNormal = normalize(input.TBN0);
@@ -1077,26 +1507,26 @@ PS_OUTPUT main(PS_INPUT input)
 	float3 screenSpaceNormal = normalize(input.ScreenSpaceNormal);
 #			endif
 	psout.NormalGlossiness = float4(GBuffer::EncodeNormal(screenSpaceNormal), 0.0, psout.Diffuse.w);
-	float2 screenMotionVector = MotionBlur::GetSSMotionVector(input.WorldPosition, input.PreviousWorldPosition);
+	float2 screenMotionVector = MotionBlur::GetSSMotionVector(input.WorldPosition, input.PreviousWorldPosition, eyeIndex);
 	psout.MotionVectors = float4(screenMotionVector, 0.0, psout.Diffuse.w);
 #		endif
 
 #		if defined(MULTBLEND) || defined(MULTBLEND_DECAL)
-	psout.Specular = float4(psout.Diffuse.xyz, finalColor.w);
-	psout.Albedo = float4(psout.Diffuse.xyz, finalColor.w);
-	psout.Reflectance = float4(psout.Diffuse.xyz, finalColor.w);
-	psout.Masks = float4(Color::RGBToLuminance(psout.Diffuse.xyz).xxx, finalColor.w);
-	psout.Masks2 = float4(0, 0, 0, finalColor.w);
+	psout.Specular = float4(auxiliaryColor, finalColor.w);
+	psout.Albedo = float4(auxiliaryColor, finalColor.w);
+	psout.Reflectance = float4(auxiliaryColor, finalColor.w);
+	psout.Masks = float4(Color::RGBToLuminance(auxiliaryColor).xxx, finalColor.w);
+	psout.Masks2 = float4(0, NeuralRenderingCategory::Encode(NeuralRenderingCategory::None), 0, finalColor.w);
 #		else
-	psout.Albedo = float4(psout.Diffuse.xyz * !(Permutation::VertexShaderDescriptor & Permutation::EffectFlags::SkyObject), finalColor.w);
+	psout.Albedo = float4(auxiliaryColor * !(Permutation::VertexShaderDescriptor & Permutation::EffectFlags::SkyObject), finalColor.w);
 	psout.Specular = float4(0, 0, 0, finalColor.w);
 	psout.Reflectance = float4(0, 0, 0, finalColor.w);
 	psout.Masks = float4(0, 0, 0, finalColor.w);
-	psout.Masks2 = float4(0, 0, 0, finalColor.w);
+	psout.Masks2 = float4(0, NeuralRenderingCategory::Encode(NeuralRenderingCategory::None), 0, finalColor.w);
 #		endif
 
 #	elif defined(MOTIONVECTORS_NORMALS)
-	float2 screenMotionVector = MotionBlur::GetSSMotionVector(input.WorldPosition, input.PreviousWorldPosition);
+	float2 screenMotionVector = MotionBlur::GetSSMotionVector(input.WorldPosition, input.PreviousWorldPosition, eyeIndex);
 	psout.MotionVectors = screenMotionVector;
 
 #		if (defined(MEMBRANE) && defined(SKINNED) && defined(NORMALS))
@@ -1110,13 +1540,9 @@ PS_OUTPUT main(PS_INPUT input)
 	psout.ScreenSpaceNormals.xy = screenSpaceNormal.xy + 0.5.xx;
 	psout.ScreenSpaceNormals.zw = 0.0.xx;
 #	else
-	psout.Color2 = finalColor;
+	psout.Color2 = float4(auxiliaryColor, finalColor.w);
 #	endif
 
-#	if defined(ENABLE_LL)
-	if (Permutation::RenderToUI && !(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection))
-		psout.Diffuse.xyz = ColorManagement::WorkingToUI(psout.Diffuse.xyz);
-#	endif
 #	if !defined(MULTBLEND) && !defined(MULTBLEND_DECAL)
 	psout.Diffuse.rgb = PreExposure::EncodeScene(psout.Diffuse.rgb);
 #		if defined(DEFERRED)
@@ -1127,4 +1553,15 @@ PS_OUTPUT main(PS_INPUT input)
 #	endif
 	return psout;
 }
+PS_OUTPUT main(PS_INPUT input)
+{
+	PS_OUTPUT output = ShadeEffect(input, true);
+#	if defined(IBL) && !defined(DEFERRED)
+	output.ReflectionRadiance = output.Diffuse;
+	[branch] if (Permutation::IsReflectionRadianceCapture() && ShadowSampling::HasDistantShadows())
+		output.ReflectionRadiance = ShadeEffect(input, false).Diffuse;
+#	endif
+	return output;
+}
+
 #endif

@@ -1,10 +1,11 @@
-﻿#include "UnifiedWater.h"
+#include "UnifiedWater.h"
 
 #include "I18n/I18n.h"
 #include "Menu.h"
 #include "Menu/ThemeManager.h"
 #include "UnifiedWater/LoadWatchdog.h"
 #include "Util.h"
+#include "Utils/MathUtils.h"
 #include "Utils/VersionedRelocation.h"
 
 #define I18N_KEY_PREFIX "feature.unified_water."
@@ -13,7 +14,6 @@
 #include "RE/L/LoadingMenu.h"
 #include "RE/M/MapMenu.h"
 #include "RE/P/PlayerCharacter.h"
-#include "Utils/DebugSection.h"
 
 #include <imgui_internal.h>
 
@@ -21,12 +21,12 @@ namespace
 {
 	bool IsInteriorCellActive()
 	{
-		const auto tes = RE::TES::GetSingleton();
+		const auto tes = globals::game::tes;
 		if (tes && tes->interiorCell)
 			return true;
 
 		// TES::interiorCell can lag behind during load transitions
-		const auto player = RE::PlayerCharacter::GetSingleton();
+		const auto player = globals::game::player;
 		const auto cell = player ? player->GetParentCell() : nullptr;
 		return cell && cell->IsInteriorCell();
 	}
@@ -108,8 +108,7 @@ namespace
 	/** @brief Hands @p object to the engine's deferred release queue, which destroys it at a safe point once the caller's references drop. */
 	void QueueDeferredRelease(RE::NiPointer<RE::NiRefObject>& object)
 	{
-		static REL::Relocation<void(RE::NiPointer<RE::NiRefObject>*)> func{ REL::RelocationID(69180, 70544) };
-		func(&object);
+		RE::QueueNiRefObjectForDeferredRelease(object);
 	}
 
 	/** @brief Erases the entry at @p it, queueing it for deferred release as the engine's own array erase does. */
@@ -199,12 +198,8 @@ void UnifiedWater::TESWaterSystem_AddWater::thunk(RE::TESWaterSystem* waterSyste
 	func(waterSystem, water, waterType, waterHeight, multiBounds, noDisplacement, isProcedural);
 }
 
-void UnifiedWater::DrawDebugSection()
+void UnifiedWater::DrawSettings()
 {
-	Util::DebugSection section;
-	if (!section)
-		return;
-
 	if (Util::Button(T(TKEY("regenerate_flowmap"), "Regenerate Flowmap")) && flowmap) {
 		if (flowmap->RegenerateAndLoadFlowmap())
 			SetFlowmapTex();
@@ -216,7 +211,7 @@ void UnifiedWater::DrawDebugSection()
 
 void UnifiedWater::DrawOverlay()
 {
-	if (!waterCache || !waterCache->IsBuildRunning() && !waterCache->HasBuildFailed())
+	if (!waterCache || (!waterCache->IsBuildRunning() && !waterCache->HasBuildFailed()))
 		return;
 
 	const float scale = Util::GetUIScale();
@@ -264,7 +259,7 @@ void UnifiedWater::DrawOverlay()
 			return;
 		}
 
-		ImGui::TextColored(themeSettings.StatusPalette.Error, T("feature.unified_water.error_water_cache_generation_failed_for_worldspaces_check", "ERROR: Water cache generation failed for %d WorldSpaces. Check installation and CommunityShaders.log"), snapshot.failed);
+		ImGui::TextColored(themeSettings.StatusPalette.Error, T("feature.unified_water.error_water_cache_generation_failed_for_worldspaces_check", "ERROR: Water cache generation failed for %d WorldSpaces. Check installation and OpenShaders.log"), snapshot.failed);
 
 		ImGui::End();
 	}
@@ -386,9 +381,9 @@ bool UnifiedWater::MenuOpenCloseEventHandler::Register()
 namespace
 {
 	// Permissive sharing so a lingering handle on UWLoadOrder.hash never blocks a
-	// later attempt with ERROR_SHARING_VIOLATION - reproduced directly: writes to
-	// Data/ root failed while the game was running. The retry only helps a
-	// transient locker (AV/indexer), not a persistent one.
+	// later attempt with ERROR_SHARING_VIOLATION -- reproduced directly: writes
+	// failed while SkyrimVR.exe was still running, succeeded once it exited.
+	// The retry only helps a transient locker (AV/indexer), not a persistent one.
 	constexpr int kShareRetries = 3;
 	constexpr DWORD kShareRetryDelayMs = 50;
 
@@ -451,19 +446,12 @@ bool UnifiedWater::LoadOrderChanged()
 	if (!dataHandler)
 		return false;
 
-	uint64_t hash = 14695981039346656037ull;
-
-	auto addBytes = [&](const unsigned char* p) {
-		for (; *p; ++p) {
-			hash ^= *p;
-			hash *= 1099511628211ull;
-		}
-	};
+	uint64_t hash = Util::kFnv1a64Basis;
 
 	auto addToHash = [&](const RE::TESFile* file) {
-		if (!file || !file->fileName)
+		if (!file || file->fileName[0] == '\0')
 			return;
-		addBytes(reinterpret_cast<const unsigned char*>(file->fileName));
+		hash = Util::Fnv1a64(file->fileName, hash);
 	};
 
 	if (const auto mods = dataHandler->GetLoadedMods()) {
@@ -478,12 +466,12 @@ bool UnifiedWater::LoadOrderChanged()
 			addToHash(lightMods[i]);
 	}
 
-	addBytes(reinterpret_cast<const unsigned char*>(Plugin::VERSION.string().c_str()));
+	hash = Util::Fnv1a64(Plugin::VERSION.string(), hash);
 
-	// Data/ root is subject to a persistent external lock while the game runs (writes
-	// fail with ERROR_SHARING_VIOLATION for the whole session). Our plugin's own
-	// subfolder isn't - SettingsUser.json writes there every session without issue -
-	// so the hash lives there instead of directly under Data/.
+	// Data/ root is subject to a persistent external lock while the game runs (reproduced:
+	// writes fail with ERROR_SHARING_VIOLATION for the whole session, unrelated to our own
+	// handles). Our plugin's own subfolder isn't -- SettingsUser.json writes there every
+	// session without issue -- so the hash lives there instead of directly under Data/.
 	const std::filesystem::path path = Util::PathHelpers::GetCommunityShaderPath() / "UWLoadOrder.hash";
 
 	uint64_t existingHash = 0;
@@ -523,7 +511,7 @@ void UnifiedWater::PostPostLoad()
 	stl::detour_thunk<TES_SetWorldSpace>(REL::RelocationID(13170, 13315));
 	stl::detour_thunk<TES_DestroySkyCell>(REL::RelocationID(20029, 20463));
 
-	stl::write_thunk_call<TESWaterSystem_InitializeWater_SetWaterShaderMaterialParams>(REL::RelocationID(31388, 32179).address() + REL::Relocate(0x360, 0x3BC));
+	stl::write_thunk_call<TESWaterSystem_InitializeWater_SetWaterShaderMaterialParams>(REL::RelocationID(31388, 32179).address() + REL::Relocate(0x360, 0x3BC, 0x35B));
 	stl::write_vfunc<0x4, BSWaterShaderMaterial_ComputeCRC32>(RE::VTABLE_BSWaterShaderMaterial[0]);
 
 	stl::detour_thunk<BGSTerrainChunk_Attach>(REL::RelocationID(30934, 31737));
@@ -538,12 +526,13 @@ void UnifiedWater::PostPostLoad()
 
 	stl::write_vfunc<0x6, BSWaterShader_SetupGeometry>(RE::VTABLE_BSWaterShader[0]);
 
-	gWaterLOD = reinterpret_cast<RE::NiNode**>(REL::RelocationID(516171, 402322).address());
-	gFlowMapSize = reinterpret_cast<int32_t*>(REL::RelocationID(527644, 414596).address());
-	gFlowMapSourceTex = reinterpret_cast<RE::NiPointer<RE::NiSourceTexture>*>(REL::RelocationID(527694, 414616).address());
-	gDisplacementCellTexCoordOffset = reinterpret_cast<float4*>(REL::RelocationID(528184, 415129).address());
-	gDisplacementMeshPos = reinterpret_cast<RE::NiPoint2*>(REL::RelocationID(516235, 402400).address());
-	gDisplacementMeshFlowCellOffset = reinterpret_cast<RE::NiPoint2*>(REL::RelocationID(528164, 415109).address());
+	gWaterLOD = &RE::BGSTerrainManager::GetWaterNode();
+	// Water SetupGeometry reads the grids-to-load copy as ObjectUV.x, so writing the flow-map size here feeds the shader.
+	gFlowMapSize = &RE::TES::GetGridsToLoadCopy();
+	gFlowMapSourceTex = &RE::BSShaderManager::GetWaterFlowMapSourceTexture();
+	gDisplacementCellTexCoordOffset = reinterpret_cast<float4*>(&RE::BSShaderManager::GetWaterDisplacementCellTexCoordOffset());
+	gDisplacementMeshPos = &RE::BSShaderManager::GetWaterDisplacementMeshPosition();
+	gDisplacementMeshFlowCellOffset = &RE::BSShaderManager::GetWaterDisplacementMeshFlowCellOffset();
 
 	logger::info("[Unified Water] Installed hooks");
 }
@@ -553,8 +542,9 @@ namespace
 	// Vanilla material CRC omits normal texture names, so distinct water forms can collide and
 	// steal each other's Normals01/02/03. Fold texture-name hashes into CRC via this side channel —
 	// never stash them in normalTexture1 (that used to null the pointer and kill BLEND_NORMALS scroll).
+	// Keyed to the material the hash was computed for, so an unrelated ComputeCRC32 call for a
+	// different material on the same thread can't consume it.
 	thread_local uint32_t t_waterNormalTextureHash = 0;
-	// Keyed to the material the hash was computed for, so another material's CRC on this thread cannot consume it.
 	thread_local const RE::BSWaterShaderMaterial* t_pendingHashMaterial = nullptr;
 }
 
@@ -564,12 +554,9 @@ void UnifiedWater::TESWaterSystem_InitializeWater_SetWaterShaderMaterialParams::
 
 	func(form, material);
 
-	uint32_t hash = 2166136261u;
+	uint32_t hash = Util::kFnv1a32Basis;
 	auto addStrToHash = [&](const char* str) {
-		for (auto p = reinterpret_cast<const unsigned char*>(str); *p; ++p) {
-			hash ^= *p;
-			hash *= 16777619u;
-		}
+		hash = Util::Fnv1a32(str, hash);
 	};
 
 	addStrToHash(form->noiseTextures[0].textureName.c_str());
@@ -812,7 +799,8 @@ void UnifiedWater::BGSTerrainChunk_Attach::thunk(RE::BGSTerrainChunk* block)
 		}
 
 		if (const auto waterShaderProp = GetWaterShaderProperty(shape)) {
-			REX::EnumSet waterFlags = static_cast<RE::BSWaterShaderProperty::WaterFlag>(0b10000100);
+			REX::EnumSet waterFlags = RE::BSWaterShaderProperty::WaterFlag::kDepth;
+			waterFlags |= RE::BSWaterShaderProperty::WaterFlag::kRefractions;
 			waterFlags |= RE::BSWaterShaderProperty::WaterFlag::kUseCubemapReflections;
 			waterFlags |= RE::BSWaterShaderProperty::WaterFlag::kUseReflections;
 			if (instruction->form.ptr->flags.any(RE::TESWaterForm::Flag::kEnableFlowmap))
@@ -843,7 +831,7 @@ void UnifiedWater::BGSTerrainChunk_Detach::thunk(RE::BGSTerrainChunk* block)
 		return;
 	}
 
-	auto water = block->waterNode;
+	RE::NiPointer<RE::BSMultiBoundNode> water(block->waterNode);
 	const bool wasWaterAttached = water && block->waterAttached;
 
 	// Hide UW-managed water from vanilla detach so it does not delete it

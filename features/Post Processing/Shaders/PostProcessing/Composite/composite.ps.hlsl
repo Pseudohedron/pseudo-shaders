@@ -9,6 +9,8 @@
 #include "PostProcessing/fullscreen.hlsli"
 
 #include "Common/Color.hlsli"
+#include "Common/SceneExposure.hlsli"
+#include "Common/VR.hlsli"
 
 #ifdef COMPOSITE_APPLY_LUT
 #	include "PostProcessing/ColorGrading/Apply.hlsli"
@@ -19,6 +21,7 @@ cbuffer CopyConstants : register(b0)
 	uint InputGamut;
 	uint OutputGamut;
 	float OutputGamma;
+	uint UnusedResample;
 	float OutputScale;
 };
 #endif
@@ -48,6 +51,8 @@ StructuredBuffer<float> TexAdaptation : register(t4);
 #endif
 
 #ifdef HAS_LOCAL_EXPOSURE
+static const uint kLocalExposureGridTileSize = 64;
+
 Texture2D<float> TexLocalExposureLog : register(t5);
 Texture3D<float2> TexLuminanceGrid : register(t6);
 Texture2D<float> TexBlurredLuminance : register(t7);
@@ -255,16 +260,19 @@ float3 SampleBicubicCatmullRom(Texture2D<float4> tex, SamplerState samp, float2 
 
 #ifdef HAS_PHYSICAL_LENS
 #	include "PostProcessing/PhysicalLensFlare/reconstruction.hlsli"
-float3 SamplePhysicalFlare(float2 uv, float2 texSize)
+float3 SamplePhysicalFlare(float2 stereoUV, float2 texSize)
 {
+	const uint eye = Stereo::GetEyeIndexFromTexCoord(stereoUV);
+	const float2 uv = Stereo::ConvertFromStereoUV(stereoUV, eye);
 	// Include the filter halo, including partial tiles at odd render sizes.
 	int2 first = clamp(int2(floor((uv * texSize - 2) / 8)), 0, int2(ceil(texSize / 8)) - 1);
 	int2 last = clamp(int2(floor((uv * texSize + 2) / 8)), 0, int2(ceil(texSize / 8)) - 1);
 	uint width = (uint(texSize.x) + 7) / 8;
-	uint occupied = TexWaveTiles[first.y * width + first.x] | TexWaveTiles[first.y * width + last.x] |
-	                TexWaveTiles[last.y * width + first.x] | TexWaveTiles[last.y * width + last.x];
+	uint tileBase = eye * width * ((uint(texSize.y) + 7) / 8);
+	uint occupied = TexWaveTiles[tileBase + first.y * width + first.x] | TexWaveTiles[tileBase + first.y * width + last.x] |
+	                TexWaveTiles[tileBase + last.y * width + first.x] | TexWaveTiles[tileBase + last.y * width + last.x];
 	float3 result = 0;
-	[branch] if ((occupied & (1u << 17)) != 0) result = max(SamplePhysicalMip(TexPhysicalFlare, LinearSampler, uv, texSize, 0), 0);
+	[branch] if ((occupied & (1u << 17)) != 0) result = max(SamplePhysicalMip(TexPhysicalFlare, LinearSampler, uv, texSize, 0, 3 * eye), 0);
 	return result;
 }
 #endif
@@ -274,7 +282,7 @@ float3 SampleFlare(uint2 tid)
 {
 	float2 uv = (float2(tid) + 0.5) / OutputSize;
 	float3 flares = SampleBicubicCatmullRom(TexFlare, LinearSampler, uv, FlareSize);
-	float gradientT = saturate(distance(uv, 0.5) * 2.0);
+	float gradientT = saturate(distance(Stereo::ConvertFromStereoUV(uv, Stereo::GetEyeIndexFromTexCoord(uv)), 0.5) * 2.0);
 	float3 gradient = lerp(1.0, FlareTint, gradientT);
 	// Preserve the former RGBA16F mix output.
 	return f16tof32(f32tof16(flares * gradient * FlareIntensity));
@@ -287,15 +295,26 @@ float ResolveBaseLuminance(uint2 tid)
 	float logLuminance = TexLocalExposureLog.Load(int3(tid, 0));
 	float normalizedLog = saturate((logLuminance - LogLuminanceMin) / (LogLuminanceMax - LogLuminanceMin));
 	float2 uv = (float2(tid) + 0.5) / float2(InputWidth, InputHeight);
+	uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(uv);
 
 	uint gridWidth, gridHeight, gridDepth;
 	TexLuminanceGrid.GetDimensions(gridWidth, gridHeight, gridDepth);
 	float3 gridUV;
-	gridUV.xy = (float2(tid) + 0.5) / (64 * float2(gridWidth, gridHeight));
+	gridUV.xy = (float2(tid) + 0.5) / (kLocalExposureGridTileSize * float2(gridWidth, gridHeight));
+#	if defined(VR)
+	const uint eyeWidth = InputWidth / 2;
+	const uint gridEyeWidth = gridWidth / 2;
+	const float eyeLocalX = tid.x - eyeIndex * eyeWidth + 0.5;
+	gridUV.x = (eyeIndex * gridEyeWidth + eyeLocalX / kLocalExposureGridTileSize) / gridWidth;
+	gridUV.xy = Stereo::ClampToEyeUV(gridUV.xy, eyeIndex, uint2(gridWidth, gridHeight));
+#	endif
 	gridUV.z = (normalizedLog * (gridDepth - 1) + 0.5) / gridDepth;
 
 	float2 gridMoments = TexLuminanceGrid.SampleLevel(LinearSampler, gridUV, 0);
-	float broadBase = TexBlurredLuminance.SampleLevel(LinearSampler, uv, 0);
+	uint blurredWidth;
+	uint blurredHeight;
+	TexBlurredLuminance.GetDimensions(blurredWidth, blurredHeight);
+	float broadBase = TexBlurredLuminance.SampleLevel(LinearSampler, Stereo::ClampToEyeUV(uv, eyeIndex, uint2(blurredWidth, blurredHeight)), 0);
 	float bilateralBase = broadBase;
 	if (gridMoments.y >= 0.001)
 		bilateralBase = lerp(LogLuminanceMin, LogLuminanceMax, gridMoments.x / gridMoments.y);
@@ -358,7 +377,7 @@ float4 PSComposite(FullscreenTriangleVSOutput input) :
 #ifdef HAS_EXPOSURE
 	// Compute global exposure value
 	float avgLuma = TexAdaptation[0];
-	float globalExposure = ExposureTarget * ExposureCompensation / clamp(avgLuma, AdaptationRange.x, AdaptationRange.y);
+	float globalExposure = SceneExposure::Evaluate(avgLuma, AdaptationRange, ExposureCompensation * ExposureTarget / SceneExposure::kMiddleGrey);
 
 	// Formula: SceneColor * GlobalExposure * LocalExposure + Bloom * GlobalExposure
 	// LocalExposure multiplier derived from the base luminance pass (1.0 if not enabled)
@@ -384,7 +403,7 @@ float4 PSComposite(FullscreenTriangleVSOutput input) :
 	// No global exposure
 #	ifdef HAS_LOCAL_EXPOSURE
 	float baseLogLuminance = ResolveBaseLuminance(sceneTid);
-	float localExposure = ComputeLocalExposure(sceneColor, baseLogLuminance, ManualExposure, 0.18);
+	float localExposure = ComputeLocalExposure(sceneColor, baseLogLuminance, ManualExposure, SceneExposure::kMiddleGrey);
 	float3 result = (sceneColor * localExposure + bloomContrib) * ManualExposure;
 #	else
 	// No exposure at all: simple additive composite

@@ -1,6 +1,8 @@
 // string and printing related helpers
 
 #pragma once
+#include "Utils/StringUtils.h"
+
 #include <string_view>
 
 namespace Util

@@ -2,6 +2,7 @@
 
 #include <array>
 
+#include "Buffer.h"
 #include "Effects/ENBAdaptation.h"
 #include "Effects/ENBBloom.h"
 #include "Effects/ENBDepthOfField.h"
@@ -9,6 +10,7 @@
 #include "Effects/ENBEffectPostPass.h"
 #include "Effects/ENBLens.h"
 #include "Profiler.h"
+#include <unordered_map>
 
 enum class TimeOfDay1Index : int
 {
@@ -90,18 +92,25 @@ public:
 	winrt::com_ptr<ID3D11ComputeShader> colorCorrectionComputeShader;
 	winrt::com_ptr<ID3D11Buffer> colorCorrectionConstantBuffer;
 
-	static std::string LoadShaderFile(const char* path);
+	winrt::com_ptr<ID3D11ComputeShader> standardDepthComputeShader;
+	std::unique_ptr<Texture2D> standardDepthTexture;
+	uint32_t standardDepthFrame = 0xFFFFFFFF;
+
 	void CreateQuadGeometry();
 	void CreateRenderStates();
 	void CreateCopyShaders();
 	void CreateColorCorrectionShader();
+	void CreateStandardDepthShader();
+
+	/** @brief Depth SRV for .fx files: the scene depth, or a standard-Z (1 - z) copy of it when Reverse Z is active. */
+	ID3D11ShaderResourceView* GetEffectDepthSRV();
 
 	// Common variable data (updated once, applied to all effects)
 	struct CommonVariableData
 	{
 		float timer[4];
-		float weather[4];     // x/y = current/outgoing weather form IDs (mod index stripped, location-mapped), z = transition, w = game hour
-		float enbWeather[4];  // ENB SDK "Weather": x/y = [WEATHERnnn] indices of those weathers (0 = not listed), z/w as weather
+		float weather[4];
+		float enbWeather[4];
 		float timeOfDay1[4];
 		float timeOfDay2[4];
 		float eNightDayFactor;
@@ -159,10 +168,33 @@ public:
 
 	// Texture copy using pixel shader
 	/** @return false if nothing was drawn (missing shaders or invalid views). pixelShader overrides the plain copy shader. */
-	bool CopyTexture(ID3D11ShaderResourceView* source, ID3D11RenderTargetView* destination, bool dither = true, ID3D11PixelShader* pixelShader = nullptr);
+	bool CopyTexture(ID3D11ShaderResourceView* source, ID3D11RenderTargetView* destination, bool dither = true, int eyeIndex = -1, ID3D11PixelShader* pixelShader = nullptr);
 
-	/** @brief Copies source into distinct destination with CopyResource when full layouts match, else via CopyTexture, leaving no RTV bound. */
-	void CopyToTarget(ID3D11Texture2D* source, ID3D11ShaderResourceView* sourceSRV, ID3D11Texture2D* destination, ID3D11RenderTargetView* destinationRTV);
+	// -1 outside VR, else the eye ExecuteEffects's per-eye loop is rendering. Read by
+	// GetTextureOriginal() and Effect::RenderPasses (viewport crop).
+	int currentEyeIndex = -1;
+	// This frame's eye-source width/height, cached once per ExecuteEffects call; lets
+	// RenderPasses distinguish a full-width destination (crop it) from a fixed-size canvas.
+	uint32_t currentMainWidth = 0;
+	uint32_t currentMainHeight = 0;
+
+	/** @brief Returns the "TextureOriginal" source: kMAIN outside VR, or the private
+		per-eye crop refreshed by RefreshEyeSourceTexture() in VR, so eye-unaware .fx
+		content samples the correct eye. */
+	RE::BSGraphics::RenderTargetData& GetTextureOriginal();
+	/** @brief Crop-copies kMAIN's a_eyeIndex half into GetTextureOriginal()'s backing texture.
+		@param a_eyeIndex Eye to copy: 0 for left, 1 for right.
+		@return false if the source texture/SRV was unavailable this frame (nothing copied). */
+	bool RefreshEyeSourceTexture(int a_eyeIndex);
+
+	/** @brief Same eye-crop as GetTextureOriginal(), for Effect::ExecuteTechniqueSequence's
+		ping-pong read-back of a full-width intermediate a prior technique in the same
+		sequence just wrote under a cropped viewport. No-op outside VR / non-full-width. */
+	ID3D11ShaderResourceView* GetEyeCroppedSRV(TextureManager::Texture& a_source);
+
+	/** @brief Same eye-crop as GetEyeCroppedSRV(), but for the depth-stencil source (TextureDepth),
+		which can't be bound as a color RTV, so this writes into an R32_FLOAT scratch instead. */
+	ID3D11ShaderResourceView* GetEyeCroppedDepthSRV(ID3D11Texture2D* a_sourceTexture, ID3D11ShaderResourceView* a_sourceSRV);
 
 	// Color correction using compute shader
 	void ApplyColorCorrection(ID3D11UnorderedAccessView* textureUAV);
@@ -191,6 +223,47 @@ private:
 	void PublishAdaptedLuminance(ID3D11ShaderResourceView* adaptation);
 
 	bool initialized = false;
+
+	// GetTextureOriginal()'s VR backing texture; eyeSourceData mirrors these raw
+	// pointers into the RenderTargetData shape kMAIN itself uses.
+	winrt::com_ptr<ID3D11Texture2D> eyeSourceTexture;
+	winrt::com_ptr<ID3D11RenderTargetView> eyeSourceRTV;
+	winrt::com_ptr<ID3D11ShaderResourceView> eyeSourceSRV;
+	winrt::com_ptr<ID3D11UnorderedAccessView> eyeSourceUAV;
+	RE::BSGraphics::RenderTargetData eyeSourceData{};
+	winrt::com_ptr<ID3D11PixelShader> eyeCropCopyPS;
+	bool eyeCropCopyPSCompileAttempted = false;
+	winrt::com_ptr<ID3D11Buffer> eyeCropCB;
+
+	// GetEyeCroppedSRV's backing textures, one per distinct source -- same-format sources
+	// (e.g. RenderTargetRGBA64F, TextureLens) would otherwise overwrite each other's crop.
+	struct CropTarget
+	{
+		winrt::com_ptr<ID3D11Texture2D> texture;
+		winrt::com_ptr<ID3D11RenderTargetView> rtv;
+		winrt::com_ptr<ID3D11ShaderResourceView> srv;
+	};
+	std::unordered_map<ID3D11Texture2D*, CropTarget> inputCropTargets;
+	// Canvas size inputCropTargets was last built against -- a resize reallocates the source
+	// textures (new pointers), so stale entries must be dropped or they leak forever.
+	uint32_t inputCropTargetsWidth = 0;
+	uint32_t inputCropTargetsHeight = 0;
+
+	// GetEyeCroppedDepthSRV's backing scratch (R32_FLOAT; the source format can't be RTV-bound).
+	// A dedicated slot, not part of inputCropTargets: the engine exposes only one depth source.
+	winrt::com_ptr<ID3D11Texture2D> depthCropTexture;
+	winrt::com_ptr<ID3D11RenderTargetView> depthCropRTV;
+	winrt::com_ptr<ID3D11ShaderResourceView> depthCropSRV;
+	winrt::com_ptr<ID3D11PixelShader> eyeCropCopyDepthPS;
+	bool eyeCropCopyDepthPSCompileAttempted = false;
+
+	// Shared draw dispatch for the crop callers; a_destRTV must be sized a_srcWidth/2 x a_srcHeight.
+	// @return false on setup failure -- caller must fall back to the uncropped source.
+	bool CropCopyEyeHalf(ID3D11ShaderResourceView* a_source, uint32_t a_srcWidth, uint32_t a_srcHeight, ID3D11RenderTargetView* a_destRTV, int a_eyeIndex, winrt::com_ptr<ID3D11PixelShader>& a_pixelShader, bool& a_pixelShaderCompileAttempted, const wchar_t* a_shaderPath);
+
+	// a_overrideFormat overrides a_srcDesc.Format (needed for depth sources, which can't be
+	// recreated as an RTV-bindable texture in their own format). @return false on failure.
+	bool EnsureCropTarget(winrt::com_ptr<ID3D11Texture2D>& a_texture, winrt::com_ptr<ID3D11RenderTargetView>& a_rtv, winrt::com_ptr<ID3D11ShaderResourceView>& a_srv, winrt::com_ptr<ID3D11UnorderedAccessView>* a_uav, const D3D11_TEXTURE2D_DESC& a_srcDesc, const char* a_debugName, DXGI_FORMAT a_overrideFormat = DXGI_FORMAT_UNKNOWN);
 
 	RE::TESWeather* cachedLastWeather = nullptr;
 	float averageFps = 60.0f;

@@ -2,11 +2,13 @@
 
 #include <imgui.h>
 
-#include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
-#include "Effects11.h"
+#if defined(ENABLE_EFFECTS11)
+#	include "Effects11.h"
+#endif
 #include "ExponentialHeightFog.h"
 #include "Globals.h"
 #include "I18n/I18n.h"
+#include "Utils/SettingsControl.h"
 
 #define I18N_KEY_PREFIX "feature.horizon_fix."
 
@@ -29,6 +31,13 @@ namespace
 	constexpr int kMaxRimQuality = 6;
 }
 
+const char* HorizonFix::GetUnavailableMessage() const
+{
+	return companionPluginDetected == false ?
+	           T(TKEY("companion_missing"), "HorizonFix.dll was not detected. Install and enable the Horizon Fix SKSE plugin, then restart the game.") :
+	           nullptr;
+}
+
 void HorizonFix::DrawSettings()
 {
 	if (!setHorizonBandEnabledFn && !setHorizonBlendDegreesFn && !setWaterSkirtRadiusFn && !setWaterSkirtRimQualityFn)
@@ -42,7 +51,7 @@ void HorizonFix::DrawSettings()
 
 	// A scene page replays this panel bound to its own entries, where the override is one more
 	// per-scene value, so the options stay editable there whatever the live override says
-	const bool optionsLocked = !userSettings.OverrideHorizonFixSettings && !SceneWidgetInterceptor::IsArmed();
+	const bool optionsLocked = !userSettings.OverrideHorizonFixSettings && !SettingsControl::IsReplicating();
 
 	// The fog hides the band whatever is set here, so both band options grey out with it
 	const bool fogActive = IsHeightFogActive();
@@ -96,7 +105,7 @@ void HorizonFix::DrawSettings()
 
 	// Apply edits right away, including outside the world where Prepass does not run. Not from a
 	// scene page: the settings it shows are the scene's entries, not the live ones to hand the plugin.
-	if (!SceneWidgetInterceptor::IsArmed())
+	if (!SettingsControl::IsReplicating())
 		SyncPlugin();
 }
 
@@ -108,9 +117,11 @@ void HorizonFix::PostPostLoad()
 	// validated yet, so installing or removing the plugin invalidates the cache through
 	// regular feature validation.
 	const auto companionModule = GetModuleHandleW(L"HorizonFix.dll");
-	if (loaded && companionModule == nullptr) {
+	companionPluginDetected = companionModule != nullptr;
+	if (loaded && !*companionPluginDetected) {
+		// No companion plugin is an expected, benign disable, not a load failure --
+		// leave failedLoadedMessage unset so the cache classifier treats it as such.
 		loaded = false;
-		failedLoadedMessage = "HorizonFix is not installed, compatibility is disabled.";
 		logger::info("[Horizon Fix] HorizonFix plugin not detected, compatibility disabled");
 	} else {
 		logger::info("[Horizon Fix] HorizonFix plugin detected, compatibility enabled");
@@ -178,6 +189,8 @@ void HorizonFix::SaveSettings(json& o_json)
 
 void HorizonFix::LoadSettings(json& o_json)
 {
+	if (companionPluginDetected == false)
+		loaded = false;
 	userSettings = o_json;
 	blendDegreesFromConfig = o_json.contains("HorizonBlendDegrees");
 	skirtRadiusFromConfig = o_json.contains("WaterSkirtRadius");
@@ -187,6 +200,8 @@ void HorizonFix::LoadSettings(json& o_json)
 
 void HorizonFix::RestoreDefaultSettings()
 {
+	if (companionPluginDetected == false)
+		loaded = false;
 	userSettings = {};
 	blendDegreesFromConfig = false;
 	skirtRadiusFromConfig = false;
@@ -210,7 +225,11 @@ bool HorizonFix::IsHeightFogActive()
 	// The fog's own shader-side switch, minus the flat world map (HorizonFix hides its far water
 	// there anyway, so following it would only toggle the band back and forth)
 	const auto& fog = globals::features::exponentialHeightFog;
-	return fog.loaded && fog.settings.enabled && !globals::features::effects11.OwnsFeature(E11Handoff::Feature::HeightFog);
+#if defined(ENABLE_EFFECTS11)
+	if (globals::features::effects11.OwnsFeature(E11Handoff::Feature::HeightFog))
+		return false;
+#endif
+	return fog.loaded && fog.settings.enabled;
 }
 
 void HorizonFix::SyncPlugin()

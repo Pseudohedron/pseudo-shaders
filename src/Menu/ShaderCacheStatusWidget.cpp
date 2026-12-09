@@ -24,39 +24,26 @@ namespace ShaderCacheStatusWidget
 			const char* label;
 		};
 
-		/** @brief The last build's tasks split by outcome, in bar order. */
-		std::array<Segment, 6> GetSegments()
+		/** @brief Nonoverlapping duration buckets from the current cache generation. */
+		std::array<Segment, 3> GetSegments()
 		{
-			auto* shaderCache = globals::shaderCache;
-			const uint64_t completed = shaderCache->GetCompletedTasks();
-			const uint64_t failed = shaderCache->GetFailedTasks();
-			const uint64_t cacheHits = shaderCache->GetCachedHitTasks();
-			const uint64_t diskHits = shaderCache->GetDiskHitTasks();
-			const uint64_t slow = shaderCache->GetSlowTasks();
-			const uint64_t verySlow = shaderCache->GetVerySlowTasks();
-			// Compiled = tasks that actually went through compilation (excluding disk hits).
-			// Cache hits are separate (returned early without queueing).
-			const uint64_t compiled = completed > diskHits ? completed - diskHits : 0;
-			const uint64_t fast = compiled > slow ? compiled - slow : 0;
-			const uint64_t medium = slow > verySlow ? slow - verySlow : 0;  // 2-8s
+			const auto durations = globals::shaderCache->GetTaskDurationStats();
 			return { {
-				{ cacheHits, ThemeManager::Constants::SHADER_BAR_DEDUPLICATED, T("menu.settings.shader_deduplicated", "Deduplicated") },
-				{ diskHits, ThemeManager::Constants::SHADER_BAR_DISK_CACHE, T("menu.settings.shader_disk_cache", "Disk cache") },
-				{ fast, ThemeManager::Constants::SHADER_BAR_FAST, T("menu.settings.shader_fast", "Fast (<2s)") },
-				{ medium, ThemeManager::Constants::SHADER_BAR_SLOW, T("menu.settings.shader_slow", "Slow (2-8s)") },
-				{ verySlow, ThemeManager::Constants::SHADER_BAR_VERY_SLOW, T("menu.settings.shader_very_slow", "Very slow (>=8s)") },
-				{ failed, ThemeManager::Constants::SHADER_BAR_FAILED, T("menu.settings.shader_failed", "Failed") },
+				{ durations.fast, ThemeManager::Constants::SHADER_BAR_FAST, T("menu.settings.shader_fast", "Fast (<2s)") },
+				{ durations.slow, ThemeManager::Constants::SHADER_BAR_SLOW, T("menu.settings.shader_slow", "Slow (2-8s)") },
+				{ durations.verySlow, ThemeManager::Constants::SHADER_BAR_VERY_SLOW, T("menu.settings.shader_very_slow", "Very slow (>=8s)") },
 			} };
 		}
 	}
 
 	void DrawBreakdownBar()
 	{
-		auto* shaderCache = globals::shaderCache;
-		const uint64_t total = shaderCache->GetTotalTasks();
+		const auto segments = GetSegments();
+		uint64_t total = 0;
+		for (const auto& segment : segments)
+			total += segment.count;
 		if (total == 0)
 			return;
-		const auto segments = GetSegments();
 
 		const float barHeight = ThemeManager::Constants::SHADER_BREAKDOWN_BAR_HEIGHT * Util::GetUIScale();
 		const float barWidth = ImGui::GetContentRegionAvail().x;
@@ -66,17 +53,23 @@ namespace ShaderCacheStatusWidget
 		drawList->AddRectFilled(cursor, ImVec2(cursor.x + barWidth, cursor.y + barHeight), ImGui::GetColorU32(ThemeManager::Constants::SHADER_BAR_BACKGROUND));
 
 		float x = cursor.x;
+		uint64_t bucketEnd = 0;
 		for (const auto& seg : segments) {
 			if (seg.count == 0)
 				continue;
-			const float segWidth = std::max(1.0f, (static_cast<float>(seg.count) / static_cast<float>(total)) * barWidth);
-			drawList->AddRectFilled(ImVec2(x, cursor.y), ImVec2(x + segWidth, cursor.y + barHeight), ImGui::GetColorU32(seg.color));
-			x += segWidth;
+			bucketEnd += seg.count;
+			const float endX = cursor.x + static_cast<float>(bucketEnd) / static_cast<float>(total) * barWidth;
+			drawList->AddRectFilled(ImVec2(x, cursor.y), ImVec2(endX, cursor.y + barHeight), ImGui::GetColorU32(seg.color));
+			x = endX;
 		}
 
 		ImGui::Dummy(ImVec2(barWidth, barHeight));
 		if (ImGui::IsItemHovered()) {
 			ImGui::BeginTooltip();
+			ImGui::TextUnformatted(T("menu.settings.shader_task_duration_tooltip",
+				"CPU task wall time includes cache work and shader-object creation.\n"
+				"Queue wait and untimed standalone tasks are excluded. This is not GPU timing.\n"
+				"Percentages use timed tasks in the current cache generation."));
 			for (const auto& seg : segments) {
 				if (seg.count == 0)
 					continue;
@@ -89,7 +82,7 @@ namespace ShaderCacheStatusWidget
 
 	void DrawBreakdownLegend()
 	{
-		const uint64_t total = globals::shaderCache->GetTotalTasks();
+		const uint64_t total = globals::shaderCache->GetTaskDurationStats().GetTotal();
 		if (total == 0)
 			return;
 		const ImGuiStyle& style = ImGui::GetStyle();

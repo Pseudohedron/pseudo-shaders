@@ -14,7 +14,7 @@ namespace RainRefractionTexture
 		std::array<float, 2> radiusScale{ 1, 1 };  ///< Billboard half-extents relative to the covered width, so the drop keeps its aspect
 	};
 
-	/** @brief Fits a billboard to RGBA8 alpha coverage, keeping a one-texel filter border. */
+	/** @brief Fits a billboard to RGBA8 alpha coverage while preserving the drop's aspect ratio and filter border. */
 	inline Footprint GetFootprint(std::span<const uint8_t> a_pixels, size_t a_width, size_t a_height, size_t a_rowPitch)
 	{
 		constexpr size_t kPixelBytes = 4;

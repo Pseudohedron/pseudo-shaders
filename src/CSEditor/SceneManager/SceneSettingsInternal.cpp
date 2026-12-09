@@ -2,6 +2,8 @@
 
 #include "Feature.h"
 #include "Globals.h"
+#include "Presets/PresetState.h"
+#include "Presets/UnifiedPresetCatalog.h"
 #include "SceneSettingsCatalog.generated.h"
 #include "SceneSettingsPolicy.h"
 #include "Utils/FileSystem.h"
@@ -23,6 +25,16 @@
 
 namespace SceneSettingsInternal
 {
+	std::vector<std::filesystem::path> GetSceneOverwriteRoots()
+	{
+		return UnifiedPresetCatalog::GetSingleton().GetActivePackRoots();
+	}
+
+	bool IsPrimarySceneOverwriteFile(const std::filesystem::path& path)
+	{
+		return UnifiedPresetCatalog::GetSingleton().IsSceneFileEnabled(path);
+	}
+
 	void HashSceneSettingValue(size_t& signature, const json& value)
 	{
 		CombineHash(signature, static_cast<size_t>(value.type()));
@@ -63,40 +75,6 @@ namespace SceneSettingsInternal
 			return value;
 		logger::warn("[SceneSettings] {} in {} must be a number in {}..{}; ignoring it", key, context, spec.min, spec.max);
 		return std::nullopt;
-	}
-
-	std::vector<std::filesystem::path> GetSortedDirectoryPaths(
-		const std::filesystem::path& directory, bool directories, std::string_view context)
-	{
-		std::vector<std::filesystem::path> paths;
-		std::error_code ec;
-		std::filesystem::directory_iterator iterator(
-			directory, std::filesystem::directory_options::skip_permission_denied, ec);
-		if (ec) {
-			logger::error("[SceneSettings] Failed to enumerate {} '{}': {}", context, Util::PathHelpers::ToUtf8(directory), ec.message());
-			return paths;
-		}
-
-		const std::filesystem::directory_iterator end;
-		while (iterator != end) {
-			const auto& entry = *iterator;
-			std::error_code statusError;
-			const bool matches = directories ? entry.is_directory(statusError) : entry.is_regular_file(statusError);
-			if (statusError) {
-				logger::warn("[SceneSettings] Could not inspect '{}': {}", Util::PathHelpers::ToUtf8(entry.path()), statusError.message());
-			} else if (matches) {
-				paths.push_back(entry.path());
-			}
-
-			iterator.increment(ec);
-			if (ec) {
-				logger::error("[SceneSettings] Failed while enumerating {} '{}': {}", context, Util::PathHelpers::ToUtf8(directory), ec.message());
-				break;
-			}
-		}
-
-		std::sort(paths.begin(), paths.end());
-		return paths;
 	}
 
 	std::vector<std::filesystem::path> GetSortedJsonFiles(
@@ -302,141 +280,6 @@ namespace SceneSettingsInternal
 					out += ch;
 			}
 		}
-	}
-
-	std::vector<std::string> GetCatalogSelectorPath(const SceneSettingsCatalog::SettingMetadata& setting)
-	{
-		auto parts = SplitCatalogPath(setting.selectorPath);
-		auto keys = SplitCatalogPath(setting.selectorPathKeys);
-		for (size_t i = 0; i < parts.size(); ++i) {
-			if (i < keys.size() && keys[i] != "-")
-				parts[i] = T(keys[i], parts[i].c_str());
-			parts[i] = StripImGuiId(parts[i]);
-		}
-		return parts;
-	}
-
-	std::vector<std::string> GetCatalogContextPath(const SceneSettingsCatalog::SettingMetadata& setting)
-	{
-		auto parts = GetCatalogDisplayPath(setting);
-		auto selectorDefaults = GetCatalogSelectorPath(setting);
-		auto rawParts = SplitCatalogPath(setting.displayPath.empty() ? setting.settingPath : setting.displayPath);
-		const auto rawKeys = SplitCatalogPath(setting.displayPathKeys);
-		const auto settingParts = SplitCatalogPath(setting.settingPath);
-		const bool hasSelector = !selectorDefaults.empty();
-		size_t rawOffset = 0;
-		for (auto& part : selectorDefaults)
-			part = NormalizeDisplayPart(std::move(part));
-		while (!parts.empty() && !selectorDefaults.empty() &&
-			   Util::IEquals(parts.front(), selectorDefaults.front())) {
-			parts.erase(parts.begin());
-			selectorDefaults.erase(selectorDefaults.begin());
-			++rawOffset;
-		}
-		if (hasSelector) {
-			while (rawOffset < rawParts.size() && IsStructuralDisplayPart(rawParts[rawOffset]))
-				++rawOffset;
-			if (!parts.empty() && rawOffset < rawParts.size() && rawOffset < settingParts.size()) {
-				const bool translated = rawOffset < rawKeys.size() && rawKeys[rawOffset] != "-";
-				auto rawPart = NormalizeDisplayPart(rawParts[rawOffset]);
-				auto settingPart = NormalizeDisplayPart(settingParts[rawOffset]);
-				if (!translated && Util::IEquals(parts.front(), rawPart) &&
-					Util::IEquals(rawPart, settingPart))
-					parts.erase(parts.begin());
-			}
-		}
-		return parts;
-	}
-
-	double GetCatalogNumericDisplayScale(const SceneSettingsCatalog::SettingMetadata& setting)
-	{
-		return std::isfinite(setting.displayScale) && setting.displayScale > 0.0 ?
-		           setting.displayScale :
-		           1.0;
-	}
-
-	bool ConvertCatalogNumericStoredToDisplay(const SceneSettingsCatalog::SettingMetadata& setting,
-		double storedValue, double& displayValue)
-	{
-		if (!std::isfinite(storedValue))
-			return false;
-		if (setting.editorSemantic == SceneSettingsCatalog::EditorSemantic::Generic) {
-			displayValue = storedValue;
-			return true;
-		}
-		if (setting.editorSemantic != SceneSettingsCatalog::EditorSemantic::Numeric)
-			return false;
-
-		double transformedValue = storedValue;
-		switch (setting.numericTransform) {
-		case SceneSettingsCatalog::NumericTransform::Identity:
-			break;
-		case SceneSettingsCatalog::NumericTransform::Log2:
-			if (storedValue <= 0.0)
-				return false;
-			transformedValue = std::log2(storedValue);
-			break;
-		default:
-			return false;
-		}
-
-		displayValue = transformedValue * GetCatalogNumericDisplayScale(setting);
-		return std::isfinite(displayValue);
-	}
-
-	bool ConvertCatalogNumericDisplayToStored(const SceneSettingsCatalog::SettingMetadata& setting,
-		double displayValue, double& storedValue)
-	{
-		if (!std::isfinite(displayValue))
-			return false;
-		if (setting.editorSemantic == SceneSettingsCatalog::EditorSemantic::Generic) {
-			storedValue = displayValue;
-			return true;
-		}
-		if (setting.editorSemantic != SceneSettingsCatalog::EditorSemantic::Numeric)
-			return false;
-
-		const double transformedValue = displayValue / GetCatalogNumericDisplayScale(setting);
-		switch (setting.numericTransform) {
-		case SceneSettingsCatalog::NumericTransform::Identity:
-			storedValue = transformedValue;
-			break;
-		case SceneSettingsCatalog::NumericTransform::Log2:
-			storedValue = std::exp2(transformedValue);
-			break;
-		default:
-			return false;
-		}
-		return std::isfinite(storedValue);
-	}
-
-	bool ClampCatalogNumericValue(const SceneSettingsCatalog::SettingMetadata& setting, json& value)
-	{
-		if (!setting.hasNumericBounds || !value.is_number() ||
-			setting.editorSemantic != SceneSettingsCatalog::EditorSemantic::Numeric)
-			return false;
-
-		// The catalog bounds are already in stored units (radians for SliderAngle, 0..1 for percentages).
-		const double minimum = setting.minimumValue;
-		const double maximum = setting.maximumValue;
-		if (!std::isfinite(minimum) || !std::isfinite(maximum) || minimum >= maximum)
-			return false;
-
-		const double storedValue = value.get<double>();
-		if (!std::isfinite(storedValue) || (storedValue >= minimum && storedValue <= maximum))
-			return false;
-
-		if (!value.is_number_integer()) {
-			value = std::clamp(storedValue, minimum, maximum);
-			return true;
-		}
-		// An integer control cannot land on a fractional bound, so its range is the whole numbers inside.
-		const double lowest = std::ceil(minimum);
-		const double highest = std::floor(maximum);
-		if (lowest > highest)
-			return false;
-		value = static_cast<std::int64_t>(std::clamp(storedValue, lowest, highest));
-		return true;
 	}
 
 	void WarnOnceAboutClampedSceneSetting(std::string_view featureShortName,
@@ -661,12 +504,6 @@ namespace SceneSettingsInternal
 			node = &*it;
 		}
 		return node->is_object() ? node : nullptr;
-	}
-
-	bool ParseCatalogArrayIndex(std::string_view value, size_t& index)
-	{
-		const auto result = std::from_chars(value.data(), value.data() + value.size(), index);
-		return result.ec == std::errc{} && result.ptr == value.data() + value.size();
 	}
 
 	void CollectOverwriteEntries(const json& data, const std::vector<std::string>& settingPath,

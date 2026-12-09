@@ -39,7 +39,10 @@ public:
 	 * @return A new heap-allocated BSLightingShaderMaterialPBRLandscape instance.
 	 */
 	RE::BSShaderMaterial* Create() override;  // 01
-	/// @brief Copies from another PBR landscape material into this instance.
+	/**
+	 * @brief Copies all landscape PBR members (textures, per-tile parameters, terrain data) into this instance.
+	 * @param that Source material to copy from (must be BSLightingShaderMaterialPBRLandscape).
+	 */
 	void CopyMembers(RE::BSShaderMaterial* that) override;  // 02
 	/**
 	 * @brief Returns the material feature type.
@@ -55,6 +58,8 @@ public:
 	 * @param softLighting Whether soft lighting is enabled.
 	 * @param backLighting Whether back lighting is enabled.
 	 * @param MSN Whether model-space normals are used.
+	 * @param rootName Name of the root node the material was loaded under.
+	 * @param geometryName Name of the geometry the material belongs to.
 	 */
 	void ReceiveValuesFromRootMaterial(bool skinned, bool rimLighting, bool softLighting, bool backLighting, bool MSN, const char* rootName, const char* geometryName) override;  // 0A
 	/**
@@ -118,9 +123,15 @@ public:
 
 	std::array<GlintParameters, NumTiles> glintParameters;
 };
+
+// offsetof on these non-standard-layout (vtable-having) types is the established
+// CommonLibVR idiom for layout verification (see its own -Wno-invalid-offsetof).
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
 static_assert(offsetof(BSLightingShaderMaterialPBRLandscape, terrainOverlayTexture) == offsetof(RE::BSLightingShaderMaterialLandscape, terrainOverlayTexture));
 static_assert(offsetof(BSLightingShaderMaterialPBRLandscape, terrainNoiseTexture) == offsetof(RE::BSLightingShaderMaterialLandscape, terrainNoiseTexture));
 static_assert(offsetof(BSLightingShaderMaterialPBRLandscape, landBlendParams) == offsetof(RE::BSLightingShaderMaterialLandscape, landBlendParams));
 static_assert(offsetof(BSLightingShaderMaterialPBRLandscape, terrainTexOffsetX) == offsetof(RE::BSLightingShaderMaterialLandscape, terrainTexOffsetX));
 static_assert(offsetof(BSLightingShaderMaterialPBRLandscape, terrainTexOffsetY) == offsetof(RE::BSLightingShaderMaterialLandscape, terrainTexOffsetY));
 static_assert(offsetof(BSLightingShaderMaterialPBRLandscape, terrainTexFade) == offsetof(RE::BSLightingShaderMaterialLandscape, terrainTexFade));
+#pragma clang diagnostic pop

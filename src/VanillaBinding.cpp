@@ -13,7 +13,7 @@ namespace VanillaBinding
 		auto* context = globals::d3d::context;
 		ID3D11Buffer* buffers[] = { state->permutationCB->CB(), state->sharedDataCB->CB(), state->featureDataCB->CB() };
 		context->PSSetConstantBuffers(4, static_cast<UINT>(std::size(buffers)), buffers);
-		context->CSSetConstantBuffers(5, 2, buffers + 1);
+		state->BindSharedDataCS(context);
 	}
 
 	void BindSceneDepth()
@@ -40,8 +40,10 @@ namespace VanillaBinding
 		auto* sharedBuffer = state->sharedDataCB->CB();
 		context->VSSetConstantBuffers(5, 1, &sharedBuffer);
 		// The glare's DSV is kMAIN in third person and the z-prepass copy in first person; D3D nulls an SRV of the bound DSV, so read the other
-		const bool mainIsTarget = globals::game::shadowState->GetRuntimeData().depthStencil == RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN;
-		auto* depthSRV = REX::W32::AsReal(globals::game::renderer->GetDepthStencilData().depthStencils[mainIsTarget ? RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY : RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].depthSRV);
+		auto* shadowState = globals::game::shadowState;
+		const uint32_t boundDepth = globals::game::isVR ? shadowState->GetVRRuntimeData().depthStencil : shadowState->GetRuntimeData().depthStencil;
+		const auto readDepth = boundDepth == RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN ? RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY : RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN;
+		auto* depthSRV = Util::AsReal(globals::game::renderer->GetDepthStencilData().depthStencils[readDepth].depthSRV);
 		context->VSSetShaderResources(17, 1, &depthSRV);
 	}
 
@@ -56,7 +58,7 @@ namespace VanillaBinding
 			return;
 
 		if (std::string_view(static_cast<const RE::BSImagespaceShader*>(shader)->name) == "BSImagespaceShaderReflectionsRayTracing") {
-			auto* reflections = REX::W32::AsReal(globals::game::renderer->GetRendererData().cubemapRenderTargets[RE::RENDER_TARGETS_CUBEMAP::kREFLECTIONS].SRV);
+			auto* reflections = Util::AsReal(globals::game::renderer->GetRendererData().cubemapRenderTargets[RE::RENDER_TARGETS_CUBEMAP::kREFLECTIONS].SRV);
 			globals::d3d::context->PSSetShaderResources(4, 1, &reflections);
 			globals::game::shadowState->GetRuntimeData().PSResourceModifiedBits |= (1u << 4);
 		}

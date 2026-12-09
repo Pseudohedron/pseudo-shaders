@@ -3,9 +3,11 @@
 #include "I18n/I18n.h"
 #include "SceneBlend.h"
 #include "Utils/Format.h"
+#include "Utils/StringUtils.h"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <format>
 #include <map>
 #include <ranges>
@@ -100,28 +102,6 @@ namespace Util::Settings
 		return displayName;
 	}
 
-	void EraseMetadataKeys(nlohmann::json& settings)
-	{
-		if (!settings.is_object())
-			return;
-		for (auto it = settings.begin(); it != settings.end();)
-			it = IsMetadataKey(it.key()) ? settings.erase(it) : std::next(it);
-	}
-
-	void MergeSettings(nlohmann::json& target, const nlohmann::json& overlay)
-	{
-		if (!target.is_object() || !overlay.is_object()) {
-			target = overlay;
-			return;
-		}
-		for (const auto& [key, value] : overlay.items()) {
-			if (const auto found = target.find(key); found != target.end())
-				MergeSettings(*found, value);
-			else
-				target[key] = value;
-		}
-	}
-
 	std::vector<ExportSetting> GetExportSettings(std::string_view featureShortName, const nlohmann::json& settings)
 	{
 		using json = nlohmann::json;
@@ -141,7 +121,7 @@ namespace Util::Settings
 		std::vector<ExportSetting> result;
 		const auto visit = [&](auto&& self, const json& node, const json::json_pointer& parent, const std::string& context) -> void {
 			for (const auto& [key, value] : node.items()) {
-				if (IsMetadataKey(key))
+				if (parent.empty() && IsMetadataKey(key))
 					continue;
 				auto path = parent / key;
 				auto label = JoinLabelParts({ context, NormalizeDisplayPart(key) });
@@ -160,101 +140,6 @@ namespace Util::Settings
 			return a.label == b.label ? a.path < b.path : a.label < b.label;
 		});
 		return result;
-	}
-
-	nlohmann::json SelectSettingPaths(const nlohmann::json& values, const std::vector<std::string>& paths)
-	{
-		using json = nlohmann::json;
-		const std::set<std::string> selected(paths.begin(), paths.end());
-		const auto visit = [&](auto&& self, const json& node, const json::json_pointer& parent) -> json {
-			json result = json::object();
-			if (!node.is_object())
-				return result;
-			for (const auto& [key, value] : node.items()) {
-				if (IsMetadataKey(key))
-					continue;
-				const auto path = parent / key;
-				if (value.is_object() && !SceneBlend::IsValid(value)) {
-					auto nested = self(self, value, path);
-					if (!nested.empty())
-						result[key] = std::move(nested);
-				} else if (selected.contains(path.to_string())) {
-					result[key] = value;
-				}
-			}
-			return result;
-		};
-		return visit(visit, values, json::json_pointer{});
-	}
-
-	bool IsCompatibleSettingValue(const nlohmann::json& known, const nlohmann::json& value)
-	{
-		// A boolean loads into a numeric field (features store toggles as uint), but a number never into a bool.
-		return known.is_null() || known.type() == value.type() ||
-		       (known.is_number() && (value.is_number() || value.is_boolean()));
-	}
-
-	/** @brief Dotted path of key under prefix. */
-	static std::string JoinSettingPath(const std::string& prefix, const std::string& key)
-	{
-		return prefix.empty() ? key : prefix + "." + key;
-	}
-
-	void PruneUnknownSettingKeys(nlohmann::json& incoming, const nlohmann::json& known,
-		const std::string& prefix, std::vector<std::string>& unknownKeys)
-	{
-		if (!incoming.is_object())
-			return;
-		for (auto it = incoming.begin(); it != incoming.end();) {
-			if (IsMetadataKey(it.key())) {
-				++it;
-				continue;
-			}
-			const auto path = JoinSettingPath(prefix, it.key());
-			const auto found = known.is_object() ? known.find(it.key()) : known.end();
-			if (!known.is_object() || found == known.end()) {
-				unknownKeys.push_back(path);
-				it = incoming.erase(it);
-			} else if (!IsCompatibleSettingValue(*found, it.value())) {
-				unknownKeys.push_back(path + " (wrong type)");
-				it = incoming.erase(it);
-			} else {
-				// A null known value accepts any shape, so there is nothing to prune its children against.
-				if (it.value().is_object() && !found->is_null() && !SceneBlend::IsValid(it.value()))
-					PruneUnknownSettingKeys(it.value(), *found, path, unknownKeys);
-				++it;
-			}
-		}
-	}
-
-	void CollectUnknownSettingKeys(const nlohmann::json& incoming, const nlohmann::json& known,
-		const std::string& prefix, std::vector<std::string>& unknownKeys)
-	{
-		auto scratch = incoming;
-		PruneUnknownSettingKeys(scratch, known, prefix, unknownKeys);
-	}
-
-	void EraseMismatchedSettings(nlohmann::json& incoming, const nlohmann::json& known,
-		const std::string& prefix, std::vector<std::string>& erasedKeys)
-	{
-		if (!incoming.is_object() || !known.is_object())
-			return;
-		for (auto it = incoming.begin(); it != incoming.end();) {
-			const auto found = known.find(it.key());
-			if (found == known.end()) {
-				++it;
-				continue;
-			}
-			const auto path = JoinSettingPath(prefix, it.key());
-			if (!IsCompatibleSettingValue(*found, it.value())) {
-				erasedKeys.push_back(path);
-				it = incoming.erase(it);
-				continue;
-			}
-			if (!SceneBlend::IsValid(it.value()))
-				EraseMismatchedSettings(it.value(), *found, path, erasedKeys);
-			++it;
-		}
 	}
 
 	std::string FormatValue(const nlohmann::json& value)
@@ -276,5 +161,144 @@ namespace Util::Settings
 		if (text.ends_with('.'))
 			text.pop_back();
 		return text;
+	}
+
+	std::vector<std::string> GetCatalogSelectorPath(const SceneSettingsCatalog::SettingMetadata& setting)
+	{
+		auto parts = SplitCatalogPath(setting.selectorPath);
+		auto keys = SplitCatalogPath(setting.selectorPathKeys);
+		for (size_t i = 0; i < parts.size(); ++i) {
+			if (i < keys.size() && keys[i] != "-")
+				parts[i] = T(keys[i], parts[i].c_str());
+			parts[i] = StripImGuiId(parts[i]);
+		}
+		return parts;
+	}
+
+	std::vector<std::string> GetCatalogContextPath(const SceneSettingsCatalog::SettingMetadata& setting)
+	{
+		auto parts = GetCatalogDisplayPath(setting);
+		auto selectorDefaults = GetCatalogSelectorPath(setting);
+		auto rawParts = SplitCatalogPath(setting.displayPath.empty() ? setting.settingPath : setting.displayPath);
+		const auto rawKeys = SplitCatalogPath(setting.displayPathKeys);
+		const auto settingParts = SplitCatalogPath(setting.settingPath);
+		const bool hasSelector = !selectorDefaults.empty();
+		size_t rawOffset = 0;
+		for (auto& part : selectorDefaults)
+			part = NormalizeDisplayPart(std::move(part));
+		while (!parts.empty() && !selectorDefaults.empty() &&
+			   Util::IEquals(parts.front(), selectorDefaults.front())) {
+			parts.erase(parts.begin());
+			selectorDefaults.erase(selectorDefaults.begin());
+			++rawOffset;
+		}
+		if (hasSelector) {
+			while (rawOffset < rawParts.size() && IsStructuralDisplayPart(rawParts[rawOffset]))
+				++rawOffset;
+			if (!parts.empty() && rawOffset < rawParts.size() && rawOffset < settingParts.size()) {
+				const bool translated = rawOffset < rawKeys.size() && rawKeys[rawOffset] != "-";
+				auto rawPart = NormalizeDisplayPart(rawParts[rawOffset]);
+				auto settingPart = NormalizeDisplayPart(settingParts[rawOffset]);
+				if (!translated && Util::IEquals(parts.front(), rawPart) &&
+					Util::IEquals(rawPart, settingPart))
+					parts.erase(parts.begin());
+			}
+		}
+		return parts;
+	}
+
+	namespace
+	{
+		/** @brief Parses a whole segment as an array index. */
+		bool ParseCatalogArrayIndex(std::string_view value, size_t& index)
+		{
+			const auto result = std::from_chars(value.data(), value.data() + value.size(), index);
+			return result.ec == std::errc{} && result.ptr == value.data() + value.size();
+		}
+
+		/** @brief The node at a catalog path, stepping through objects by key and arrays by index. */
+		template <class Json>
+		Json* GetCatalogNodeAtPath(Json& data, const std::vector<std::string>& path)
+		{
+			auto* node = &data;
+			for (const auto& segment : path) {
+				if (node->is_object()) {
+					auto it = node->find(segment);
+					if (it == node->end())
+						return nullptr;
+					node = &*it;
+					continue;
+				}
+
+				size_t index = 0;
+				if (!node->is_array() || !ParseCatalogArrayIndex(segment, index) || index >= node->size())
+					return nullptr;
+				node = &(*node)[index];
+			}
+			return node;
+		}
+
+		/** @brief The node a setting serializes to, narrowed to its component; null when absent. */
+		template <class Json>
+		Json* GetCatalogSerializedValueImpl(Json& data, const SceneSettingsCatalog::SettingMetadata& setting)
+		{
+			auto* parent = GetCatalogNodeAtPath(data, SplitCatalogPath(setting.serializedPath));
+			if (!parent)
+				return nullptr;
+
+			Json* value = nullptr;
+			if (parent->is_object()) {
+				auto valueIt = parent->find(setting.serializedKey);
+				if (valueIt == parent->end())
+					return nullptr;
+				value = &*valueIt;
+			} else {
+				size_t index = 0;
+				if (!parent->is_array() || !ParseCatalogArrayIndex(setting.serializedKey, index) ||
+					index >= parent->size())
+					return nullptr;
+				value = &(*parent)[index];
+			}
+
+			if (setting.serializedComponent < 0)
+				return value;
+			const auto component = static_cast<size_t>(setting.serializedComponent);
+			if (!value->is_array() || component >= value->size())
+				return nullptr;
+			return &(*value)[component];
+		}
+	}
+
+	nlohmann::json* GetCatalogSerializedValue(nlohmann::json& data, const SceneSettingsCatalog::SettingMetadata& setting)
+	{
+		return GetCatalogSerializedValueImpl(data, setting);
+	}
+
+	const nlohmann::json* GetCatalogSerializedValue(const nlohmann::json& data, const SceneSettingsCatalog::SettingMetadata& setting)
+	{
+		return GetCatalogSerializedValueImpl(data, setting);
+	}
+
+	std::vector<ValueControlBinding> GetValueControlBindings(std::string_view featureShortName,
+		const nlohmann::json& document, const std::string& selectedPath)
+	{
+		std::vector<ValueControlBinding> result;
+		std::set<std::string> seen;
+		for (const auto& setting : SceneSettingsCatalog::GetSettings()) {
+			if (setting.featureShortName != featureShortName || setting.sourceWidget.empty() ||
+				!SceneSettingsCatalog::HasFlag(setting.flags, SceneSettingsCatalog::SettingFlag::Persisted))
+				continue;
+			nlohmann::json::json_pointer pointer;
+			for (const auto& part : SplitCatalogPath(setting.serializedPath)) pointer /= part;
+			pointer /= std::string(setting.serializedKey);
+			if (setting.serializedComponent >= 0)
+				pointer /= std::to_string(setting.serializedComponent);
+			const auto path = pointer.to_string();
+			if (path != selectedPath && !path.starts_with(selectedPath + "/"))
+				continue;
+			if (document.contains(pointer) && seen.insert(path).second)
+				result.push_back({ &setting, nlohmann::json::json_pointer(path.substr(selectedPath.size())) });
+		}
+		return result;
 	}
 }

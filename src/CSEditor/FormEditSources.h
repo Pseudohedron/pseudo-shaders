@@ -1,56 +1,85 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
-/** @brief Resolves CS Editor form edit files between the user's folders and the active preset pack; the user file wins. */
+#include "Presets/PresetContent.h"
+
 namespace FormEditSources
 {
-	/** @brief Pack subfolder mirroring the user's form edit folders. */
-	constexpr const char* kFormsSubdir = "Forms";
-
-	/** @brief A form edit's save folder and save key. */
 	using FormKey = std::pair<std::string, std::string>;
 	using FormKeySet = std::set<FormKey>;
-
-	/** @brief A parsed form edit, ready to be written into a pack. */
+	inline constexpr const char* kFormsSubdir = "Forms";
+	/** @brief A portable form edit prepared for export. */
 	struct FormEdit
 	{
 		FormKey key;
 		nlohmann::json content;
 	};
-
-	/** @brief A pack's Forms folder. */
+	/** @brief Returns a pack's form-edit payload directory. */
 	std::filesystem::path GetPackFormsRoot(const std::filesystem::path& packRoot);
-	/** @brief A form edit file under a forms root: the user's CommunityShaders folder or a pack's Forms folder. */
-	std::filesystem::path GetFilePath(const std::filesystem::path& formsRoot, const FormKey& key);
-
-	/** @brief The keys of every form edit file under a forms root. */
-	FormKeySet ScanKeys(const std::filesystem::path& formsRoot);
-	/** @brief Every form edit file a pack ships. */
+	/** @brief Lists the saved form-edit files provided by one pack. */
 	std::vector<std::filesystem::path> ListPackFormFiles(const std::filesystem::path& packRoot);
-	/** @brief Whether a pack ships any form edit file. */
+	/** @brief Returns whether one pack supplies any saved form edit. */
 	bool HasPackFormFiles(const std::filesystem::path& packRoot);
-
-	/** @brief The user file when it exists, else the active pack's file, else an empty path. */
-	std::filesystem::path ResolveFile(const FormKey& key);
-	/** @brief The active pack's form edit keys, scanned once and cached until Refresh. */
-	const FormKeySet& GetPackFormKeys();
-	/** @brief Rescans the active pack.
-	 *  @return The previous and new pack keys combined: every form whose source may have changed. */
-	FormKeySet Refresh();
-	/** @brief Whether the active pack ships any form edit. */
-	bool HasPackFormEdits();
-	/** @brief The active pack's display name, falling back to its id before the catalog has discovered it. */
+	/** @brief Returns the active pack's display name. */
 	std::string GetActivePackName();
-
-	/** @brief The user's form edit keys plus the active pack's. */
+	/** @brief Whether a personal form document exists, cached until a file change or source reload. */
+	bool HasPersonalEdits();
+	/** @brief Invalidates personal-file availability after a successful save, delete or explicit reload. */
+	void InvalidatePersonalEdits();
+	/** @brief Whether cached personal files or active-preset form keys supply any form document. */
+	bool HasEffectiveFormEdits();
+	/** @brief Returns personal and active-preset form identities. */
 	FormKeySet GetEffectiveKeys();
-	/** @brief Parses every effective form edit through ResolveFile.
-	 *  @return False when any source could not be read; the readable ones are still appended to @p out. */
+	/** @brief Reads effective form edits, rejecting unreadable sources. */
 	bool ReadEffectiveFormEdits(std::vector<FormEdit>& out);
+	/** @brief Copies selected preset record values to personal files, rolling back failed writes or loads. */
+	std::optional<Util::Settings::SettingsCopy> CopyPresetSettings(const std::string& packId, const PresetContent::Selection& selection, bool replaceExisting);
+
+	/** @brief Preserves editor history when a preset source transaction rolls back. */
+	class ReloadHistoryGuard
+	{
+	public:
+		/** @brief Captures the current editor history before reloading sources. */
+		ReloadHistoryGuard();
+		/** @brief Restores the captured history unless the transaction committed. */
+		~ReloadHistoryGuard();
+		ReloadHistoryGuard(const ReloadHistoryGuard&) = delete;
+		ReloadHistoryGuard& operator=(const ReloadHistoryGuard&) = delete;
+		/** @brief Keeps the history invalidation from a successful source transaction. */
+		void Commit() { rollback = {}; }
+
+	private:
+		std::function<void()> rollback;
+	};
+
+	/** @brief Resolves a form document under a personal or preset Forms root. */
+	std::filesystem::path GetFilePath(const std::filesystem::path& root, const FormKey& key);
+	/** @brief Finds portable form keys in the editor's existing save folders. */
+	FormKeySet ScanKeys(const std::filesystem::path& root);
+	/** @brief Uses the personal document first, then the active pack's document. */
+	std::filesystem::path ResolveFile(const FormKey& key);
+	/** @brief Resolves a record from enabled presets without personal-file precedence. */
+	std::filesystem::path ResolvePackFile(const FormKey& key);
+	/** @brief Returns the active pack's cached form keys. */
+	const FormKeySet& GetPackFormKeys();
+	/** @brief Rescans the active pack and returns both previous and current form keys. */
+	FormKeySet Refresh();
+	/** @brief Returns whether the active pack has saved form documents. */
+	bool HasPackFormEdits();
+	/** @brief Reads one bounded JSON object without changing live forms. */
+	bool ReadDocument(const std::filesystem::path& path, nlohmann::json& document);
+	/** @brief Rejects pack changes while an editor widget holds unsaved edits. */
+	bool CanChangePacks();
+	/** @brief Reloads changed forms transactionally, or defers until the player is available. */
+	bool ReloadActivePack();
+	/** @brief Copies saved personal-first form documents into an exported preset. */
+	bool ExportTo(const std::filesystem::path& packRoot);
 }

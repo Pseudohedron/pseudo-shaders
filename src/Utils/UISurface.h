@@ -70,6 +70,8 @@ namespace Util::Surface
 
 	/** @brief Settings of a role in the active theme (built-in defaults before the menu exists). */
 	const RoleSettings& Get(Role role);
+	/** @brief Applies the temporary background-hidden view's control opacity without changing the theme. */
+	float FillOpacity(float alpha);
 
 	/** @brief Per-call geometry and fade; the look comes from the role's settings. */
 	struct Options

@@ -3,6 +3,7 @@
 #include "PostProcessFeature.h"
 
 #include "Buffer.h"
+#include "Utils/StagingReadbackRing.h"
 
 struct HistogramAutoExposure : public PostProcessFeature
 {
@@ -14,6 +15,7 @@ struct HistogramAutoExposure : public PostProcessFeature
 			"Auto exposure and eye adaptation method that uses a histogram to calculate average screen brightness. Expects HDR linear RGB inputs.");
 	}
 	virtual inline bool DisableInMainLoadingMenu() const override { return true; }
+	/** @brief Runs metering when enabled or required by Cinematic Camera. */
 	virtual bool IsActive() const override;
 
 	/// This feature no longer writes to the main texture.
@@ -68,6 +70,7 @@ struct HistogramAutoExposure : public PostProcessFeature
 	virtual void SaveSettings(json&) override;
 
 	virtual void DrawSettings() override;
+	/** @brief Displays the metered ISO and exposure while the camera UI is visible. */
 	void DrawCameraExposureReadout();
 
 	virtual void Draw(TextureInfo&) override;
@@ -75,6 +78,9 @@ struct HistogramAutoExposure : public PostProcessFeature
 	/// Get the adaptation structured buffer SRV (contains a single float: adapted luminance).
 	/// Used by the Composite pass to apply exposure.
 	ID3D11ShaderResourceView* GetAdaptationSRV() const { return adaptationSB && !resetAdaptation ? adaptationSB->SRV() : nullptr; }
+
+	/// True when this feature is active and has an adaptation value ready to consume.
+	bool HasActiveAdaptation() const { return IsActive() && GetAdaptationSRV(); }
 
 	/// Get the constant buffer containing exposure parameters (for Composite pass).
 	ID3D11Buffer* GetConstantBuffer() const { return autoExposureCB ? autoExposureCB->CB() : nullptr; }
@@ -96,13 +102,16 @@ struct HistogramAutoExposure : public PostProcessFeature
 		float CompensationEV = 0.0f;
 		float ExposureAtISO100 = 1.0f;
 		float ExposureTarget = 0.18f;
+
+		float CompensationScale() const { return exp2(CompensationEV); }
+		/** @brief Compensation scale that makes SceneExposure::Evaluate reach ExposureTarget. */
+		float TargetScale() const { return CompensationScale() * ExposureTarget / Feature::SceneExposure::kMiddleGrey; }
 	};
+	/** @brief Returns effective camera or saved histogram exposure limits. */
 	ExposureParameters GetExposureParameters() const;
 	/// Last completed GPU metering result; never waits for the GPU.
 	float GetPreExposure();
-	std::array<winrt::com_ptr<ID3D11Buffer>, 3> preExposureReadback;
-	std::array<bool, 3> preExposureReadbackPending{};
-	std::array<uint, 3> preExposureReadbackFrames{};
-	uint preExposureCompletedFrame = 0;
+	Util::StagingReadbackRing<ID3D11Buffer, 3> preExposureReadback;
+	uint64_t preExposureCompletedFrame = 0;
 	float preExposureLuminance = 0.18f;
 };

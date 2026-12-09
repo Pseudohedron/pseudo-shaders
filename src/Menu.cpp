@@ -18,6 +18,7 @@
 #include <imgui_internal.h>
 #include <imgui_stdlib.h>
 #include <iomanip>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -28,38 +29,50 @@
 #include "FeatureVersions.h"
 #include "Features/RenderDoc.h"
 #include "Features/Upscaling.h"
+#include "Features/VR.h"
 #include "I18n/I18n.h"
+#include "Menu/AdvancedSettingsRenderer.h"
 #include "Menu/BackgroundBlur.h"
 #include "Menu/CursorLoader.h"
 #include "Menu/FeatureListRenderer.h"
+#include "Menu/FlipImpactDisplay.h"
 #include "Menu/Fonts.h"
 #include "Menu/GoToPalette.h"
 #include "Menu/HomePageRenderer.h"
 #include "Menu/IconLoader.h"
 #include "Menu/MenuHeaderRenderer.h"
+#include "Menu/MenuHotkeys.h"
 #include "Menu/MenuShortcuts.h"
 #include "Menu/OverlayRenderer.h"
 #include "Menu/PresetsPageRenderer.h"
 #include "Menu/SettingsPageRenderer.h"
-#include "Menu/StatusBarRenderer.h"
+#include "Menu/SettingsTabRenderer.h"
 #include "Menu/ThemeManager.h"
 #include "SaveManager.h"
 #include "ShaderCache.h"
 #include "State.h"
 #include "Util.h"
+#include "Utils/ImGuiLayout.h"
+#include "Utils/MathUtils.h"
+#include "Utils/SettingsPatch.h"
 #include "Utils/UI.h"
 #include "Utils/UIHooks.h"
 
 #include "CSEditor/Browser/BrowserWidgets.h"
 #include "CSEditor/EditorWindow.h"
+#include "CSEditor/SceneManager/SceneEntryTable.h"
 #include "CSEditor/SceneManager/SceneSettingsManager.h"
 #include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
 #include "Features/CSEditor.h"
 #include "Features/Effects11.h"
-#include "Features/Effects11/Editor/Effects11Editor.h"
+#include "Menu/Presets/PresetExportPanel.h"
+#if defined(ENABLE_EFFECTS11)
+#	include "Features/Effects11/Editor/Effects11Editor.h"
+#endif
 #include "Features/PerformanceOverlay.h"
 #include "Features/PerformanceOverlay/ABTesting/ABTestAggregator.h"
 #include "Features/PerformanceOverlay/ABTesting/ABTesting.h"
+#include "Features/SceneSelector.h"
 #include "Features/ScreenshotFeature.h"
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
@@ -102,53 +115,81 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	File,
 	SizeScale)
 
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
-	ImGuiStyle,
-	WindowPadding,
-	WindowRounding,
-	WindowBorderSize,
-	WindowMinSize,
-	ChildRounding,
-	ChildBorderSize,
-	PopupRounding,
-	PopupBorderSize,
-	FramePadding,
-	FrameRounding,
-	FrameBorderSize,
-	ItemSpacing,
-	ItemInnerSpacing,
-	CellPadding,
-	IndentSpacing,
-	ColumnsMinSpacing,
-	ScrollbarSize,
-	ScrollbarRounding,
-	GrabMinSize,
-	GrabRounding,
-	LogSliderDeadzone,
-	ImageRounding,
-	ImageBorderSize,
-	TabRounding,
-	TabBorderSize,
-	TabCloseButtonMinWidthSelected,
-	TabCloseButtonMinWidthUnselected,
-	TabBarBorderSize,
-	TabBarOverlineSize,
-	TableAngledHeadersAngle,
-	TableAngledHeadersTextAlign,
-	TreeLinesSize,
-	TreeLinesRounding,
-	DragDropTargetRounding,
-	DragDropTargetBorderSize,
-	DragDropTargetPadding,
-	ColorMarkerSize,
-	ColorButtonPosition,
-	ButtonTextAlign,
-	SelectableTextAlign,
-	SeparatorTextBorderSize,
-	SeparatorTextAlign,
-	SeparatorTextPadding,
-	DockingSeparatorSize,
-	MouseCursorScale)
+namespace ImGuiStyleSerialization
+{
+	NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
+		ImGuiStyle,
+		WindowPadding,
+		WindowRounding,
+		WindowBorderSize,
+		WindowMinSize,
+		ChildRounding,
+		ChildBorderSize,
+		PopupRounding,
+		PopupBorderSize,
+		FramePadding,
+		FrameRounding,
+		FrameBorderSize,
+		ItemSpacing,
+		ItemInnerSpacing,
+		CellPadding,
+		IndentSpacing,
+		ColumnsMinSpacing,
+		ScrollbarSize,
+		ScrollbarRounding,
+		GrabMinSize,
+		GrabRounding,
+		LogSliderDeadzone,
+		ImageRounding,
+		ImageBorderSize,
+		TabRounding,
+		TabBorderSize,
+		TabCloseButtonMinWidthSelected,
+		TabCloseButtonMinWidthUnselected,
+		TabBarBorderSize,
+		TabBarOverlineSize,
+		TableAngledHeadersAngle,
+		TableAngledHeadersTextAlign,
+		TreeLinesSize,
+		TreeLinesRounding,
+		DragDropTargetRounding,
+		DragDropTargetBorderSize,
+		DragDropTargetPadding,
+		ColorMarkerSize,
+		ColorButtonPosition,
+		ButtonTextAlign,
+		SelectableTextAlign,
+		SeparatorTextBorderSize,
+		SeparatorTextAlign,
+		SeparatorTextPadding,
+		DockingSeparatorSize,
+		MouseCursorScale)
+}
+
+inline void to_json(json& data, const ImGuiStyle& style)
+{
+	ImGuiStyleSerialization::to_json(data, style);
+}
+
+inline void from_json(const json& data, ImGuiStyle& style)
+{
+	ImGuiStyle fallback;
+	const auto themeStyle = Menu::ThemeSettings{}.Style;
+	fallback.WindowRounding = themeStyle.WindowRounding;
+	fallback.ChildRounding = themeStyle.ChildRounding;
+	fallback.PopupRounding = themeStyle.PopupRounding;
+	fallback.FrameRounding = themeStyle.FrameRounding;
+	fallback.TabRounding = themeStyle.TabRounding;
+	fallback.ScrollbarRounding = themeStyle.ScrollbarRounding;
+	fallback.GrabRounding = themeStyle.GrabRounding;
+	fallback.SeparatorTextBorderSize = themeStyle.SeparatorTextBorderSize;
+	json merged;
+	ImGuiStyleSerialization::to_json(merged, fallback);
+	if (!data.is_null())
+		merged.update(data);
+	ImGuiStyleSerialization::from_json(merged, style);
+	style.WindowBorderSize = std::max(ThemeManager::Constants::WINDOW_BORDER_MIN, style.WindowBorderSize);
+}
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Menu::ThemeSettings::CursorImageSettings,
@@ -170,8 +211,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	GlobalScale,
 	FontRoles,
 	UseSimplePalette,
-	ShowActionIcons,
 	UseMonochromeIcons,
+	ShowActionIcons,
 	UseMonochromeLogo,
 	ShowFooter,
 	CenterHeader,
@@ -199,6 +240,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	EnableShaderBlocking,
 	FirstTimeSetupCompleted,
 	SkipClearCacheConfirmation,
+	SmartClearShaderCacheDefault,
+	BackgroundShaderCompilationOnBoot,
+	HideCompilationHUDInVR,
 	ShowPerformanceOverlay,
 	AutoHideFeatureList,
 	ReduceUIAnimations,
@@ -222,12 +266,11 @@ namespace
 		auto target = FeatureUndo::MakeTarget(feature);
 		target.restore = [restore = std::move(target.restore), feature](const UndoHistory::Snapshot& snapshot) {
 			restore(snapshot);
-			globals::sceneSettingsManager->CaptureExternalFeatureChanges(feature, true);
+			globals::sceneSettingsManager->CaptureExternalFeatureChanges(feature);
 		};
 		return target;
 	}
 }
-std::unordered_map<std::string, int> Menu::categoryCounts;
 
 namespace
 {
@@ -369,12 +412,12 @@ void Menu::PaletteFromJson(const json& themeJson, std::array<ImVec4, ImGuiCol_CO
 			for (int i = 0; i <= 32; i++)
 				palette[i] = loadVec4(arr[i]);
 			// [33] InputTextCursor: stays default
-			palette[34] = loadVec4(arr[34]);  // old TabHovered → TabHovered
-			palette[35] = loadVec4(arr[33]);  // old Tab → Tab (swapped)
-			palette[36] = loadVec4(arr[35]);  // old TabActive → TabSelected
+			palette[34] = loadVec4(arr[34]);  // old TabHovered â†’ TabHovered
+			palette[35] = loadVec4(arr[33]);  // old Tab â†’ Tab (swapped)
+			palette[36] = loadVec4(arr[35]);  // old TabActive â†’ TabSelected
 			// [37] TabSelectedOverline: stays default
-			palette[38] = loadVec4(arr[36]);  // old TabUnfocused → TabDimmed
-			palette[39] = loadVec4(arr[37]);  // old TabUnfocusedActive → TabDimmedSelected
+			palette[38] = loadVec4(arr[36]);  // old TabUnfocused â†’ TabDimmed
+			palette[39] = loadVec4(arr[37]);  // old TabUnfocusedActive â†’ TabDimmedSelected
 			// [40] TabDimmedSelectedOverline: stays default
 			for (int i = 38; i <= 48; i++)
 				palette[i + 3] = loadVec4(arr[i]);
@@ -454,16 +497,8 @@ void Menu::Load(json& o_json)
 		}
 	};
 
-	migrateKey(o_json, "ToggleKey", settings.ToggleKey);
-	migrateKey(o_json, "SkipCompilationKey", settings.SkipCompilationKey);
-	migrateKey(o_json, "EffectToggleKey", settings.EffectToggleKey);
-	migrateKey(o_json, "OverlayToggleKey", settings.OverlayToggleKey);
-	migrateKey(o_json, "ShaderBlockPrevKey", settings.ShaderBlockPrevKey);
-	migrateKey(o_json, "ShaderBlockNextKey", settings.ShaderBlockNextKey);
-	migrateKey(o_json, "CSEditorToggleKey", settings.CSEditorToggleKey);
-	migrateKey(o_json, "ScreenshotKey", settings.ScreenshotKey);
-	migrateKey(o_json, "Effects11ToggleKey", settings.Effects11ToggleKey);
-	migrateKey(o_json, "Effects11EditorKey", settings.Effects11EditorKey);
+	for (const auto& binding : HotkeyBindings())
+		migrateKey(o_json, binding.key, settings.*binding.member);
 
 	// Helper for new smart serialization with error handling
 	auto loadComboList = [](const json& j, const char* keyName, std::vector<InputCombo>& target) {
@@ -477,16 +512,8 @@ void Menu::Load(json& o_json)
 		}
 	};
 
-	loadComboList(o_json, "ToggleKey", settings.ToggleKey);
-	loadComboList(o_json, "SkipCompilationKey", settings.SkipCompilationKey);
-	loadComboList(o_json, "EffectToggleKey", settings.EffectToggleKey);
-	loadComboList(o_json, "OverlayToggleKey", settings.OverlayToggleKey);
-	loadComboList(o_json, "ShaderBlockPrevKey", settings.ShaderBlockPrevKey);
-	loadComboList(o_json, "ShaderBlockNextKey", settings.ShaderBlockNextKey);
-	loadComboList(o_json, "CSEditorToggleKey", settings.CSEditorToggleKey);
-	loadComboList(o_json, "ScreenshotKey", settings.ScreenshotKey);
-	loadComboList(o_json, "Effects11ToggleKey", settings.Effects11ToggleKey);
-	loadComboList(o_json, "Effects11EditorKey", settings.Effects11EditorKey);
+	for (const auto& binding : HotkeyBindings())
+		loadComboList(o_json, binding.key, settings.*binding.member);
 
 	// Unknown or malformed values (hand-edited config, a section that no longer exists) open the first section
 	settings.LastSettingsSection = std::string(SettingsPageRenderer::GetFirstSection());
@@ -497,6 +524,7 @@ void Menu::Load(json& o_json)
 	}
 
 	// Feature list filters; bits from a newer or hand-edited config that no chip uses are dropped
+	settings.ShowSettingInformation = o_json.value("ShowSettingInformation", true);
 	settings.FeatureListFilter = 0;
 	if (const auto it = o_json.find("FeatureListFilter"); it != o_json.end() && it->is_number_integer() && it->get<std::int64_t>() >= 0)
 		settings.FeatureListFilter = static_cast<std::uint32_t>(it->get<std::int64_t>() & FeatureListFilter::kKnown);
@@ -516,7 +544,8 @@ void Menu::Load(json& o_json)
 	}
 
 	// Legacy support: If old config has Theme data and no SelectedThemePreset, load it
-	if (o_json.contains("Theme") && o_json["Theme"].is_object() && settings.SelectedThemePreset.empty()) {
+	const bool hasLegacyTheme = o_json.contains("Theme") && o_json["Theme"].is_object() && settings.SelectedThemePreset.empty();
+	if (hasLegacyTheme) {
 		bool hasFontRoles = o_json["Theme"].contains("FontRoles");
 		SanitizeFontRolesJson(o_json["Theme"]);
 		settings.Theme = o_json["Theme"];
@@ -537,18 +566,11 @@ void Menu::Load(json& o_json)
 		logger::info("Loaded legacy Theme data from config (no SelectedThemePreset)");
 	}
 
-	// Apply Default Dark theme on first launch if no theme is selected
-	if (!settings.FirstTimeSetupCompleted && settings.SelectedThemePreset.empty()) {
-		// Ensure default themes are created/available
-		CreateDefaultThemes();
-
-		// Load the Default Dark theme and mark it as selected to prevent override
-		if (LoadThemePreset("Default")) {
-			settings.SelectedThemePreset = "Default";  // Mark as selected to prevent State::LoadTheme override
-			logger::info("Applied Default Dark theme on first launch");
-		} else {
-			logger::warn("Failed to load Default Dark theme on first launch");
-		}
+	if (settings.SelectedThemePreset.empty() && !hasLegacyTheme) {
+		if (!settings.FirstTimeSetupCompleted)
+			CreateDefaultThemes();
+		if (!LoadThemePreset("Default"))
+			logger::warn("Failed to load Default Dark theme with no saved selection");
 	} else if (!settings.SelectedThemePreset.empty()) {
 		// Load the previously selected theme preset (including custom themes)
 		if (LoadThemePreset(settings.SelectedThemePreset)) {
@@ -560,6 +582,13 @@ void Menu::Load(json& o_json)
 			}
 		}
 	}
+
+	// Apply the boot-time background-compile preference. Settings load before the
+	// first compile and the kDataLoaded blocking wait, so this reliably reaches
+	// the first-load compile. OR in (never clear) so an env-var force or a manual
+	// Skip Compilation press during a runtime settings reload is preserved.
+	if (settings.BackgroundShaderCompilationOnBoot)
+		globals::shaderCache->SetBackgroundCompilation(true);
 }
 
 void Menu::Save(json& o_json)
@@ -569,25 +598,29 @@ void Menu::Save(json& o_json)
 	// Save all settings except Theme values
 	// Theme values should only be saved in theme preset files, not in the main config
 	o_json = settings;
+	o_json["LastSettingsSection"] = settings.LastSettingsSection;
+	o_json["FeatureListFilter"] = settings.FeatureListFilter;
+	o_json["RecentFeatures"] = settings.RecentFeatures;
+	o_json["ShowSettingInformation"] = settings.ShowSettingInformation;
 
 	// Remove Theme object from config, only keep SelectedThemePreset
 	o_json.erase("Theme");
 
 	// Manually save input combos using the smart serializer
-	InputCombo::ComboList::to_json(o_json["ToggleKey"], settings.ToggleKey);
-	InputCombo::ComboList::to_json(o_json["SkipCompilationKey"], settings.SkipCompilationKey);
-	InputCombo::ComboList::to_json(o_json["EffectToggleKey"], settings.EffectToggleKey);
-	InputCombo::ComboList::to_json(o_json["OverlayToggleKey"], settings.OverlayToggleKey);
-	InputCombo::ComboList::to_json(o_json["ShaderBlockPrevKey"], settings.ShaderBlockPrevKey);
-	InputCombo::ComboList::to_json(o_json["ShaderBlockNextKey"], settings.ShaderBlockNextKey);
-	InputCombo::ComboList::to_json(o_json["CSEditorToggleKey"], settings.CSEditorToggleKey);
-	InputCombo::ComboList::to_json(o_json["ScreenshotKey"], settings.ScreenshotKey);
-	InputCombo::ComboList::to_json(o_json["Effects11ToggleKey"], settings.Effects11ToggleKey);
-	InputCombo::ComboList::to_json(o_json["Effects11EditorKey"], settings.Effects11EditorKey);
+	for (const auto& binding : HotkeyBindings())
+		InputCombo::ComboList::to_json(o_json[binding.key], settings.*binding.member);
+}
 
-	o_json["LastSettingsSection"] = settings.LastSettingsSection;
-	o_json["FeatureListFilter"] = settings.FeatureListFilter;
-	o_json["RecentFeatures"] = settings.RecentFeatures;
+void Menu::OverlayInputSettings(json& merged, const json& defaults, const json& userSettings)
+{
+	for (const auto& binding : HotkeyBindings()) {
+		merged[binding.key] = defaults.at(binding.key);
+		auto value = userSettings.find(binding.key);
+		if (value == userSettings.end() && binding.legacyKey)
+			value = userSettings.find(binding.legacyKey);
+		if (value != userSettings.end())
+			Util::Settings::OverlayInputBinding(merged[binding.key], *value);
+	}
 }
 
 void Menu::LoadTheme(json& o_json)
@@ -690,6 +723,7 @@ bool Menu::LoadThemePreset(const std::string& themeName)
 
 			// Apply background blur enabled state from theme
 			BackgroundBlur::SetEnabled(settings.Theme.BackgroundBlurEnabled);
+			SettingsTabRenderer::CheckThemeChanged(true);
 
 			logger::info("Applied theme preset: {}", themeName);
 			return true;
@@ -757,24 +791,48 @@ void Menu::Init()
 	imgui_io.BackendFlags = ImGuiBackendFlags_HasMouseCursors | ImGuiBackendFlags_RendererHasVtxOffset | ImGuiBackendFlags_HasGamepad;
 
 	cachedIniPath = Util::PathHelpers::GetImGuiIniPath().string();
-	imgui_io.IniFilename = cachedIniPath.c_str();
+	const auto layoutVersion = Util::FileHelpers::PrepareImGuiLayout(Util::PathHelpers::GetImGuiIniPath());
+	imgui_io.IniFilename = layoutVersion ? cachedIniPath.c_str() : nullptr;
+	struct IniSettings
+	{
+		float2* displaySize;
+		unsigned layoutVersion;
+		SidebarState* sidebar;
+		std::map<std::string, bool>* categories;
+	};
+	static IniSettings iniSettings;
+	iniSettings = { &lastDisplaySize, layoutVersion.value_or(Util::ImGuiLayout::kVersion), &sidebar, &categoryExpansionStates };
 
 	// Register settings handler to persist display size for cross-session resolution change detection
 	ImGuiSettingsHandler handler{};
 	handler.TypeName = "CommunityShaders";
 	handler.TypeHash = ImHashStr("CommunityShaders");
-	handler.UserData = &lastDisplaySize;
+	handler.UserData = &iniSettings;
 	handler.ReadOpenFn = [](ImGuiContext*, ImGuiSettingsHandler*, const char*) -> void* { return (void*)1; };
 	handler.ReadLineFn = [](ImGuiContext*, ImGuiSettingsHandler* h, void*, const char* line) {
 		float w, ht;
 		if (sscanf(line, "DisplaySize=%f,%f", &w, &ht) == 2)
-			*static_cast<float2*>(h->UserData) = { w, ht };
+			*static_cast<IniSettings*>(h->UserData)->displaySize = float2{ w, ht };
+		int offset;
+		if (sscanf(line, "SidebarOffset=%d", &offset) == 1)
+			static_cast<IniSettings*>(h->UserData)->sidebar->windowOffset = static_cast<float>(std::max(0, offset));
+		char category[128];
+		int expanded;
+		if (sscanf(line, "Category=%127[^,],%d", category, &expanded) == 2 && (expanded == 0 || expanded == 1))
+			(*static_cast<IniSettings*>(h->UserData)->categories)[category] = expanded != 0;
 	};
 	handler.WriteAllFn = [](ImGuiContext*, ImGuiSettingsHandler* h, ImGuiTextBuffer* buf) {
 		auto& ds = ImGui::GetIO().DisplaySize;
-		buf->appendf("[%s][Data]\nDisplaySize=%g,%g\n\n", h->TypeName, ds.x, ds.y);
+		const auto& data = *static_cast<IniSettings*>(h->UserData);
+		buf->appendf("[%s][Data]\nDisplaySize=%g,%g\nLayoutVersion=%u\nSidebarOffset=%d\n", h->TypeName, ds.x, ds.y,
+			data.layoutVersion, static_cast<int>(data.sidebar->windowOffset));
+		for (const auto& [category, expanded] : *data.categories)
+			buf->appendf("Category=%s,%d\n", category.c_str(), expanded ? 1 : 0);
+		buf->append("\n");
 	};
 	ImGui::GetCurrentContext()->SettingsHandlers.push_back(handler);
+	if (!layoutVersion)
+		ImGui::LoadIniSettingsFromDisk(cachedIniPath.c_str());
 
 	DXGI_SWAP_CHAIN_DESC desc{};
 	globals::d3d::swapChain->GetDesc(&desc);
@@ -815,7 +873,7 @@ void Menu::Init()
 }
 
 /**
- * @brief Main UI rendering coordinator for the Community Shaders menu
+ * @brief Main UI rendering coordinator for the Open Shaders menu
  *
  * This method serves as the primary entry point for rendering the entire menu interface.
  * It handles window setup, docking configuration, and delegates rendering to specialized
@@ -842,20 +900,71 @@ void Menu::DrawSettings()
 
 	// After the style setup, which overwrites the whole style including Alpha.
 	const Util::FadeScope fadeScope(openFade);
+	const bool peekAtGame = !backgroundVisible;
+	backgroundPeekActive = peekAtGame;
+	int peekColors = 0;
+	constexpr std::array backgroundColors{ ImGuiCol_WindowBg, ImGuiCol_ChildBg, ImGuiCol_DockingEmptyBg };
+	if (peekAtGame) {
+		ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * ThemeManager::Constants::PEEK_TEXT_OPACITY);
+		for (const auto color : backgroundColors) {
+			auto transparent = ImGui::GetStyleColorVec4(color);
+			transparent.w = 0.0f;
+			ImGui::PushStyleColor(color, transparent);
+			++peekColors;
+		}
+		constexpr std::array fillColors{ ImGuiCol_PopupBg, ImGuiCol_FrameBg, ImGuiCol_FrameBgHovered, ImGuiCol_FrameBgActive,
+			ImGuiCol_Button, ImGuiCol_ButtonHovered, ImGuiCol_ButtonActive, ImGuiCol_Header, ImGuiCol_HeaderHovered, ImGuiCol_HeaderActive,
+			ImGuiCol_Tab, ImGuiCol_TabHovered, ImGuiCol_TabSelected, ImGuiCol_TabDimmed, ImGuiCol_TabDimmedSelected, ImGuiCol_TextSelectedBg };
+		for (const auto color : fillColors) {
+			auto fill = ImGui::GetStyleColorVec4(color);
+			fill.w = ThemeManager::Constants::PEEK_CONTROL_OPACITY / ThemeManager::Constants::PEEK_TEXT_OPACITY;
+			ImGui::PushStyleColor(color, fill);
+			++peekColors;
+		}
+		for (const auto color : { ImGuiCol_Text, ImGuiCol_TextDisabled }) {
+			auto text = ImGui::GetStyleColorVec4(color);
+			text.w = 1.0f;
+			ImGui::PushStyleColor(color, text);
+			++peekColors;
+		}
+	}
+	const SKSE::stl::scope_exit restorePeekStyle([&]() noexcept {
+		if (peekAtGame) {
+			ImGui::PopStyleColor(peekColors);
+			ImGui::PopStyleVar();
+		}
+		backgroundPeekActive = false;
+	});
 
 	ImGui::DockSpaceOverViewport(0, NULL, ImGuiDockNodeFlags_PassthruCentralNode);
 
 	const auto layoutCond = resetLayout ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
 	ImGui::SetNextWindowPos(Util::GetNativeViewportSizeScaled(0.5f), layoutCond, ImVec2(0.5f, 0.5f));
 	ImGui::SetNextWindowSize(Util::GetNativeViewportSizeScaled(0.8f), layoutCond);
+	const auto displayTitle = MenuHeaderRenderer::GetTitle();
+	// Use ### to keep a stable window ID regardless of build suffix or display
+	// branding, preserving docking state. The literal "CommunityShaders" ID is
+	// load-bearing: changing it would discard users' existing docking layouts.
+	auto title = std::format("{}###CommunityShaders", displayTitle);
+	if (auto* window = ImGui::FindWindowByName(title.c_str()); window && !resetLayout && !window->DockIsActive) {
+		const float offset = std::floor(sidebar.width * (1.0f - Util::Smoothstep(0.0f, 1.0f, sidebar.progress)));
+		const float delta = offset - sidebar.windowOffset;
+		if (delta != 0.0f) {
+			ImGui::SetNextWindowPos(ImVec2(window->Pos.x + delta, window->Pos.y), ImGuiCond_Always);
+			ImGui::SetNextWindowSize(ImVec2(window->SizeFull.x - delta, window->SizeFull.y), ImGuiCond_Always);
+		}
+		sidebar.windowOffset = offset;
+	} else {
+		if (!window && sidebar.windowOffset > 0.0f) {
+			if (auto* saved = ImGui::FindWindowSettingsByID(ImHashStr(title.c_str())); saved && !saved->DockId) {
+				const auto offset = static_cast<short>(std::min(sidebar.windowOffset, static_cast<float>(std::numeric_limits<short>::max() - saved->Size.x)));
+				saved->Pos.x -= offset;
+				saved->Size.x += offset;
+			}
+		}
+		sidebar.windowOffset = 0.0f;
+	}
 	resetLayout = false;
-	const auto versionStr = Util::GetFormattedVersion(Plugin::VERSION);
-	auto* i18n = I18n::GetSingleton();
-	const auto displayTitle = Plugin::BUILD_DESCRIBE == std::format("v{}", versionStr) ?
-	                              i18n->Format("menu.window_title", { { "version", versionStr } }, "Community Shaders {version}") :
-	                              i18n->Format("menu.window_title_dev", { { "version", versionStr }, { "build", Util::GetBuildLabel() } }, "Community Shaders {version} {build}");
-	// ### keeps the window ID stable across build suffixes, preserving docking state
-	const auto title = std::format("{}###CommunityShaders", displayTitle);
 
 	// The title bar only shows while docked; the window cannot be asked before it begins, so last frame's state stands in
 	static bool wasDocked = false;
@@ -871,30 +980,15 @@ void Menu::DrawSettings()
 		const bool isDocked = ImGui::IsWindowDocked();
 		wasDocked = isDocked;
 
-		// Before anything draws, so a shortcut's request reaches the header and feature list this frame.
 		DispatchShortcuts();
+		const float uiScale = Util::GetUIScale();
 
-		// A scale within rounding of the default snaps to it exactly, so built-in themes stay at the default
-		float globalScale = settings.Theme.GlobalScale;
-		if (std::abs(globalScale - ThemeManager::Constants::DEFAULT_GLOBAL_SCALE) < 0.001f)
-			globalScale = ThemeManager::Constants::DEFAULT_GLOBAL_SCALE;
-
-		const float uiScale = exp2(globalScale);  // The user's manual GlobalScale, for header icons
-		// Action icons always show; one whose texture is missing falls back to its glyph
-		auto& uiIcons = Util::IconLoader::GetIcons();
-		const bool showLogo = uiIcons.logo.texture != nullptr;
-
-		MenuHeaderRenderer::RenderHeader(isDocked, showLogo, uiScale, uiIcons, shortcuts);
-		Util::DrawRecacheBanner();
+		// Render header using extracted component
+		MenuHeaderRenderer::RenderHeader(*this, sidebar.visible, uiScale);
 
 		// A modal, so it is drawn at window level next to the header's popovers
 		GoToPalette::Draw(shortcuts);
-
-		// With the status bar off there is no footer; the left pane keeps the Settings and Profiling buttons instead
-		const float footerHeight = settings.Theme.ShowFooter ? StatusBarRenderer::GetHeight() : 0.0f;
-
-		static size_t selectedMenu = 0;
-		static std::map<std::string, bool> categoryExpansionStates;
+		MenuShortcuts::DrawHelp(shortcuts);
 
 		shownFeature = nullptr;
 		FeatureListRenderer::Hooks listHooks{
@@ -903,33 +997,55 @@ void Menu::DrawSettings()
 				shownFeature = feat;
 				if (feat->IsInMenu())
 					RecordRecentFeature(feat->GetShortName());
-				// Watched before the header, so its Restore / Use Baselines clicks and the body's edits are both seen
-				if (feat->loaded && feat->UsesMainSettings() && !globals::state->IsFeatureDisabled(feat->GetShortName()))
-					undoHistory.Watch(MakeMenuFeatureUndoTarget(feat)); },
-			.runFeatureCommand = [this](Feature* feat, const std::function<void()>& command) { undoHistory.Change(MakeMenuFeatureUndoTarget(feat), command); },
-			.drawSettingsNav = [this] { DrawSettingsPage(true); },
+			},
 		};
 		FeatureListRenderer::RenderFeatureList(
-			footerHeight,
-			selectedMenu,
+			0.0f,
+			selectedMenuId,
+			featureSearch,
 			pendingFeatureSelection,
 			categoryExpansionStates,
-			[&]() { DrawSettingsPage(false); },
-			listHooks);
-
-		if (settings.Theme.ShowFooter)
-			StatusBarRenderer::Render(shortcuts);
+			[&]() { DrawSettingsPage(); },
+			[&]() { DrawSettingsPage(true); }, false, sidebar.visible, false, &listHooks);
 
 		// Global popups, once per frame
 		Util::DrawClearShaderCacheConfirmation();
+
+		if (!pendingTabPath.empty()) {
+			if (Util::SelectTabByLabel(pendingTabPath.front())) {
+				pendingTabPath.erase(pendingTabPath.begin());
+				pendingTabFramesLeft = kPendingTabFrames;
+			} else if (--pendingTabFramesLeft == 0) {
+				logger::warn("[Menu] Settings tab navigation failed for '{}'", pendingTabPath.front());
+				pendingTabPath.clear();
+			}
+		}
+
+		if (!pendingTab.empty()) {
+			if (Util::SelectTabByLabel(pendingTab)) {
+				pendingTab.clear();
+			} else if (--pendingTabFramesLeft == 0) {
+				logger::warn("[Menu] No tab named '{}' drew within {} menu frames; the request was dropped", pendingTab, kPendingTabFrames);
+				pendingTab.clear();
+			}
+		}
 		Util::DrawRestoreSavedSettingsConfirmation();
 	}
 	ImGui::End();
 
-	// After every watched feature has drawn; records the change an interaction that ended this frame made
-	undoHistory.EndFrame();
+	undoHistory.EndFrame(ImGui::GetFrameCount(), Util::InteractionEndedThisFrame());
 	// The overlay also hosts the toasts; Draw() only draws once per frame
 	Util::Notifications::Draw();
+}
+
+void Menu::ClearUndoHistory()
+{
+	undoHistory.Forget("");
+}
+
+void Menu::WatchFeatureUndo(Feature* feature)
+{
+	WatchUndoTarget(MakeMenuFeatureUndoTarget(feature));
 }
 
 void Menu::ApplyPendingUndo()
@@ -940,7 +1056,7 @@ void Menu::ApplyPendingUndo()
 
 	const bool undo = request == UndoRequest::Undo;
 	auto* i18n = I18n::GetSingleton();
-	if (const auto label = undo ? undoHistory.Undo() : undoHistory.Redo()) {
+	if (const auto label = undo ? GetUndoHistory().Undo() : GetUndoHistory().Redo()) {
 		const auto message = undo ? i18n->Format("menu.shortcuts.undid", { { "name", *label } }, "Undid: {name}") :
 		                            i18n->Format("menu.shortcuts.redid", { { "name", *label } }, "Redid: {name}");
 		Util::Notifications::Show(message, Util::Colors::GetInfo(), ThemeManager::Constants::UNDO_TOAST_SECONDS);
@@ -954,8 +1070,8 @@ MenuShortcuts::Actions Menu::MakeShortcutActions()
 {
 	return {
 		.save = [] { SaveManager::SaveAll(); },
-		.undo = [this] { pendingUndo = UndoRequest::Undo; },
-		.redo = [this] { pendingUndo = UndoRequest::Redo; },
+		.undo = [this] { RequestUndo(); },
+		.redo = [this] { RequestRedo(); },
 		.openGoTo = [] { GoToPalette::Open(); },
 		.focusSearch = [] { GoToPalette::Open(GoToPalette::Scope::Features); },
 		.stepFeature = [this](int step) { pendingFeatureStep = step; },
@@ -966,7 +1082,7 @@ MenuShortcuts::Actions Menu::MakeShortcutActions()
 		.openEditor = [] { CSEditor::OpenEditorWindow(); },
 		.openHelp = [this] {
 			SelectFeatureMenu(std::string(MenuPageIds::kHome));
-			HomePageRenderer::RequestHelpPopover(); },
+			MenuShortcuts::RequestHelp(); },
 	};
 }
 
@@ -978,11 +1094,34 @@ void Menu::DispatchShortcuts()
 	// The CS Editor has its own Ctrl+Z / Ctrl+S, a focused text field owns its keys, a hotkey capture
 	// records the next chord as a binding, and a modal (confirmation) must be answered first.
 	const auto* editorWindow = EditorWindow::GetSingleton();
-	const bool allowed = open && !ImGui::GetIO().WantTextInput && !IsCapturingHotkeyInput() &&
+	const bool allowed = IsEnabled && !ImGui::GetIO().WantTextInput && !IsCapturingHotkeyInput() &&
 	                     !(editorWindow && editorWindow->open) && !ImGui::GetTopMostPopupModal() &&
 	                     !HomePageRenderer::ShouldShowFirstTimeSetup();
 	if (allowed)
 		MenuShortcuts::Dispatch(shortcuts);
+}
+
+void Menu::DrawEditorMenuHeader(const std::function<void()>& drawModes)
+{
+	MenuHeaderRenderer::RenderEditorHeader(*this, editorSidebar.visible, editorSelectedMenuId, drawModes);
+}
+
+void Menu::DrawEditorSettings(bool resetEditorLayout)
+{
+	ApplyPendingUndo();
+	if (focusChanged) {
+		OnFocusChanged();
+		focusChanged = false;
+	}
+	const auto& context = *ImGui::GetCurrentContext();
+	const bool editedBefore = context.ActiveIdHasBeenEditedThisFrame;
+	FeatureListRenderer::RenderFeatureList(0.0f, editorSelectedMenuId, featureSearch, pendingFeatureSelection, categoryExpansionStates, [this]() { DrawSettingsPage(); }, [this]() { DrawSettingsPage(true); }, true, editorSidebar.visible, resetEditorLayout);
+	if (!editedBefore && context.ActiveIdHasBeenEditedThisFrame)
+		globals::state->CheckCoreSettingsChanged();
+	if (shortcuts.empty())
+		shortcuts = MenuShortcuts::BuildTable(MakeShortcutActions());
+	GoToPalette::Draw(shortcuts);
+	undoHistory.EndFrame(ImGui::GetFrameCount(), Util::InteractionEndedThisFrame());
 }
 
 /**
@@ -991,33 +1130,35 @@ void Menu::DispatchShortcuts()
  * Delegates rendering to SettingsPageRenderer, passing the key-capture flags and
  * selected section it updates, and a callback for the private disable-at-boot list.
  */
-void Menu::DrawSettingsPage(bool navOnly)
+void Menu::DrawSettingsPage(bool navigation)
 {
-	SettingsPageRenderer::PageState state{
-		.section = settings.LastSettingsSection,
-		.keys = {
-			.settingToggleKey = settingToggleKey,
-			.settingsEffectsToggle = settingsEffectsToggle,
-			.settingSkipCompilationKey = settingSkipCompilationKey,
-			.settingOverlayToggleKey = settingOverlayToggleKey,
-			.settingShaderBlockPrevKey = settingShaderBlockPrevKey,
-			.settingShaderBlockNextKey = settingShaderBlockNextKey,
-			.settingCSEditorToggleKey = settingCSEditorToggleKey,
-			.settingScreenshotKey = settingScreenshotKey,
-			.settingEffects11ToggleKey = settingEffects11ToggleKey,
-			.settingEffects11EditorKey = settingEffects11EditorKey },
-		.drawDisableAtBoot = [this]() { DrawDisableAtBootSettings(); }
+	// Prepare settings state for the renderer
+	SettingsTabRenderer::SettingsState state{
+		.settingToggleKey = settingToggleKey,
+		.settingsEffectsToggle = settingsEffectsToggle,
+		.settingSkipCompilationKey = settingSkipCompilationKey,
+		.settingOverlayToggleKey = settingOverlayToggleKey,
+		.settingShaderBlockPrevKey = settingShaderBlockPrevKey,
+		.settingShaderBlockNextKey = settingShaderBlockNextKey,
+		.settingCSEditorToggleKey = settingCSEditorToggleKey,
+		.settingScreenshotKey = settingScreenshotKey,
+		.settingEffects11ToggleKey = settingEffects11ToggleKey,
+		.settingEffects11EditorKey = settingEffects11EditorKey
 	};
 
-	if (navOnly)
-		SettingsPageRenderer::RenderSectionList(state);
+	// Render settings using extracted component
+	SettingsPageRenderer::PageState page{ settings.LastSettingsSection, state, [this] { DrawDisableAtBootSettings(); } };
+	if (navigation)
+		SettingsPageRenderer::RenderSectionList(page);
 	else
-		SettingsPageRenderer::Render(state);
+		SettingsPageRenderer::Render(page);
 }
 
 void Menu::DrawDisableAtBootSettings()
 {
-	auto& disabledFeatures = globals::state->GetDisabledFeatures();
+	auto state = globals::state;
+	static std::unordered_set<std::string> preferenceSaveFailures;
+	static int lastVisibleFrame = -1;
 
 	ImGui::TextWrapped("%s",
 		T("menu.disable_at_boot_desc",
@@ -1031,45 +1172,70 @@ void Menu::DrawDisableAtBootSettings()
 	ImGui::Spacing();
 
 	const char* disabledOnlyLabel = T("menu.settings.disabled_only", "Disabled only");
+	const auto& style = ImGui::GetStyle();
+	const float available = ImGui::GetContentRegionAvail().x;
 	const float chipWidth = BrowserUI::MeasureChip(disabledOnlyLabel, false);
-	const float searchWidth = std::max(ImGui::GetFrameHeight() * ThemeManager::Constants::DISABLE_AT_BOOT_MIN_SEARCH_FRAMES, ImGui::GetContentRegionAvail().x - chipWidth - ImGui::GetStyle().ItemSpacing.x);
+	const float minimumSearchWidth = ImGui::GetFrameHeight() * ThemeManager::Constants::DISABLE_AT_BOOT_MIN_SEARCH_FRAMES;
+	const float searchWidth = available >= minimumSearchWidth + chipWidth + style.ItemSpacing.x ? available - chipWidth - style.ItemSpacing.x : available;
 	Util::SearchField("##DisableAtBootSearch", disableAtBootSearch, T("ui.search", "Search..."), searchWidth, false);
 	BrowserUI::SameLineIfFits(chipWidth);
 	if (BrowserUI::FilterChip("##DisabledOnly", { disabledOnlyLabel }, disableAtBootDisabledOnly))
 		disableAtBootDisabledOnly = !disableAtBootDisabledOnly;
-
 	ImGui::Spacing();
 
-	// Label by the (translated) display name the feature list shows; the short name keys the setting and the widget ID
+	const int currentFrame = ImGui::GetFrameCount();
+	if (ImGui::IsWindowAppearing() || currentFrame > lastVisibleFrame + 1)
+		preferenceSaveFailures.clear();
+	lastVisibleFrame = currentFrame;
+
+	// Prepare a sorted list of feature pointers
+	auto featureList = Feature::GetFeatureList();
 	const std::string query(disableAtBootSearch.data());
-	std::vector<std::pair<std::string, std::string>> entries;  // display name, short name
-	for (auto* feature : Feature::GetFeatureList()) {
-		if (feature->IsHiddenUnreleased() || !Util::FeatureMatchesSearch(feature, query))
-			continue;
-		const std::string shortName(feature->GetShortName());
-		if (disableAtBootDisabledOnly && !(disabledFeatures.contains(shortName) && disabledFeatures[shortName]))
-			continue;
-		entries.emplace_back(feature->GetDisplayName(), shortName);
-	}
-	std::ranges::sort(entries);
-
-	if (entries.empty())
+	std::erase_if(featureList, [&](Feature* feature) {
+		return feature->IsAlwaysEnabled() || feature->IsHiddenUnreleased() || !Util::FeatureMatchesSearch(feature, query) ||
+		       (disableAtBootDisabledOnly && !state->IsFeatureDisabled(feature->GetShortName()));
+	});
+	std::sort(featureList.begin(), featureList.end(), [](Feature* a, Feature* b) {
+		return a->GetDisplayName() < b->GetDisplayName();
+	});
+	if (featureList.empty()) {
 		ImGui::TextDisabled("%s", T("menu.settings.disable_at_boot_no_match", "No features match."));
-
-	// As many columns as the widest name allows, filled row by row
-	const ImGuiStyle& style = ImGui::GetStyle();
-	float widestName = 0.0f;
-	for (const auto& entry : entries)
-		widestName = std::max(widestName, ImGui::CalcTextSize(entry.first.c_str()).x);
-	const float columnWidth = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + widestName + style.ItemSpacing.x;
-	const int columns = std::clamp(static_cast<int>(ImGui::GetContentRegionAvail().x / columnWidth), 1, std::max(1, static_cast<int>(entries.size())));
-	if (entries.empty() || !ImGui::BeginTable("##DisableAtBoot", columns, ImGuiTableFlags_SizingStretchSame))
 		return;
-	for (const auto& [displayName, shortName] : entries) {
+	}
+	float widestName = 0.0f;
+	for (auto* feature : featureList)
+		widestName = std::max(widestName, ImGui::CalcTextSize(feature->GetDisplayName().c_str()).x);
+	const float columnWidth = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + widestName + style.CellPadding.x * 2.0f;
+	const int columns = std::clamp(static_cast<int>(available / columnWidth), 1, static_cast<int>(featureList.size()));
+	if (!ImGui::BeginTable("##DisableAtBoot", columns, ImGuiTableFlags_SizingStretchSame))
+		return;
+
+	// Display sorted features
+	for (auto* feature : featureList) {
 		ImGui::TableNextColumn();
-		bool isDisabled = disabledFeatures.contains(shortName) && disabledFeatures[shortName];
-		if (ImGui::Checkbox(std::format("{}##{}", displayName, shortName).c_str(), &isDisabled))
-			disabledFeatures[shortName] = isDisabled;
+
+		const std::string featureName = feature->GetShortName();
+		const auto checkboxLabel = std::format("{}##DisableAtBoot{}", feature->GetDisplayName(), featureName);
+		bool isDisabled = state->IsFeatureDisabled(featureName);
+
+		const auto impact = FlipImpactDisplay::Of(*feature);
+		if (impact)
+			ImGui::PushStyleColor(ImGuiCol_Text, FlipImpactDisplay::Color(impact->tier));
+		const bool toggled = ImGui::Checkbox(checkboxLabel.c_str(), &isDisabled);
+		if (impact)
+			ImGui::PopStyleColor();
+		if (toggled) {
+			if (state->SetFeatureBootEnabled(featureName, !isDisabled))
+				preferenceSaveFailures.erase(featureName);
+			else
+				preferenceSaveFailures.insert(featureName);
+		}
+		if (impact) {
+			if (auto _tt = Util::HoverTooltipWrapper())
+				ImGui::TextUnformatted(FlipImpactDisplay::Tooltip(*impact).c_str());
+		}
+		if (preferenceSaveFailures.contains(featureName))
+			Util::Text::WrappedError("%s", T("menu.features.preference_save_failed", "Could not save this preference. Please try again."));
 	}
 	ImGui::EndTable();
 }
@@ -1081,7 +1247,7 @@ void Menu::DrawDisableAtBootSettings()
  * callbacks for input processing, settings rendering, and key mapping. This method
  * serves as the bridge between Menu's state and the extracted overlay rendering logic.
  *
- * Handles input event processing, shader compilation status, feature overlays,
+ * Handles VR setup, input event processing, shader compilation status, feature overlays,
  * A/B testing, and ImGui frame management through the specialized renderer component.
  */
 void Menu::DrawOverlay()
@@ -1090,7 +1256,7 @@ void Menu::DrawOverlay()
 	ImGuiContext* ctx = ImGui::GetCurrentContext();
 	bool canReload = ctx && !ctx->WithinFrameScope && ctx->WithinEndChildID == 0;
 
-	if (auto& atlas = MenuFonts::GetAtlasState(); !open && atlas.wantsFontPreviewAtlas) {
+	if (auto& atlas = MenuFonts::GetAtlasState(); !IsEnabled && !EditorWindow::GetSingleton()->open && atlas.wantsFontPreviewAtlas) {
 		atlas.wantsFontPreviewAtlas = false;
 		atlas.pendingFontReload = true;
 	}
@@ -1133,9 +1299,27 @@ void Menu::DrawOverlay()
 		},
 		MenuFonts::GetAtlasState().cachedFontSize,
 		ThemeManager::ResolveFontSize(*this));
+	SceneEntryTable::EndPresetEditingIfHidden();
+
+	// Always-on VR status HUD (shader-compilation progress, etc.) into its own
+	// helper HUD panel, so it composites over the scene without the menu being
+	// focused. No-op on desktop / without the helper.
+	globals::features::vr.RenderStatusHud();
 }
 
-/** @brief The CS Editor key derived from the menu key: Shift plus its base key; empty when the menu key already uses Shift or has no base key. */
+/**
+ * @brief Processes queued input events for both VR and non-VR devices
+ *
+ * This method handles the complex logic of routing input events to appropriate handlers:
+ * - VR controller events are forwarded to the VR system for specialized processing
+ * - Non-VR events (keyboard, mouse) are processed directly for ImGui integration
+ * - Includes key state normalization and stuck key detection/correction
+ *
+ * The method maintains thread safety through mutex protection of the input event queue.
+ *
+ * @note This method contains Menu-specific logic and state management that makes it
+ *       inappropriate for extraction to a utility class.
+ */
 static std::vector<InputCombo> DeriveCSEditorKey(const std::vector<InputCombo>& menuKey)
 {
 	bool hasShift = false;
@@ -1171,9 +1355,110 @@ static std::vector<InputCombo> DeriveCSEditorKey(const std::vector<InputCombo>& 
  */
 void Menu::ProcessInputEventQueue()
 {
-	std::unique_lock<std::shared_mutex> mutex(_inputEventMutex);
+	for (auto& task : renderTasks.TakePending()) {
+		try {
+			task();
+		} catch (const std::exception& error) {
+			logger::error("Render task failed: {}", error.what());
+		} catch (...) {
+			logger::error("Render task failed (unknown)");
+		}
+	}
+
+	const int requestedSidebarVisibility = pendingSidebarVisibility.exchange(-1, std::memory_order_relaxed);
+	if (requestedSidebarVisibility != -1)
+		GetSidebarState(EditorWindow::GetSingleton()->open).visible = requestedSidebarVisibility != 0;
+
+	// Apply any off-thread visibility requests (e.g. devbench) here on the render thread,
+	// mirroring the ToggleKey path, so SetVisible's ImGui access stays on the owning thread.
+	// Absolute open/close first, then toggle parity, so rapid sub-frame toggles aren't dropped.
+	{
+		const auto abs = pendingAbsolute.exchange(VisibilityRequest::None, std::memory_order_relaxed);
+		const unsigned int toggles = pendingToggleCount.exchange(0, std::memory_order_relaxed);
+		if (abs != VisibilityRequest::None || toggles != 0u) {
+			bool target = IsEnabled;
+			if (abs == VisibilityRequest::Open)
+				target = true;
+			else if (abs == VisibilityRequest::Close)
+				target = false;
+			if (toggles % 2u == 1u)
+				target = !target;
+			SetVisible(target);
+		}
+	}
+
+	// Apply any off-thread feature-menu selection request (see RequestFeatureMenu) here on
+	// the render thread, same reasoning as the visibility handoff above.
+	{
+		std::string requested;
+		{
+			std::lock_guard<std::mutex> lock(offThreadFeatureSelectionMutex);
+			requested.swap(offThreadFeatureSelection);
+		}
+		if (!requested.empty())
+			SelectFeatureMenu(requested);
+	}
+
+	{
+		std::string requested;
+		{
+			std::lock_guard<std::mutex> lock(offThreadTabMutex);
+			requested.swap(offThreadTab);
+		}
+		if (!requested.empty()) {
+			pendingTab = std::move(requested);
+			pendingTabFramesLeft = kPendingTabFrames;
+		}
+	}
+
+	std::vector<KeyEvent> queuedEvents;
+	{
+		std::unique_lock<std::shared_mutex> mutex(_inputEventMutex);
+		queuedEvents.swap(_keyEventQueue);
+	}
+
 	ImGuiIO& io = ImGui::GetIO();
-	for (auto& event : _keyEventQueue) {
+	// Split the queue into VR and non-VR events
+	std::vector<KeyEvent> vrEvents;
+	std::vector<KeyEvent> nonVREvents;
+	for (auto& event : queuedEvents) {
+		bool isVRController = ((event.device == RE::INPUT_DEVICE::kVivePrimary || event.device == RE::INPUT_DEVICE::kViveSecondary ||
+								event.device == RE::INPUT_DEVICE::kOculusPrimary || event.device == RE::INPUT_DEVICE::kOculusSecondary ||
+								event.device == RE::INPUT_DEVICE::kWMRPrimary || event.device == RE::INPUT_DEVICE::kWMRSecondary));
+
+		if (globals::features::vr.IsOpenVRCompatible() && isVRController) {
+			vrEvents.push_back(event);
+		} else {
+			nonVREvents.push_back(event);
+		}
+	}
+	// Process VR events
+	if (!vrEvents.empty()) {
+		// Helper-required: forward raw VR controller events to the helper,
+		// which owns wand pointing, combo matching, drag and overlay focus.
+		// Without the helper the events are dropped â€” VR menus are desktop-only
+		// (no built-in VR overlay fallback).
+		if (globals::features::vr.IsHelperRegistered()) {
+			for (const auto& event : vrEvents) {
+				globals::features::vr.FeedHelperEvent(
+					static_cast<uint32_t>(event.device),
+					event.keyCode,
+					event.IsPressed(),
+					event.thumbstickX,
+					event.thumbstickY);
+			}
+		}
+	}
+
+	// Per-frame VR input pump (runs every frame, not just when there are events):
+	// polls helper combos to open/close the menu, syncs helper focus to
+	// Menu::IsEnabled, and feeds the wand pointer + controller buttons into ImGui
+	// IO. Must run before ImGui::NewFrame (InitializeImGuiFrame), which it does â€”
+	// ProcessInputEventQueue is called first in OverlayRenderer::RenderOverlay.
+	globals::features::vr.UpdateHelper();
+
+	// Process non-VR events in Menu
+	for (auto& event : nonVREvents) {
 		if (event.eventType == RE::INPUT_EVENT_TYPE::kChar) {
 			if (!Util::Input::IsRejectedByNumericTextEntry(event.keyCode))
 				io.AddInputCharacter(event.keyCode);
@@ -1188,8 +1473,8 @@ void Menu::ProcessInputEventQueue()
 					ew->AdjustFlySpeed(event.keyCode == 8 ? 1.0f : -1.0f);
 				}
 			} else if (flying) {
-				// Right-click exits free-cam / play mode (alongside the CSEditorToggleKey combo).
-				if (event.keyCode == ImGuiMouseButton_Right && event.IsPressed())
+				// Free camera uses the right mouse button to descend.
+				if (ew->GetPreviewMode() == EditorWindow::PreviewMode::PlayMode && event.keyCode == ImGuiMouseButton_Right && event.IsPressed())
 					ew->ExitPreviewMode();
 			} else if (static_cast<int>(event.keyCode) < ImGuiMouseButton_COUNT) {
 				io.AddMouseButtonEvent(event.keyCode, event.IsPressed());
@@ -1206,105 +1491,35 @@ void Menu::ProcessInputEventQueue()
 
 			// Dispatch bound hotkey actions for `key`. Combo bindings (modifier + key)
 			// fire on key-down for responsiveness; single-key bindings fire on key-up.
-			bool effects11EditorToggled = false;
-			auto dispatchHotkeyActions = [this, key, &effects11EditorToggled](bool combosOnly) {
-				struct KeyAction
-				{
-					std::vector<InputCombo>& settingKey;
-					std::function<void()> action;
-				};
-				auto shaderCache = globals::shaderCache;
-				KeyAction keyActions[] = {
-					{ settings.ToggleKey, [this]() {
-						 if (!HomePageRenderer::ShouldShowFirstTimeSetup() && !EditorWindow::GetSingleton()->open) {
-							 if (open) {
-								 Close();
-							 } else {
-								 Open();
-								 ImGui::GetIO().ClearInputKeys();  // Prevent toggle key from remaining "held" in ImGui after open.
-							 }
-						 } else if (HomePageRenderer::ShouldShowFirstTimeSetup()) {
-							 HomePageRenderer::MarkFirstTimeSetupComplete();
-						 }
-					 } },
-					{ settings.SkipCompilationKey, [this, shaderCache]() { if (!ShouldSwallowInput() && shaderCache->IsCompiling()) shaderCache->SetBackgroundCompilation(true); } },
-					{ settings.EffectToggleKey, [shaderCache]() { shaderCache->SetEnabled(!shaderCache->IsEnabled()); } },
-					{ settings.ShaderBlockPrevKey, [this, shaderCache]() { if (settings.EnableShaderBlocking) shaderCache->IterateShaderBlock(); } },
-					{ settings.ShaderBlockNextKey, [this, shaderCache]() { if (settings.EnableShaderBlocking) shaderCache->IterateShaderBlock(false); } },
-					{ settings.OverlayToggleKey, []() { auto& overlay = globals::features::performanceOverlay; if (overlay.loaded) overlay.SetShowInOverlay(!overlay.IsOverlayVisible()); } },
-					{ settings.CSEditorToggleKey, []() {
-						 auto* ew = EditorWindow::GetSingleton();
-						 if (!ew)
-							 return;
-						 if (ew->GetPreviewMode() == EditorWindow::PreviewMode::FreeCamera) {
-							 // Flying → lock camera position for editing
-							 ew->ToggleFreeCameraLock();
-						 } else if (ew->IsInPreviewMode()) {
-							 // Locked or PlayMode → fully exit preview
-							 ew->ExitPreviewMode();
-						 } else {
-							 CSEditor::ToggleEditorWindow();
-						 }
-					 } },
-					{ settings.ScreenshotKey, []() {
-						 if (globals::features::screenshotFeature.loaded)
-							 globals::features::screenshotFeature.captureRequested = true;
-					 } },
-					{ settings.Effects11ToggleKey, []() {
-						 if (globals::features::effects11.loaded)
-							 globals::features::effects11.ToggleEnabled();
-					 } },
-					{ settings.Effects11EditorKey, [&effects11EditorToggled]() {
-						 if (!HomePageRenderer::ShouldShowFirstTimeSetup()) {
-							 Effects11Editor::GetSingleton().Toggle();
-							 effects11EditorToggled = true;
-						 }
-					 } },
-				};
+			bool hotkeyConsumedEscape = false;
+			auto dispatchHotkeyActions = [this, key, &hotkeyConsumedEscape](bool combosOnly) {
 				// RenderDoc's capture key is a single, unmodified key; only consider it on key-up.
 				if (!combosOnly && globals::features::renderDoc.HandleCaptureHotkey(key))
 					return true;
-				for (const auto& ka : keyActions) {
-					const bool isCombo = ka.settingKey.size() > 1;
-					if (isCombo == combosOnly && InputCombo::MatchesKeyboardCombo(ka.settingKey, key)) {
-						ka.action();
+				auto* editorWindow = EditorWindow::GetSingleton();
+				const bool editorPreview = editorWindow && editorWindow->IsInPreviewMode();
+				for (const auto& binding : HotkeyBindings()) {
+					const auto& combo = settings.*(editorPreview && binding.previewMember ? binding.previewMember : binding.member);
+					const bool isCombo = combo.size() > 1;
+					if (isCombo == combosOnly && InputCombo::MatchesKeyboardCombo(combo, key)) {
+						hotkeyConsumedEscape = RunHotkeyAction(binding) && binding.consumesEscape;
 						return true;
 					}
 				}
 				return false;
 			};
 
-			if (!event.IsPressed()) {
-				struct HotkeyAction
-				{
-					std::vector<InputCombo>* settingKey;
-					bool* settingFlag;
-					std::function<void(std::vector<InputCombo>)> action;
-				};
-				HotkeyAction hotkeyActions[] = {
-					{ &settings.ToggleKey, &settingToggleKey, [this](std::vector<InputCombo> keys) {
-						 settings.ToggleKey = keys;
-						 settingToggleKey = false;
-						 if (!settings.FirstTimeSetupCompleted)
-							 settings.CSEditorToggleKey = DeriveCSEditorKey(keys);
-					 } },
-					{ &settings.SkipCompilationKey, &settingSkipCompilationKey, [this](std::vector<InputCombo> keys) { settings.SkipCompilationKey = keys; settingSkipCompilationKey = false; } },
-					{ &settings.EffectToggleKey, &settingsEffectsToggle, [this](std::vector<InputCombo> keys) { settings.EffectToggleKey = keys; settingsEffectsToggle = false; } },
-					{ &settings.OverlayToggleKey, &settingOverlayToggleKey, [this](std::vector<InputCombo> keys) { settings.OverlayToggleKey = keys; settingOverlayToggleKey = false; } },
-					{ &settings.ShaderBlockPrevKey, &settingShaderBlockPrevKey, [this](std::vector<InputCombo> keys) { settings.ShaderBlockPrevKey = keys; settingShaderBlockPrevKey = false; } },
-					{ &settings.ShaderBlockNextKey, &settingShaderBlockNextKey, [this](std::vector<InputCombo> keys) { settings.ShaderBlockNextKey = keys; settingShaderBlockNextKey = false; } },
-					{ &settings.CSEditorToggleKey, &settingCSEditorToggleKey, [this](std::vector<InputCombo> keys) { settings.CSEditorToggleKey = keys; settingCSEditorToggleKey = false; } },
-					{ &settings.ScreenshotKey, &settingScreenshotKey, [this](std::vector<InputCombo> keys) { settings.ScreenshotKey = keys; settingScreenshotKey = false; } },
-					{ &settings.Effects11ToggleKey, &settingEffects11ToggleKey, [this](std::vector<InputCombo> keys) { settings.Effects11ToggleKey = keys; settingEffects11ToggleKey = false; } },
-					{ &settings.Effects11EditorKey, &settingEffects11EditorKey, [this](std::vector<InputCombo> keys) { settings.Effects11EditorKey = keys; settingEffects11EditorKey = false; } },
-				};
+			if (key == VK_ESCAPE && !wasCapturingHotkey && HomePageRenderer::ShouldShowFirstTimeSetup()) {
+				if (!event.IsPressed() && !settings.ToggleKey.empty())
+					HomePageRenderer::MarkFirstTimeSetupComplete();
+			} else if (!event.IsPressed()) {
 				bool handled = false;
-				for (auto& h : hotkeyActions) {
-					if (*(h.settingFlag)) {
+				for (const auto& binding : HotkeyBindings()) {
+					if (this->*binding.capturing) {
 						// During first-time setup, don't capture Enter or Escape as hotkeys;
 						// they cancel capture instead
 						if (HomePageRenderer::ShouldShowFirstTimeSetup() && (key == VK_RETURN || key == VK_ESCAPE)) {
-							*(h.settingFlag) = false;  // Cancel hotkey capture mode
+							this->*binding.capturing = false;  // Cancel hotkey capture mode
 							handled = true;
 							break;
 						}
@@ -1335,7 +1550,10 @@ void Menu::ProcessInputEventQueue()
 
 						combo.push_back(InputCombo::Keyboard(key));
 
-						h.action(combo);
+						if (binding.member == &Settings::ToggleKey && !settings.FirstTimeSetupCompleted)
+							settings.CSEditorToggleKey = DeriveCSEditorKey(combo);
+						settings.*binding.member = combo;
+						this->*binding.capturing = false;
 						globals::state->CheckCoreSettingsChanged();  // capture bypasses the ImGui edit flag the draw loop watches
 						handled = true;
 						break;
@@ -1351,23 +1569,28 @@ void Menu::ProcessInputEventQueue()
 
 				// Handle ESC key for menu and editor window
 				auto* editorWindow = EditorWindow::GetSingleton();
-				// An Escape-bound Effects11 editor hotkey already toggled the editor this release
-				if (key == VK_ESCAPE && !effects11EditorToggled) {
+				if (key == VK_ESCAPE && !hotkeyConsumedEscape) {
 					if (PresetsPageRenderer::CloseLightboxIfOpen()) {
 						// Screenshot lightbox takes priority over closing the menu.
 					} else if (editorWindow && editorWindow->IsInPreviewMode()) {
 						editorWindow->ExitPreviewMode();
 					} else if (editorWindow && editorWindow->open) {
 						// Both guards consume one-shot flags, so evaluate each unconditionally.
-						auto& hostedEffects11Editor = Effects11Editor::GetSingleton();
 						const bool editorHandlesEscape = editorWindow->ShouldHandleEscapeKey();
+#if defined(ENABLE_EFFECTS11)
+						auto& hostedEffects11Editor = Effects11Editor::GetSingleton();
 						const bool effects11Allows = !hostedEffects11Editor.IsOpen() || hostedEffects11Editor.ShouldHandleEscapeKey();
+#else
+						constexpr bool effects11Allows = true;
+#endif
 						if (editorHandlesEscape && effects11Allows)
-							editorWindow->open = false;
+							editorWindow->RequestClose();
+#if defined(ENABLE_EFFECTS11)
 					} else if (auto& effects11Editor = Effects11Editor::GetSingleton(); effects11Editor.IsOpen()) {
 						if (effects11Editor.ShouldHandleEscapeKey())
 							effects11Editor.Close();
-					} else if (open && (!editorWindow || !editorWindow->open)) {
+#endif
+					} else if (IsEnabled && (!editorWindow || !editorWindow->open)) {
 						if (!TakeConsumedEscape())
 							Close();
 					}
@@ -1381,17 +1604,9 @@ void Menu::ProcessInputEventQueue()
 			}
 
 			// Don't forward hotkey events to ImGui when input is captured (prevents e.g. End key scrolling the feature list)
-			// SkipCompilationKey (ESC) is excluded — ESC must reach ImGui for menu/dialog close.
-			const std::vector<InputCombo>* hotkeys[] = {
-				&settings.ToggleKey, &settings.EffectToggleKey,
-				&settings.OverlayToggleKey, &settings.ShaderBlockPrevKey, &settings.ShaderBlockNextKey,
-				&settings.CSEditorToggleKey,
-				&settings.ScreenshotKey,
-				&settings.Effects11ToggleKey,
-				&settings.Effects11EditorKey
-			};
-			bool isHotkey = ShouldSwallowInput() && std::any_of(std::begin(hotkeys), std::end(hotkeys),
-														[key](const auto* combo) { return InputCombo::MatchesKeyboardCombo(*combo, key); });
+			bool isHotkey = ShouldSwallowInput() && std::ranges::any_of(HotkeyBindings(), [this, key](const HotkeyBinding& binding) {
+				return binding.swallowInImGui && InputCombo::MatchesKeyboardCombo(settings.*binding.member, key);
+			});
 
 			// Always forward key-up events. Suppress key-down during active hotkeys and hotkey capture.
 			const bool isKeyDown = event.IsPressed();
@@ -1415,8 +1630,6 @@ void Menu::ProcessInputEventQueue()
 	const float wheelY = static_cast<float>(directInputWheelRaw) / static_cast<float>(WHEEL_DELTA);
 	if (wheelY != 0.0f)
 		io.AddMouseWheelEvent(0.0f, wheelY);
-
-	_keyEventQueue.clear();
 }
 
 void Menu::RecordDirectInputWheelDelta(std::int32_t delta)
@@ -1427,9 +1640,7 @@ void Menu::RecordDirectInputWheelDelta(std::int32_t delta)
 
 bool Menu::IsCapturingHotkeyInput() const
 {
-	return settingToggleKey || settingSkipCompilationKey || settingsEffectsToggle ||
-	       settingOverlayToggleKey || settingShaderBlockPrevKey || settingShaderBlockNextKey || settingCSEditorToggleKey || settingScreenshotKey || settingEffects11ToggleKey ||
-	       settingEffects11EditorKey;
+	return std::ranges::any_of(HotkeyBindings(), [this](const HotkeyBinding& binding) { return this->*binding.capturing; });
 }
 
 void Menu::addToEventQueue(KeyEvent e)
@@ -1469,19 +1680,43 @@ void Menu::ProcessInputEvents(RE::InputEvent* const* a_events)
 	}
 }
 
+bool Menu::SetVisible(bool a_visible)
+{
+	// Match the ToggleKey path: never open over first-time setup, and clear ImGui's
+	// held keys only on the closed->open transition so a programmatic open doesn't
+	// leave a phantom key down -- and a repeated open while already visible doesn't
+	// drop in-progress input.
+	if (a_visible && HomePageRenderer::ShouldShowFirstTimeSetup())
+		return IsEnabled;
+	if (!a_visible && PresetExportPanel::IsOpen())
+		PresetsPageRenderer::DismissPopups();
+	const bool wasEnabled = IsEnabled;
+	if (a_visible)
+		Open();
+	else
+		Close();
+	if (IsEnabled && !wasEnabled)
+		ImGui::GetIO().ClearInputKeys();
+	return IsEnabled;
+}
+
 void Menu::UpdateOpenFade(float deltaTime)
 {
+	const bool visible = IsEnabled || globals::features::vr.HelperRequestsRender();
 	if (settings.Theme.MenuFadeEnabled)
-		Util::StepFade(openFade, open, deltaTime);
+		Util::StepFade(openFade, visible, deltaTime);
 	else
-		openFade = open ? 1.0f : 0.0f;
+		openFade = visible ? 1.0f : 0.0f;
 }
 
 bool Menu::ShouldSwallowInput()
 {
+#if defined(ENABLE_EFFECTS11)
+	if (Effects11Editor::GetSingleton().IsOpen())
+		return true;
+#endif
 	auto editorWindow = EditorWindow::GetSingleton();
-	return open || HomePageRenderer::ShouldShowFirstTimeSetup() || (editorWindow && editorWindow->open) ||
-	       Effects11Editor::GetSingleton().IsOpen();
+	return IsEnabled || HomePageRenderer::ShouldShowFirstTimeSetup() || (editorWindow && editorWindow->open) || PresetExportPanel::IsOpen();
 }
 
 void Menu::SyncVanityCamera()
@@ -1495,7 +1730,7 @@ void Menu::SyncVanityCamera()
 
 	if (wantDisabled && !vanityCameraDisabled) {
 		savedVanityCameraDelay = setting->GetFloat();
-		setting->data.f = 10000.0f;
+		setting->data.f = Constants::VANITY_CAMERA_DELAY_SECONDS;
 		vanityCameraDisabled = true;
 		logger::info("Vanity camera disabled while CS UI is open (saved delay: {})", savedVanityCameraDelay);
 	} else if (!wantDisabled && vanityCameraDisabled) {
@@ -1524,38 +1759,43 @@ void Menu::RecordRecentFeature(const std::string& shortName)
 
 void Menu::Open()
 {
-	open = true;
+	IsEnabled = true;
 }
 
 void Menu::Close()
 {
-	if (!std::exchange(open, false))
+	if (!std::exchange(IsEnabled, false))
 		return;
 	globals::state->SaveCoreSettings(State::SELF_SAVING_SETTINGS);
 }
 
-void Menu::SelectFeatureMenu(const std::string& featureName)
+void Menu::SelectFeatureMenu(const std::string& featureName, const std::string& sectionAnchor)
 {
-	// Issues live in Home's Needs Attention card
-	if (featureName == MenuPageIds::kIssues) {
-		HomePageRenderer::FocusNeedsAttention();
+	if (featureName == "SceneManager" && EditorWindow::GetSingleton()->open) {
+		OpenSceneManager();
 		return;
 	}
-	pendingFeatureSelection = featureName;
+	if (featureName == MenuPageIds::kIssues || featureName == "FeatureIssues") {
+		pendingFeatureSelection = MenuPageIds::kHome;
+		HomePageRenderer::FocusNeedsAttention();
+	} else if (const auto section = SettingsPageRenderer::GetAliasSection(featureName)) {
+		settings.LastSettingsSection = std::string(*section);
+		pendingFeatureSelection = MenuPageIds::kSettings;
+	} else
+		pendingFeatureSelection = featureName;
+	pendingSectionAnchor = sectionAnchor;
 	logger::info("Queued navigation to {} feature menu", featureName);
 }
 
-/**
- * @brief Renders the standalone weather details window when enabled
- *
- * Delegates to the CSEditor feature for rendering the weather details window
- * that can remain open even when the main menu is closed. This provides a simple
- * coordination layer between the Menu system and the CSEditor feature.
- */
-void Menu::DrawWeatherDetailsWindow()
+void Menu::OpenFeaturePage(const std::string& featureName)
 {
-	auto& csEditor = globals::features::csEditor;
-	if (!csEditor.WeatherDetailsWindow.Enabled || !csEditor.loaded)
-		return;
-	csEditor.RenderWeatherDetailsWindow(&csEditor.WeatherDetailsWindow.Enabled, !globals::features::performanceOverlay.settings.ShowWeatherPicker);
+	EditorWindow::GetSingleton()->RequestClose([this, featureName] {
+		IsEnabled = true;
+		SelectFeatureMenu(featureName);
+	});
+}
+
+void Menu::OpenSceneManager()
+{
+	OpenFeaturePage("SceneManager");
 }

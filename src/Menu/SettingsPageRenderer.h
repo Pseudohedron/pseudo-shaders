@@ -55,6 +55,8 @@ public:
 
 	/** @brief ID of the first section, the fallback for unknown or missing IDs. */
 	static std::string_view GetFirstSection();
+	/** @brief Opens a searchable settings section. */
+	static void OpenSection(std::string_view id);
 
 	/**
 	 * @brief Section a legacy page ID opens now that General and Advanced are part of Settings.

@@ -1,6 +1,7 @@
 #include "VolumetricShadows.h"
 
 #include "Globals.h"
+#include "GpuPass.h"
 #include "I18n/I18n.h"
 #include "State.h"
 #include "Utils/D3D.h"
@@ -26,60 +27,36 @@ void VolumetricShadows::SetupResources()
 		Util::SetResourceName(linearSampler, "VolumetricShadows::LinearSampler");
 	}
 
-	// Compile compute shaders
-	std::vector<std::pair<const char*, const char*>> defines;
-	defines.push_back({ "DOWNSAMPLE_SHADOW_MIP0", nullptr });
-	downsampleShadowMip0CS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\VolumetricShadows\\DownsampleShadowCS.hlsl", defines, "cs_5_0"));
-	defines.clear();
-	defines.push_back({ "DOWNSAMPLE_SHADOW_MIP1", nullptr });
-	downsampleShadowMip1CS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\VolumetricShadows\\DownsampleShadowCS.hlsl", defines, "cs_5_0"));
+	CompileComputeShaders();
+}
 
-	defines.clear();
-	defines.push_back({ "BLUR_HORIZONTAL", nullptr });
-	blurShadowHorizontalCS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\VolumetricShadows\\BlurShadowCS.hlsl", defines, "cs_5_0"));
-	defines.clear();
-	defines.push_back({ "BLUR_VERTICAL", nullptr });
-	blurShadowVerticalCS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\VolumetricShadows\\BlurShadowCS.hlsl", defines, "cs_5_0"));
+void VolumetricShadows::CompileComputeShaders()
+{
+	downsampleShadowMip0CS.Get(L"Data\\Shaders\\VolumetricShadows\\DownsampleShadowCS.hlsl", { { "DOWNSAMPLE_SHADOW_MIP0", nullptr } }, "cs_5_0");
+	downsampleShadowMip1CS.Get(L"Data\\Shaders\\VolumetricShadows\\DownsampleShadowCS.hlsl", { { "DOWNSAMPLE_SHADOW_MIP1", nullptr } }, "cs_5_0");
+	blurShadowHorizontalCS.Get(L"Data\\Shaders\\VolumetricShadows\\BlurShadowCS.hlsl", { { "BLUR_HORIZONTAL", nullptr } }, "cs_5_0");
+	blurShadowVerticalCS.Get(L"Data\\Shaders\\VolumetricShadows\\BlurShadowCS.hlsl", { { "BLUR_VERTICAL", nullptr } }, "cs_5_0");
 }
 
 void VolumetricShadows::ClearShaderCache()
 {
-	if (downsampleShadowMip0CS) {
-		downsampleShadowMip0CS->Release();
-		downsampleShadowMip0CS = nullptr;
-	}
-	if (downsampleShadowMip1CS) {
-		downsampleShadowMip1CS->Release();
-		downsampleShadowMip1CS = nullptr;
-	}
-	if (blurShadowHorizontalCS) {
-		blurShadowHorizontalCS->Release();
-		blurShadowHorizontalCS = nullptr;
-	}
-	if (blurShadowVerticalCS) {
-		blurShadowVerticalCS->Release();
-		blurShadowVerticalCS = nullptr;
-	}
+	downsampleShadowMip0CS.Reset();
+	downsampleShadowMip1CS.Reset();
+	blurShadowHorizontalCS.Reset();
+	blurShadowVerticalCS.Reset();
 
-	std::vector<std::pair<const char*, const char*>> defines;
-	defines.push_back({ "DOWNSAMPLE_SHADOW_MIP0", nullptr });
-	downsampleShadowMip0CS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\VolumetricShadows\\DownsampleShadowCS.hlsl", defines, "cs_5_0"));
-	defines.clear();
-	defines.push_back({ "DOWNSAMPLE_SHADOW_MIP1", nullptr });
-	downsampleShadowMip1CS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\VolumetricShadows\\DownsampleShadowCS.hlsl", defines, "cs_5_0"));
+	CompileComputeShaders();
+}
 
-	defines.clear();
-	defines.push_back({ "BLUR_HORIZONTAL", nullptr });
-	blurShadowHorizontalCS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\VolumetricShadows\\BlurShadowCS.hlsl", defines, "cs_5_0"));
-	defines.clear();
-	defines.push_back({ "BLUR_VERTICAL", nullptr });
-	blurShadowVerticalCS = static_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\VolumetricShadows\\BlurShadowCS.hlsl", defines, "cs_5_0"));
+void VolumetricShadows::EarlyPrepass()
+{
+	CopyShadowLightData();
 }
 
 void VolumetricShadows::CopyShadowLightData()
 {
 	ZoneScoped;
-	TracyD3D11Zone(globals::state->tracyCtx, "VolumetricShadows::CopyShadowLightData");
+	CS_GPU_PASS("VolumetricShadows::CopyShadowLightData");
 
 	auto context = globals::d3d::context;
 
@@ -89,7 +66,14 @@ void VolumetricShadows::CopyShadowLightData()
 			return;
 		}
 
-		context->PSGetShaderResources(4, 1, &shadowView);
+		auto* shadowView = globals::game::renderer->GetDepthStencilData()
+		                       .depthStencils[RE::RENDER_TARGET_DEPTHSTENCIL::kSHADOWMAPS_ESRAM]
+		                       .depthSRV;
+
+		// Set once all four downsample/blur passes below actually dispatch --
+		// gates whether shadowCopySRV (this pass's output) or the unfiltered
+		// shadowView is published, so a skipped pass can't publish stale data.
+		bool shadowCopyUpdated = false;
 
 		// Downsample shadow texture array to fixed 512x512 (mip1: 256x256)
 		if (shadowView) {
@@ -172,163 +156,197 @@ void VolumetricShadows::CopyShadowLightData()
 
 			// Get input dimensions for dispatch sizing
 			ID3D11Resource* shadowResource = nullptr;
-			shadowView->GetResource(&shadowResource);
+			shadowView->GetResource(Util::AsW32(&shadowResource));
 
 			if (shadowResource) {
 				ID3D11Texture2D* shadowTexture = nullptr;
 				shadowResource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&shadowTexture));
 
-				if (shadowTexture && !(downsampleShadowMip0CS && downsampleShadowMip1CS && blurShadowHorizontalCS && blurShadowVerticalCS)) {
+				auto* downsampleMip0 = downsampleShadowMip0CS.Get(L"Data\\Shaders\\VolumetricShadows\\DownsampleShadowCS.hlsl", { { "DOWNSAMPLE_SHADOW_MIP0", nullptr } }, "cs_5_0");
+				auto* downsampleMip1 = downsampleShadowMip1CS.Get(L"Data\\Shaders\\VolumetricShadows\\DownsampleShadowCS.hlsl", { { "DOWNSAMPLE_SHADOW_MIP1", nullptr } }, "cs_5_0");
+				auto* blurHorizontal = blurShadowHorizontalCS.Get(L"Data\\Shaders\\VolumetricShadows\\BlurShadowCS.hlsl", { { "BLUR_HORIZONTAL", nullptr } }, "cs_5_0");
+				auto* blurVertical = blurShadowVerticalCS.Get(L"Data\\Shaders\\VolumetricShadows\\BlurShadowCS.hlsl", { { "BLUR_VERTICAL", nullptr } }, "cs_5_0");
+
+				if (shadowTexture && !(downsampleMip0 && downsampleMip1 && blurHorizontal && blurVertical)) {
 					const float lit[4] = { 1.0f, 1.0f, 0.0f, 0.0f };
 					context->ClearUnorderedAccessViewFloat(shadowCopyMip0UAV, lit);
 					context->ClearUnorderedAccessViewFloat(shadowCopyMip1UAV, lit);
-					shadowTexture->Release();
-					shadowTexture = nullptr;
+					shadowCopyUpdated = true;
 				}
 
 				if (shadowTexture) {
-					D3D11_TEXTURE2D_DESC srcDesc;
-					shadowTexture->GetDesc(&srcDesc);
+					if (downsampleMip0 && downsampleMip1 && blurHorizontal && blurVertical) {
+						D3D11_TEXTURE2D_DESC srcDesc;
+						shadowTexture->GetDesc(&srcDesc);
 
-					// Dispatch downsample compute shader
-					auto renderer = globals::game::renderer;
-					auto& esramDepthStencil = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kVOLUMETRIC_LIGHTING_SHADOWMAPS_ESRAM];
+						// Dispatch downsample compute shader
+						auto renderer = globals::game::renderer;
+						auto& esramDepthStencil = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kVOLUMETRIC_LIGHTING_SHADOWMAPS_ESRAM];
 
-					ID3D11ShaderResourceView* csSrvs[2]{ shadowView, REX::W32::AsReal(esramDepthStencil.depthSRV) };
-					context->CSSetShaderResources(0, 2, csSrvs);
+						ID3D11ShaderResourceView* csSrvs[2]{ Util::AsReal(shadowView), Util::AsReal(esramDepthStencil.depthSRV) };
+						context->CSSetShaderResources(0, 2, csSrvs);
 
-					context->CSSetSamplers(0, 1, &linearSampler);
+						context->CSSetSamplers(0, 1, &linearSampler);
 
-					// A group spans 16 source texels; a 32x reduction gathers twice per thread.
-					auto dispatchSize = [&](uint32_t outputSize) {
-						return srcDesc.Width / 16 / std::max(srcDesc.Width / outputSize / 16, 1u);
-					};
-					auto mip0Groups = dispatchSize(SHADOW_COPY_SIZE);
-					auto mip1Groups = dispatchSize(SHADOW_COPY_SIZE / 2);
+						// A group spans 16 source texels; a 32x reduction gathers twice per thread.
+						auto dispatchSize = [&](uint32_t outputSize) {
+							return srcDesc.Width / 16 / std::max(srcDesc.Width / outputSize / 16, 1u);
+						};
+						auto mip0Groups = dispatchSize(SHADOW_COPY_SIZE);
+						auto mip1Groups = dispatchSize(SHADOW_COPY_SIZE / 2);
 
-					// Mip 0 (cascade 1)
-					ID3D11UnorderedAccessView* csUavs[1]{ shadowCopyMip0UAV };
-					context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
-					context->CSSetShader(downsampleShadowMip0CS, nullptr, 0);
-					globals::profiler->BeginPass("VolumetricShadows::DownsampleMip0");
-					context->Dispatch(mip0Groups, mip0Groups, 1);
-					globals::profiler->EndPass();
-
-					// Mip 1 (cascade 0)
-					csUavs[0] = shadowCopyMip1UAV;
-					context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
-					context->CSSetShader(downsampleShadowMip1CS, nullptr, 0);
-					globals::profiler->BeginPass("VolumetricShadows::DownsampleMip1");
-					context->Dispatch(mip1Groups, mip1Groups, 1);
-					globals::profiler->EndPass();
-
-					// Unbind SRVs before blur passes
-					csSrvs[0] = nullptr;
-					csSrvs[1] = nullptr;
-					context->CSSetShaderResources(0, 2, csSrvs);
-					csUavs[0] = nullptr;
-					context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
-
-					constexpr uint32_t mip0Size = SHADOW_COPY_SIZE;
-					constexpr uint32_t mip1Size = SHADOW_COPY_SIZE / 2;
-
-					// 11x11 separable blur for Mip 0
-					{
-						const uint32_t GROUP_SIZE = 128;
-
-						// Horizontal pass: shadowCopy mip0 -> shadowBlurTemp mip0
-						ID3D11ShaderResourceView* blurSrvs[1]{ shadowCopyMip0SRV };
-						context->CSSetShaderResources(0, 1, blurSrvs);
-						csUavs[0] = shadowBlurTempMip0UAV;
+						// Mip 0 (cascade 1)
+						ID3D11UnorderedAccessView* csUavs[1]{ shadowCopyMip0UAV };
 						context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
-						context->CSSetShader(blurShadowHorizontalCS, nullptr, 0);
-						globals::profiler->BeginPass("VolumetricShadows::BlurHMip0");
-						context->Dispatch((mip0Size + GROUP_SIZE - 1) / GROUP_SIZE, mip0Size, 1);
-						globals::profiler->EndPass();
+						context->CSSetShader(downsampleMip0, nullptr, 0);
+						{
+							CS_GPU_PASS("VolumetricShadows::DownsampleMip0");
+							context->Dispatch(mip0Groups, mip0Groups, 1);
+						}
 
-						// Unbind for next pass
-						blurSrvs[0] = nullptr;
-						context->CSSetShaderResources(0, 1, blurSrvs);
-						csUavs[0] = nullptr;
-						context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
-
-						// Vertical pass: shadowBlurTemp mip0 -> shadowCopy mip0
-						blurSrvs[0] = shadowBlurTempMip0SRV;
-						context->CSSetShaderResources(0, 1, blurSrvs);
-						csUavs[0] = shadowCopyMip0UAV;
-						context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
-						context->CSSetShader(blurShadowVerticalCS, nullptr, 0);
-						globals::profiler->BeginPass("VolumetricShadows::BlurVMip0");
-						context->Dispatch(mip0Size, (mip0Size + GROUP_SIZE - 1) / GROUP_SIZE, 1);
-						globals::profiler->EndPass();
-
-						// Unbind
-						blurSrvs[0] = nullptr;
-						context->CSSetShaderResources(0, 1, blurSrvs);
-						csUavs[0] = nullptr;
-						context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
-					}
-
-					// 11x11 separable blur for Mip 1
-					{
-						const uint32_t GROUP_SIZE = 128;
-
-						// Horizontal pass: shadowCopy mip1 -> shadowBlurTemp mip1
-						ID3D11ShaderResourceView* blurSrvs[1]{ shadowCopyMip1SRV };
-						context->CSSetShaderResources(0, 1, blurSrvs);
-						csUavs[0] = shadowBlurTempMip1UAV;
-						context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
-						context->CSSetShader(blurShadowHorizontalCS, nullptr, 0);
-						globals::profiler->BeginPass("VolumetricShadows::BlurHMip1");
-						context->Dispatch((mip1Size + GROUP_SIZE - 1) / GROUP_SIZE, mip1Size, 1);
-						globals::profiler->EndPass();
-
-						// Unbind for next pass
-						blurSrvs[0] = nullptr;
-						context->CSSetShaderResources(0, 1, blurSrvs);
-						csUavs[0] = nullptr;
-						context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
-
-						// Vertical pass: shadowBlurTemp mip1 -> shadowCopy mip1
-						blurSrvs[0] = shadowBlurTempMip1SRV;
-						context->CSSetShaderResources(0, 1, blurSrvs);
+						// Mip 1 (cascade 0)
 						csUavs[0] = shadowCopyMip1UAV;
 						context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
-						context->CSSetShader(blurShadowVerticalCS, nullptr, 0);
-						globals::profiler->BeginPass("VolumetricShadows::BlurVMip1");
-						context->Dispatch(mip1Size, (mip1Size + GROUP_SIZE - 1) / GROUP_SIZE, 1);
-						globals::profiler->EndPass();
+						context->CSSetShader(downsampleMip1, nullptr, 0);
+						{
+							CS_GPU_PASS("VolumetricShadows::DownsampleMip1");
+							context->Dispatch(mip1Groups, mip1Groups, 1);
+						}
 
-						// Unbind
-						blurSrvs[0] = nullptr;
-						context->CSSetShaderResources(0, 1, blurSrvs);
+						// Unbind SRVs before blur passes
+						csSrvs[0] = nullptr;
+						csSrvs[1] = nullptr;
+						context->CSSetShaderResources(0, 2, csSrvs);
 						csUavs[0] = nullptr;
 						context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
+
+						constexpr uint32_t mip0Size = SHADOW_COPY_SIZE;
+						constexpr uint32_t mip1Size = SHADOW_COPY_SIZE / 2;
+
+						// 11x11 separable blur for Mip 0
+						{
+							const uint32_t GROUP_SIZE = 128;
+
+							// Horizontal pass: shadowCopy mip0 -> shadowBlurTemp mip0
+							ID3D11ShaderResourceView* blurSrvs[1]{ shadowCopyMip0SRV };
+							context->CSSetShaderResources(0, 1, blurSrvs);
+							csUavs[0] = shadowBlurTempMip0UAV;
+							context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
+							context->CSSetShader(blurHorizontal, nullptr, 0);
+							{
+								CS_GPU_PASS("VolumetricShadows::BlurHMip0");
+								context->Dispatch((mip0Size + GROUP_SIZE - 1) / GROUP_SIZE, mip0Size, 1);
+							}
+
+							// Unbind for next pass
+							blurSrvs[0] = nullptr;
+							context->CSSetShaderResources(0, 1, blurSrvs);
+							csUavs[0] = nullptr;
+							context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
+
+							// Vertical pass: shadowBlurTemp mip0 -> shadowCopy mip0
+							blurSrvs[0] = shadowBlurTempMip0SRV;
+							context->CSSetShaderResources(0, 1, blurSrvs);
+							csUavs[0] = shadowCopyMip0UAV;
+							context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
+							context->CSSetShader(blurVertical, nullptr, 0);
+							{
+								CS_GPU_PASS("VolumetricShadows::BlurVMip0");
+								context->Dispatch(mip0Size, (mip0Size + GROUP_SIZE - 1) / GROUP_SIZE, 1);
+							}
+
+							// Unbind
+							blurSrvs[0] = nullptr;
+							context->CSSetShaderResources(0, 1, blurSrvs);
+							csUavs[0] = nullptr;
+							context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
+						}
+
+						// 11x11 separable blur for Mip 1
+						{
+							const uint32_t GROUP_SIZE = 128;
+
+							// Horizontal pass: shadowCopy mip1 -> shadowBlurTemp mip1
+							ID3D11ShaderResourceView* blurSrvs[1]{ shadowCopyMip1SRV };
+							context->CSSetShaderResources(0, 1, blurSrvs);
+							csUavs[0] = shadowBlurTempMip1UAV;
+							context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
+							context->CSSetShader(blurHorizontal, nullptr, 0);
+							{
+								CS_GPU_PASS("VolumetricShadows::BlurHMip1");
+								context->Dispatch((mip1Size + GROUP_SIZE - 1) / GROUP_SIZE, mip1Size, 1);
+							}
+
+							// Unbind for next pass
+							blurSrvs[0] = nullptr;
+							context->CSSetShaderResources(0, 1, blurSrvs);
+							csUavs[0] = nullptr;
+							context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
+
+							// Vertical pass: shadowBlurTemp mip1 -> shadowCopy mip1
+							blurSrvs[0] = shadowBlurTempMip1SRV;
+							context->CSSetShaderResources(0, 1, blurSrvs);
+							csUavs[0] = shadowCopyMip1UAV;
+							context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
+							context->CSSetShader(blurVertical, nullptr, 0);
+							{
+								CS_GPU_PASS("VolumetricShadows::BlurVMip1");
+								context->Dispatch(mip1Size, (mip1Size + GROUP_SIZE - 1) / GROUP_SIZE, 1);
+							}
+
+							// Unbind
+							blurSrvs[0] = nullptr;
+							context->CSSetShaderResources(0, 1, blurSrvs);
+							csUavs[0] = nullptr;
+							context->CSSetUnorderedAccessViews(0, 1, csUavs, nullptr);
+						}
+
+						// Cleanup CS state
+						ID3D11SamplerState* nullSampler = nullptr;
+						context->CSSetSamplers(0, 1, &nullSampler);
+						context->CSSetShader(nullptr, nullptr, 0);
+
+						shadowCopyUpdated = true;
 					}
-
-					// Cleanup CS state
-					ID3D11SamplerState* nullSampler = nullptr;
-					context->CSSetSamplers(0, 1, &nullSampler);
-					context->CSSetShader(nullptr, nullptr, 0);
-
 					shadowTexture->Release();
 				}
 				shadowResource->Release();
 			}
 		}
 
-		auto* srv = shadowView ? (shadowCopySRV ? shadowCopySRV : shadowView) : nullptr;
+		auto* srv = shadowView ? (shadowCopyUpdated && shadowCopySRV ? shadowCopySRV : Util::AsReal(shadowView)) : nullptr;
 		SetSharedShadowMapSRV(context, srv);
-
-		if (shadowView)
-			shadowView->Release();
-		shadowView = nullptr;
 	}
+}
+
+namespace
+{
+	// Per-draw callers rebind at most once per frame per SRV: slot 18 is only written through
+	// SetSharedShadowMapSRV, so a repeat bind in the same frame is redundant.
+	ID3D11ShaderResourceView* boundSharedShadowSRV = nullptr;
+	uint32_t boundSharedShadowFrame = UINT32_MAX;
+	uint32_t directionalShadowsFrame = UINT32_MAX;
+	bool directionalShadowsLatched = false;
 }
 
 void VolumetricShadows::SetSharedShadowMapSRV(ID3D11DeviceContext* a_context, ID3D11ShaderResourceView* a_srv)
 {
 	a_context->PSSetShaderResources(kSharedShadowMapShaderSlot, 1, &a_srv);
+	boundSharedShadowSRV = a_srv;
+	boundSharedShadowFrame = globals::state->frameCountAtomic.load(std::memory_order_relaxed);
+}
+
+void VolumetricShadows::SetShaderResources(ID3D11DeviceContext* a_context)
+{
+	const auto frame = globals::state->frameCountAtomic.load(std::memory_order_relaxed);
+	if (directionalShadowsFrame != frame) {
+		directionalShadowsLatched = globals::state->HasDirectionalShadows();
+		directionalShadowsFrame = frame;
+	}
+	ID3D11ShaderResourceView* srv = directionalShadowsLatched ? shadowCopySRV : nullptr;
+	if (srv == boundSharedShadowSRV && frame == boundSharedShadowFrame)
+		return;
+	SetSharedShadowMapSRV(a_context, srv);
 }
 
 void VolumetricShadows::DrawDebugSection()
@@ -389,7 +407,7 @@ struct CreateDepthStencil_VolumetricLighting
 
 void VolumetricShadows::PostPostLoad()
 {
-	stl::write_thunk_call<CreateDepthStencil_VolumetricLighting>(REL::RelocationID(100458, 107175).address() + REL::Relocate(0x9DC, 0x9DC));
+	stl::write_thunk_call<CreateDepthStencil_VolumetricLighting>(REL::RelocationID(100458, 107175).address() + REL::Relocate(0x9DC, 0x9DC, 0xC60));
 }
 
 bool VolumetricShadows::HasShaderDefine(RE::BSShader::Type)

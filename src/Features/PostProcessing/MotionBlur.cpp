@@ -1,10 +1,11 @@
 #include "MotionBlur.h"
 
-#include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
 #include "Features/PostProcessing.h"
 #include "Features/Upscaling.h"
+#include "GpuPass.h"
 #include "ShaderCache.h"
 #include "Util.h"
+#include "Utils/SettingsControl.h"
 
 #include <cstdio>
 
@@ -16,6 +17,12 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	VelocityScale,
 	SampleCount,
 	ScalePreset)
+
+bool MotionBlur::DrawBeforeUpscaling() const
+{
+	// Motion vectors stay at render resolution when the pipeline processes a larger provided scene.
+	return owner && owner->ProcessesProvidedInput();
+}
 
 void MotionBlur::SetupResources()
 {
@@ -32,10 +39,12 @@ void MotionBlur::SetupResources()
 		.MaxLOD = D3D11_FLOAT32_MAX
 	};
 
-	device->CreateSamplerState(&samplerDesc, linearSampler.put());
+	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, linearSampler.put()));
+	Util::SetResourceName(linearSampler.get(), "Post Processing Motion Blur Linear Sampler");
 
 	samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-	device->CreateSamplerState(&samplerDesc, pointSampler.put());
+	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, pointSampler.put()));
+	Util::SetResourceName(pointSampler.get(), "Post Processing Motion Blur Point Sampler");
 
 	// Compile shaders
 	CompileComputeShaders();
@@ -53,16 +62,16 @@ void MotionBlur::SetupResources()
 	// Create the actual D3D constant buffers
 	try {
 		// Create constant buffers using the ConstantBuffer helper class
-		blurConstantBufferObj = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<MotionBlurConstantBuffer>());
-		reductionPassConstantBufferObj = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<ReductionPassConstantBuffer>());
+		blurConstantBufferObj = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<MotionBlurConstantBuffer>(), "Post Processing Motion Blur CB");
+		reductionPassConstantBufferObj = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<ReductionPassConstantBuffer>(), "Post Processing Motion Blur Reduction CB");
 
 		// Initial update
 		blurConstantBufferObj->Update(motionBlurCB);
 		reductionPassConstantBufferObj->Update(reductionPassCB);
 
 		// Cache the initial values
-		lastMotionBlurCB = motionBlurCB;
-		lastReductionPassCB = reductionPassCB;
+		lastMotionBlurCB.Record(motionBlurCB);
+		lastReductionPassCB.Record(reductionPassCB);
 	} catch (const std::exception& e) {
 		logger::error("Motion blur error initializing constant buffers: {}", e.what());
 	}
@@ -73,10 +82,10 @@ void MotionBlur::SetupResources()
 void MotionBlur::CompileComputeShaders()
 {
 	const std::vector<ComputeShaderCompileInfo> shaderInfos = {
-		{ &horizontalPassShader, "motionblur_horizontalpass.cs.hlsl" },
-		{ &verticalPassShader, "motionblur_verticalpass.cs.hlsl" },
-		{ &neighborMaxPassShader, "motionblur_neighborpass.cs.hlsl" },
-		{ &blurPassShader, "motionblur_blurpass.cs.hlsl" },
+		{ &horizontalPassShader, "motionblur_horizontalpass.cs.hlsl", {} },
+		{ &verticalPassShader, "motionblur_verticalpass.cs.hlsl", {} },
+		{ &neighborMaxPassShader, "motionblur_neighborpass.cs.hlsl", {} },
+		{ &blurPassShader, "motionblur_blurpass.cs.hlsl", {} },
 	};
 
 	CompileComputeShadersAsync(L"Data\\Shaders\\PostProcessing\\MotionBlur", shaderInfos);
@@ -87,20 +96,10 @@ void MotionBlur::ClearShaderCache()
 	BumpShaderGeneration();
 	{
 		std::lock_guard lock(shaderMutex);
-		// Release resources
-		horizontalPassShader = nullptr;
-		verticalPassShader = nullptr;
-		neighborMaxPassShader = nullptr;
-		blurPassShader = nullptr;
+		Util::ClearShaders<ID3D11ComputeShader>({ horizontalPassShader, verticalPassShader, neighborMaxPassShader, blurPassShader });
 	}
 
-	horizontalPassTexture = nullptr;
-	verticalPassTexture = nullptr;
-	neighborMaxTexture = nullptr;
-	blurOutputTexture = nullptr;
-
-	lastWidth = lastHeight = 0;
-
+	globals::shaderCache->ClearStandaloneComputeCache(L"PostProcessing/MotionBlur");
 	CompileComputeShaders();
 }
 
@@ -152,13 +151,7 @@ void MotionBlur::DrawSettings()
 	if (cam)
 		DrawCameraControlledNote(T("feature.post_processing.motion_blur.controlled_by_shutter", "Motion length follows Cinematic Camera's shutter angle."));
 	ImGui::BeginDisabled(cam != nullptr);
-
-	{
-		int preset = static_cast<int>(settings.ScalePreset);
-		const SceneWidgetInterceptor::ProxyScope proxy(&settings.ScalePreset, 1.0f);
-		if (ImGui::Combo(T("feature.post_processing.motion_blur.motion_length", "Motion Length"), &preset, presets, IM_ARRAYSIZE(presets)) && !SceneWidgetInterceptor::IsArmed())
-			settings.ScalePreset = static_cast<MotionScale>(preset);
-	}
+	Util::Combo(T("feature.post_processing.motion_blur.motion_length", "Motion Length"), &settings.ScalePreset, presets);
 
 	ImGui::EndDisabled();
 	if (cam) {
@@ -230,11 +223,10 @@ void MotionBlur::Draw(TextureInfo& inout_tex)
 		UpdateConstantBuffers();
 
 		// Execute passes
-		globals::profiler->BeginPass("PostProcessing::MotionBlur");
+		CS_GPU_PASS("PostProcessing::MotionBlur");
 		ExecuteVerticalPass();
 		ExecuteNeighborMaxPass();
 		ExecuteBlurPass(inout_tex);
-		globals::profiler->EndPass();
 	} catch (const std::exception& e) {
 		logger::error("Motion blur error: {}", e.what());
 	} catch (...) {
@@ -315,15 +307,15 @@ bool MotionBlur::CheckAndResizeResources(const TextureInfo& inout_tex)
 				.Texture2D = { .MipSlice = 0 }
 			};
 
-			horizontalPassTexture = eastl::make_unique<Texture2D>(horizontalDesc);
+			horizontalPassTexture = eastl::make_unique<Texture2D>(horizontalDesc, "Post Processing Motion Blur Horizontal Pass");
 			horizontalPassTexture->CreateSRV(gridSrvDesc);
 			horizontalPassTexture->CreateUAV(gridUavDesc);
 
-			verticalPassTexture = eastl::make_unique<Texture2D>(gridDesc);
+			verticalPassTexture = eastl::make_unique<Texture2D>(gridDesc, "Post Processing Motion Blur Vertical Pass");
 			verticalPassTexture->CreateSRV(gridSrvDesc);
 			verticalPassTexture->CreateUAV(gridUavDesc);
 
-			neighborMaxTexture = eastl::make_unique<Texture2D>(gridDesc);
+			neighborMaxTexture = eastl::make_unique<Texture2D>(gridDesc, "Post Processing Motion Blur Neighbor Maximum");
 			neighborMaxTexture->CreateSRV(gridSrvDesc);
 			neighborMaxTexture->CreateUAV(gridUavDesc);
 
@@ -344,7 +336,7 @@ bool MotionBlur::CheckAndResizeResources(const TextureInfo& inout_tex)
 				.Texture2D = { .MipSlice = 0 }
 			};
 
-			blurOutputTexture = eastl::make_unique<Texture2D>(blurDesc);
+			blurOutputTexture = eastl::make_unique<Texture2D>(blurDesc, "Post Processing Motion Blur Output");
 			blurOutputTexture->CreateSRV(blurSrvDesc);
 			blurOutputTexture->CreateUAV(blurUavDesc);
 		} catch (const std::exception& e) {
@@ -383,10 +375,10 @@ bool MotionBlur::UpdateConstantBuffers()
 
 	bool updated = false;
 
+	// Get actual velocity scale value from preset
 	float velocityScale = GetScaleValueFromPreset(settings.ScalePreset);
-	if (const auto* cam = owner ? owner->GetActivePhysicalCameraState() : nullptr) {
+	if (const auto* cam = owner ? owner->GetActivePhysicalCameraState() : nullptr)
 		velocityScale = std::clamp(CinematicCamera::kMotionBlurReferenceScale * cam->ShutterAngleDeg / 180.0f, 10.0f, 800.0f);
-	}
 	float2 velocityTextureScale = { 1.0f, 1.0f };
 	float2 targetResolution = { static_cast<float>(lastWidth), static_cast<float>(lastHeight) };
 
@@ -408,10 +400,10 @@ bool MotionBlur::UpdateConstantBuffers()
 	};
 
 	// Update blur constant buffer if needed
-	if (memcmp(&motionBlurCB, &lastMotionBlurCB, sizeof(MotionBlurConstantBuffer)) != 0) {
+	if (lastMotionBlurCB.Differs(motionBlurCB)) {
 		try {
 			blurConstantBufferObj->Update(motionBlurCB);
-			lastMotionBlurCB = motionBlurCB;
+			lastMotionBlurCB.Record(motionBlurCB);
 			updated = true;
 		} catch (const std::exception& e) {
 			logger::error("Motion blur error updating blur constant buffer: {}", e.what());
@@ -420,10 +412,10 @@ bool MotionBlur::UpdateConstantBuffers()
 	}
 
 	// Update reduction pass constant buffer if needed
-	if (memcmp(&reductionPassCB, &lastReductionPassCB, sizeof(ReductionPassConstantBuffer)) != 0) {
+	if (lastReductionPassCB.Differs(reductionPassCB)) {
 		try {
 			reductionPassConstantBufferObj->Update(reductionPassCB);
-			lastReductionPassCB = reductionPassCB;
+			lastReductionPassCB.Record(reductionPassCB);
 			updated = true;
 		} catch (const std::exception& e) {
 			logger::error("Motion blur error updating reduction constant buffer: {}", e.what());
@@ -497,7 +489,7 @@ void MotionBlur::ExecuteHorizontalPass()
 	if (!motionVectorTex.texture || !motionVectorTex.SRV || !horizontalPassTexture || !horizontalPassTexture->uav)
 		return;
 
-	ID3D11ShaderResourceView* velocitySRV = REX::W32::AsReal(motionVectorTex.SRV);
+	ID3D11ShaderResourceView* velocitySRV = Util::AsReal(motionVectorTex.SRV);
 
 	// Setup horizontal pass
 	ID3D11Buffer* reductionCB = reductionPassConstantBufferObj->CB();
@@ -541,12 +533,12 @@ void MotionBlur::ExecuteBlurPass(TextureInfo& inout_tex)
 
 	// Get engine resources
 	auto& motionVectorTex = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR];
-	auto* depthSRV = REX::W32::AsReal(renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].depthSRV);
+	auto* depthSRV = Util::AsReal(renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].depthSRV);
 
 	if (!motionVectorTex.SRV || !depthSRV || !neighborMaxTexture || !neighborMaxTexture->srv || !blurOutputTexture || !blurOutputTexture->uav)
 		return;
 
-	ID3D11ShaderResourceView* velocitySRV = REX::W32::AsReal(motionVectorTex.SRV);
+	ID3D11ShaderResourceView* velocitySRV = Util::AsReal(motionVectorTex.SRV);
 
 	// Set samplers
 	if (!linearSampler || !pointSampler)

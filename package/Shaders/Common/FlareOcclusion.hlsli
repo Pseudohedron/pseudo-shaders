@@ -6,19 +6,17 @@
 namespace FlareOcclusion
 {
 	static const uint SampleCount = 16;
-	static const float SampleRadius = 0.02;  // UV, matches the vanilla lens flare visibility kernel
+	static const float SampleRadius = 0.02;
 
-	/** @brief Screen UV offset of occlusion tap @p index around a light's projected position. */
 	float2 GetSampleOffset(uint index)
 	{
 		return Random::PoissonSampleOffsets16[index] * SampleRadius;
 	}
 
-	/** @brief Maps the unoccluded tap count to visibility, so a few taps seeing sky through ridges barely leak. */
-	float GetVisibility(uint visibleSamples)
+	float GetVisibility(float visibleSamples)
 	{
-		return smoothstep(0.0, 1.0, visibleSamples / (float)SampleCount);
+		return smoothstep(0.0, 1.0, visibleSamples / SampleCount);
 	}
 }
 
-#endif  // __FLARE_OCCLUSION_DEPENDENCY_HLSL__
+#endif

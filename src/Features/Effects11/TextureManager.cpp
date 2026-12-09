@@ -1,10 +1,10 @@
 #include "TextureManager.h"
-
-#include <d3dcompiler.h>
-
 #include "EffectManager.h"
+#include "GpuPass.h"
+
 #include "Globals.h"
 #include "State.h"
+#include "Utils/D3D.h"
 
 namespace
 {
@@ -66,8 +66,8 @@ TextureManager::Texture* TextureManager::GetCommonTexture(const std::string& nam
 	for (const auto& spec : CommonTextureSpecs) {
 		if (spec.name != name)
 			continue;
-		const uint32_t width = spec.size ? spec.size : globals::game::graphicsState->screenWidth;
-		const uint32_t height = spec.size ? spec.size : globals::game::graphicsState->screenHeight;
+		const uint32_t width = spec.size ? spec.size : (currentWidth ? currentWidth : static_cast<uint32_t>(globals::state->screenSize.x));
+		const uint32_t height = spec.size ? spec.size : (currentHeight ? currentHeight : static_cast<uint32_t>(globals::state->screenSize.y));
 		return &commonTextureCache.emplace(name, CreateTexture(width, height, spec.format, "TextureManager::" + name)).first->second;
 	}
 	return nullptr;
@@ -80,6 +80,27 @@ void TextureManager::SwapTextures(const std::string& name1, const std::string& n
 	if (it1 != commonTextureCache.end() && it2 != commonTextureCache.end()) {
 		std::swap(it1->second, it2->second);
 	}
+}
+
+// Recreates only the canvas-sized textures, leaving fixed-size ones (bloom mip chain,
+// 1x1 adaptation) untouched.
+void TextureManager::CreateResizableTextures(uint32_t width, uint32_t height)
+{
+	for (const auto& spec : CommonTextureSpecs) {
+		if (spec.size == 0) {
+			if (auto* texture = FindCommonTexture(std::string(spec.name)))
+				*texture = CreateTexture(width, height, spec.format, "TextureManager::" + std::string(spec.name));
+		}
+	}
+	currentWidth = width;
+	currentHeight = height;
+}
+
+void TextureManager::EnsureSize(uint32_t width, uint32_t height)
+{
+	if (width == 0 || height == 0 || (width == currentWidth && height == currentHeight))
+		return;
+	CreateResizableTextures(width, height);
 }
 
 TextureManager::Texture TextureManager::CreateTexture(uint32_t width, uint32_t height, DXGI_FORMAT format, const std::string& debugName)
@@ -143,75 +164,23 @@ void TextureManager::CreateDownsampleResources()
 	Util::SetResourceName(linearSampler.get(), "TextureManager::LinearSampler");
 
 	// Create downsample vertex shader
-	auto vertexShaderSource = EffectManager::LoadShaderFile("Data\\Shaders\\Effects11\\QuadVS.hlsl");
-	if (vertexShaderSource.empty())
-		return;
-
-	winrt::com_ptr<ID3DBlob> vertexShaderBlob;
-	winrt::com_ptr<ID3DBlob> vertexErrorBlob;
-
-	HRESULT vsResult = D3DCompile(
-		vertexShaderSource.data(),
-		vertexShaderSource.size(),
-		"QuadVS.hlsl",
-		nullptr,
-		nullptr,
-		"main",
-		"vs_5_0",
-		0,
-		0,
-		vertexShaderBlob.put(),
-		vertexErrorBlob.put());
-
-	if (FAILED(vsResult)) {
-		if (vertexErrorBlob) {
-			logger::error("[TextureManager] Downsample vertex shader compilation failed: {}",
-				static_cast<const char*>(vertexErrorBlob->GetBufferPointer()));
-		}
+	downsampleVS.attach(static_cast<ID3D11VertexShader*>(
+		Util::CompileShader(L"Data\\Shaders\\Effects11\\QuadVS.hlsl", {}, "vs_5_0")));
+	if (!downsampleVS) {
+		logger::error("[TextureManager] Downsample vertex shader compilation failed");
 		return;
 	}
 
-	DX::ThrowIfFailed(device->CreateVertexShader(
-		vertexShaderBlob->GetBufferPointer(),
-		vertexShaderBlob->GetBufferSize(),
-		nullptr,
-		downsampleVS.put()));
 	Util::SetResourceName(downsampleVS.get(), "TextureManager::DownsampleVS");
 
 	// Create downsample pixel shader
-	auto pixelShaderSource = EffectManager::LoadShaderFile("Data\\Shaders\\Effects11\\DownsamplePS.hlsl");
-	if (pixelShaderSource.empty())
-		return;
-
-	winrt::com_ptr<ID3DBlob> pixelShaderBlob;
-	winrt::com_ptr<ID3DBlob> errorBlob;
-
-	HRESULT result = D3DCompile(
-		pixelShaderSource.data(),
-		pixelShaderSource.size(),
-		"DownsamplePS.hlsl",
-		nullptr,
-		nullptr,
-		"main",
-		"ps_5_0",
-		0,
-		0,
-		pixelShaderBlob.put(),
-		errorBlob.put());
-
-	if (FAILED(result)) {
-		if (errorBlob) {
-			logger::error("[TextureManager] Downsample shader compilation failed: {}",
-				static_cast<const char*>(errorBlob->GetBufferPointer()));
-		}
+	downsamplePS.attach(static_cast<ID3D11PixelShader*>(
+		Util::CompileShader(L"Data\\Shaders\\Effects11\\DownsamplePS.hlsl", {}, "ps_5_0")));
+	if (!downsamplePS) {
+		logger::error("[TextureManager] Downsample pixel shader compilation failed");
 		return;
 	}
 
-	DX::ThrowIfFailed(device->CreatePixelShader(
-		pixelShaderBlob->GetBufferPointer(),
-		pixelShaderBlob->GetBufferSize(),
-		nullptr,
-		downsamplePS.put()));
 	Util::SetResourceName(downsamplePS.get(), "TextureManager::DownsamplePS");
 
 	// Create shared downsample texture
@@ -300,9 +269,8 @@ void TextureManager::DownsampleToFixed(ID3D11ShaderResourceView* source, Downsam
 	context->OMSetRenderTargets(1, rtvArray, nullptr);
 	context->PSSetShaderResources(0, 1, &source);
 	context->PSSetShader(downsamplePS.get(), nullptr, 0);
-	globals::profiler->BeginPass("Effects11::Downsample");
+	CS_GPU_PASS("Effects11::Downsample");
 	context->Draw(4, 0);
-	globals::profiler->EndPass();
 
 	context->GenerateMips(texture.srvChain.get());
 }

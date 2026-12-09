@@ -17,9 +17,10 @@ public:
 	virtual inline std::string GetName() override { return "Effects11"; }
 	virtual inline std::string GetShortName() override { return "Effects11"; }
 	virtual inline std::string GetDisplayName() override { return "Effects 11"; }
-	virtual std::string_view GetCategory() const override { return "Post-Processing"; }
+	virtual std::string_view GetCategory() const override { return FeatureCategories::kPostProcessing; }
 	virtual inline std::string_view GetShaderDefineName() override { return "EFFECTS11"; }
-	bool HasShaderDefine(RE::BSShader::Type) override;
+	virtual inline bool HasShaderDefine(RE::BSShader::Type) override { return true; }
+	virtual bool SupportsVR() override { return true; }
 
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
 	{
@@ -33,8 +34,15 @@ public:
 		};
 	}
 
-	/** @brief The active preset belongs to the active preset pack, so nothing goes in the user config. */
-	virtual bool UsesMainSettings() const override { return false; }
+	bool UsesMainSettings() const override { return false; }
+	bool HasPersonalSettings() const override { return true; }
+
+	struct Settings
+	{
+		bool IgnorePresetParticles = false;
+		std::string presetLocation;  // relative to game root (see PresetManager::ToRelativeKey); "" = auto-resolve
+	};
+	Settings settings;
 
 	struct alignas(16) PerFrame
 	{
@@ -60,11 +68,13 @@ public:
 		float ProceduralSunHaloIntensity;
 		uint UseProceduralGradientWeights;
 		float ProceduralGradientWeightCurve;
-
 		float LightSpriteCurve;
+		uint EnableParticle;
 		float ProceduralSunHaloFalloff;
 		float ProceduralSunRadianceLimit;
-		float pad1;
+
+		float SkyScaleMultiplier = 1.0f;
+		float pad1[3];
 
 		float ParticleIntensity;
 		float ParticleLightingInfluence;
@@ -78,6 +88,21 @@ public:
 
 		float VolumetricRaysDesaturation;
 		float3 VolumetricRaysColorFilter;
+
+		uint EnableWater;
+		float WaterWavesAmplitude;
+		float WaterMuddiness;
+		float WaterSunLightingMultiplier;
+
+		float WaterSunSpecularMultiplier;
+		float WaterFresnelMin;
+		float WaterFresnelMax;
+		float WaterFresnelMultiplier;
+
+		float WaterReflectionAmount;
+		float WaterPad0;
+		float WaterPad1;
+		float WaterPad2;
 
 		uint EnableCloudsScattering;
 		float SkyScatteringIntensity;
@@ -123,37 +148,8 @@ public:
 
 		float MasserBillboardTan;
 		float SecundaBillboardTan;
-		float SkyScaleMultiplier = 1.0f;
 		float SkyScatteringPad0;
-
-		uint EnableWater;
-		float WaterWavesAmplitude;
-		float WaterMuddiness;
-		float WaterSunLightingMultiplier;
-
-		float WaterSunSpecularMultiplier;
-		float WaterFresnelMin;
-		float WaterFresnelMax;
-		float WaterFresnelMultiplier;
-
-		float WaterReflectionAmount;
-		float WaterPad0;
-		float WaterPad1;
-		float WaterPad2;
-
-		float StarsCurve;
-		float StarsIntensity;
-		float MoonCurve;
-		uint EnableAnimatedStars;
-
-		float StarsAnimationTime;
-		float StarsAnimationDensity;
-		float StarsAnimationIntensity;
-		float AuroraIntensity;
-
-		float AuroraCurve;
-		uint FixBlackCrush;
-		float2 NightSkyPad0;
+		float SkyScatteringPad1;
 
 		float3 VolumetricFogColorFilter;
 		float VolumetricFogIntensity;
@@ -166,6 +162,19 @@ public:
 		float3 VolumetricRaysSkyColor;  ///< The weather's horizon colour
 		uint VolumetricFogEnableShadows;
 
+		float StarsCurve;
+		float StarsIntensity;
+		float MoonCurve;
+		uint EnableAnimatedStars;
+
+		float StarsAnimationTime;
+		float StarsAnimationDensity;
+		float StarsAnimationIntensity;
+		float AuroraIntensity;
+
+		float AuroraCurve;
+		float3 NightSkyPad;
+
 		uint VolumetricRaysSampleCount;
 		uint GameVolumetricRaysDisableDithering;
 		float2 GameVolumetricRaysPad0;
@@ -177,6 +186,7 @@ public:
 		float GameVolumetricRaysPad1;
 	};
 	static_assert(sizeof(PerFrame) % 16 == 0);
+	static_assert(offsetof(PerFrame, StarsCurve) % 16 == 0);
 	static_assert(offsetof(PerFrame, VolumetricFogColorFilter) % 16 == 0);
 	static_assert(offsetof(PerFrame, VolumetricRaysSkyColor) % 16 == 0);
 	static_assert(offsetof(PerFrame, VolumetricRaysSampleCount) % 16 == 0);
@@ -189,8 +199,6 @@ public:
 	static_assert(offsetof(PerFrame, SkyScatteringSunIntensity) % 16 == 0);
 	static_assert(offsetof(PerFrame, CloudsColorFilter) % 16 == 0);
 	static_assert(offsetof(PerFrame, MasserBillboardTan) % 16 == 0);
-	static_assert(offsetof(PerFrame, StarsCurve) % 16 == 0);
-	static_assert(offsetof(PerFrame, AuroraCurve) % 16 == 0);
 
 	bool enableEffect = false;
 
@@ -201,20 +209,23 @@ public:
 	/** @brief Whether Effects 11 drives a feature it can hand to CS. */
 	bool OwnsFeature(E11Handoff::Feature feature) const { return loaded && enableEffect && !IsHandedOff(feature); }
 
-	ID3D11PixelShader* raymarchVolumetricRaysPS = nullptr;
-	ID3D11PixelShader* applyVolumetricRaysPS = nullptr;
-	ID3D11ComputeShader* blurHCS = nullptr;
-	ID3D11ComputeShader* blurVCS = nullptr;
-	winrt::com_ptr<ID3D11BlendState> additiveBlendState;
+	bool volumetricRaysFailed = false;
+	bool sunRaysFailed = false;
+	bool tonemapFailed = false;
+	winrt::com_ptr<ID3D11PixelShader> raymarchVolumetricRaysPS;
+	winrt::com_ptr<ID3D11PixelShader> applyVolumetricRaysPS;
+	winrt::com_ptr<ID3D11ComputeShader> blurHCS;
+	winrt::com_ptr<ID3D11ComputeShader> blurVCS;
+	winrt::com_ptr<ID3D11BlendState> scatteringBlendState;
 
 	std::unique_ptr<Texture2D> vlTexA;
 	std::unique_ptr<Texture2D> vlTexB;
 	std::unique_ptr<Texture2D> vlDepthHalf;
 	std::unique_ptr<ConstantBuffer> vlBlurCB;
 
-	ID3D11PixelShader* sunRaysMaskPS = nullptr;
-	ID3D11PixelShader* sunRaysBlurPS = nullptr;
-	ID3D11PixelShader* sunRaysCompositePS = nullptr;
+	winrt::com_ptr<ID3D11PixelShader> sunRaysMaskPS;
+	winrt::com_ptr<ID3D11PixelShader> sunRaysBlurPS;
+	winrt::com_ptr<ID3D11PixelShader> sunRaysCompositePS;
 	std::unique_ptr<Texture2D> sunRaysTexA;
 	std::unique_ptr<Texture2D> sunRaysTexB;
 	std::unique_ptr<ConstantBuffer> sunRaysCB;
@@ -229,15 +240,34 @@ public:
 	float3 directLightingUngradeScale = { 1.0f, 1.0f, 1.0f };
 
 	PerFrame GetCommonBufferData();
-	/** @brief Fills the [SKYSCATTERING] and cloud lighting fields of the per-frame buffer. */
 	void UpdateSkyScattering(PerFrame& a_data);
 
 	virtual void DrawSettings() override;
+	/** @brief Reports standalone controls replaced by this feature's active renderer. */
+	const char* GetSettingsLockReason(std::string_view featureShortName) const override;
+	virtual void LoadSettings(json& o_json) override;
+	virtual void SaveSettings(json& o_json) override;
+	/** @brief Exposes the feature-owned portable preset backend. */
+	PresetProvider* GetPresetProvider() override;
+	virtual void RestoreDefaultSettings() override;
 	virtual void Load() override;
 	virtual void SetupResources() override;
+	virtual void ClearShaderCache() override;
+
+	/** @brief Resolves settings.presetLocation against PresetManager's freshly rescanned
+	 *  locations and calls SetActiveLocation. Must run after both Rescan() and
+	 *  LoadSettings() -- see Initialize(). */
+	void ResolveActivePresetLocation();
+
+	/** @brief One-time preset-location discovery + selection resolution; called from
+	 *  SetupResources() after settings have been loaded and before EffectManager::Initialize(). */
+	void Initialize();
+
+	/** @copydoc Feature::RegisterUxActions */
+	void RegisterUxActions() override;
+
 	virtual void PostSetupResources() override;
 	virtual void Reset() override;
-	virtual void ClearShaderCache() override;
 
 	/** @brief Switches between Effects 11 and the pipeline that ran before it; bound to the Effects 11 toggle hotkey. */
 	void ToggleEnabled();
@@ -253,11 +283,16 @@ public:
 
 	/** @brief Draws the ENB [RAYS] screen-space shafts from the sun, or from a moon at night, additively onto the main target. */
 	void DrawSunRays();
+	/** @brief Raymarches and composites preset volumetric scattering. */
+	void DrawVolumetricScattering();
 
 	void OnSkyUpdateColors(RE::Sky* a_sky);
 	void OverrideWeather(RE::Sky* a_sky);
 	void CheckCommonData();
-	void OverridePointLightColor(float3& a_color);
+	/** @copydoc Feature::WantsPointLightColorOverride */
+	bool WantsPointLightColorOverride() const override { return true; }
+	/** @copydoc Feature::OverridePointLightColor */
+	void OverridePointLightColor(float3& a_color) override;
 
 	struct DirectionalAmbientColors
 	{
@@ -272,25 +307,20 @@ public:
 	 */
 	void BlendGradedAmbient(RE::Sky* a_sky, DirectionalAmbientColors& a_graded);
 
+	DirectionalAmbientColors vanillaAmbientCache{};
+	DirectionalAmbientColors gradedAmbientCache{};
+	RE::NiColor ambientSpecularTintCache{};
+	bool ambientSpecularTintCacheValid = false;
+	float ambientSpecularFresnelCache = 0.0f;
+	bool ambientGradeCacheValid = false;
+
 	void ModifySky(RE::BSRenderPass* Pass);
-	/**
-	 * @brief Whether Effects11 wants to replace the vanilla tonemap this frame.
-	 *
-	 * Queried by State::GetTonemapOwner() to arbitrate against Post Processing. Does not
-	 * render anything; refreshes per-frame common data as a side effect.
-	 */
+
+	/** @brief Whether Effects11 wants to replace the vanilla tonemap this frame. */
 	bool WantsTonemapOwnership();
-
-	/**
-	 * @brief Runs the ENB effect chain in place of the vanilla tonemap pass.
-	 * @param a_input Render target holding the scene color to tonemap.
-	 * @param a_output Render target receiving the tonemapped result.
-	 * @return True only if the chain wrote the output; false means the caller must fall
-	 *         back to the vanilla pass.
-	 */
+	/** @brief Runs the Effects11 chain in place of the vanilla tonemap pass. */
 	bool RenderTonemap(RE::RENDER_TARGET a_input, RE::RENDER_TARGET a_output);
-
-	/** @brief True when the effect chain replaced ISHDR for the frame being presented, leaving an SDR scene for HDR Display to expand. */
+	/** @brief True when Effects11 produced the SDR scene for the frame being presented. */
 	bool ReplacedTonemapperThisFrame() const;
 
 private:
@@ -301,12 +331,10 @@ private:
 	float3 GradeSkyColors(std::span<RE::NiColor, RE::TESWeather::ColorTypes::kTotal> a_colors) const;
 	/** @brief Per-weather counterpart of BlendGradedAmbient for the sky colours graded by GradeSkyColors. */
 	void BlendGradedWeathers(RE::Sky* a_sky, std::span<RE::NiColor, RE::TESWeather::ColorTypes::kTotal> a_graded) const;
-	/** @brief Matches presetActive to IsPresetEnabled(), reloading the shader cache on a change when a_reloadShaders is set. */
-	void SyncPresetActive(bool a_reloadShaders);
-	bool presetActive = false;
 	bool resourcesReady = false;
-	/** @brief Creates the additive blend state shared by the ray passes on first use; false if creation failed. */
-	bool EnsureAdditiveBlendState();
+	bool presetActive = false;
+	/** @brief Creates the scattering blend state shared by the ray passes on first use; false if creation failed. */
+	bool EnsureScatteringBlendState();
 	/** @brief Compiles the sun ray shaders and (re)creates their half-res targets; false if anything failed. */
 	bool EnsureSunRaysResources(uint32_t a_width, uint32_t a_height);
 

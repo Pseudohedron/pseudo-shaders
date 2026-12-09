@@ -2,6 +2,7 @@
 
 #include "Features/PostProcessing.h"
 #include "Features/Upscaling.h"
+#include "GpuPass.h"
 #include "I18n/I18n.h"
 #include "ShaderCache.h"
 #include "State.h"
@@ -47,7 +48,7 @@ void Border::SetupResources()
 {
 	logger::debug("Creating buffers...");
 	{
-		borderCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<BorderCB>(), "PostProcessing::Border::Constants");
+		borderCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<BorderCB>(), "Post Processing Border CB");
 	}
 
 	CompileComputeShaders();
@@ -56,28 +57,20 @@ void Border::SetupResources()
 void Border::ClearShaderCache()
 {
 	BumpShaderGeneration();
-	const auto shaderPtrs = std::array{
-		&borderCS,
-		&borderClearMVCS
-	};
-
 	{
 		std::lock_guard lock(shaderMutex);
-		for (auto shader : shaderPtrs)
-			if ((*shader)) {
-				(*shader)->Release();
-				shader->detach();
-			}
+		Util::ClearShaders<ID3D11ComputeShader>({ borderCS, borderClearMVCS });
 	}
 
+	globals::shaderCache->ClearStandaloneComputeCache(L"PostProcessing/Border");
 	CompileComputeShaders();
 }
 
 void Border::CompileComputeShaders()
 {
 	const std::vector<ComputeShaderCompileInfo> shaderInfos = {
-		{ &borderCS, "border.cs.hlsl" },
-		{ &borderClearMVCS, "border_clear_mv.cs.hlsl" },
+		{ &borderCS, "border.cs.hlsl", {} },
+		{ &borderClearMVCS, "border_clear_mv.cs.hlsl", {} },
 	};
 
 	CompileComputeShadersAsync(L"Data\\Shaders\\PostProcessing\\Border", shaderInfos);
@@ -110,6 +103,10 @@ void Border::ClearMotionVectorsForFrameGen()
 	};
 	borderCB->Update(data);
 
+	globals::state->BindSharedDataCS(context, false);
+	ID3D11Buffer* perFrameBuf = *globals::game::perFrame.get();
+	context->CSSetConstantBuffers(12, 1, &perFrameBuf);
+
 	ID3D11ShaderResourceView* srvs[1] = { depth->srv };
 	context->CSSetShaderResources(0, 1, srvs);
 	ID3D11UnorderedAccessView* uavs[1] = { motion->uav };
@@ -138,7 +135,7 @@ void Border::Draw(TextureInfo& inout_tex)
 	if (!texOutput)
 		return;
 
-	globals::profiler->BeginPass("PostProcessing::Border");
+	CS_GPU_PASS("PostProcessing::Border");
 	auto renderer = globals::game::renderer;
 	auto context = globals::d3d::context;
 
@@ -154,13 +151,13 @@ void Border::Draw(TextureInfo& inout_tex)
 
 	auto* depthSRV = REX::W32::AsReal(renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].depthSRV);
 	if (!depthSRV) {
-		globals::profiler->EndPass();
 		return;
 	}
-	ID3D11ShaderResourceView* srvs[2] = { inout_tex.srv, depthSRV };
+	auto motion = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMOTION_VECTOR];
+	ID3D11ShaderResourceView* srvs[2] = { inout_tex.srv, Util::AsReal(depthSRV) };
 	context->CSSetShaderResources(0, 2, srvs);
-	ID3D11UnorderedAccessView* uav = texOutput->uav.get();
-	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+	ID3D11UnorderedAccessView* uavs[2] = { texOutput->uav.get(), Util::AsReal(motion.UAV) };
+	context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
 	ID3D11Buffer* cb = borderCB->CB();
 	context->CSSetConstantBuffers(1, 1, &cb);
 	context->CSSetShader(borderCS.get(), nullptr, 0);
@@ -169,13 +166,13 @@ void Border::Draw(TextureInfo& inout_tex)
 
 	srvs[0] = nullptr;
 	srvs[1] = nullptr;
-	uav = nullptr;
+	uavs[0] = nullptr;
+	uavs[1] = nullptr;
 	cb = nullptr;
-	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+	context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
 	context->CSSetShaderResources(0, 2, srvs);
 	context->CSSetConstantBuffers(1, 1, &cb);
 	context->CSSetShader(nullptr, nullptr, 0);
 
 	inout_tex = { texOutput->resource.get(), texOutput->srv.get() };
-	globals::profiler->EndPass();
 }

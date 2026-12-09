@@ -6,6 +6,7 @@
 
 #include "Features/Effects11/Effects/Effect.h"
 #include "Utils/FileSystem.h"
+#include "Utils/StringUtils.h"
 
 namespace Util::SettingsPatches
 {
@@ -32,12 +33,6 @@ namespace Util::SettingsPatches
 					patch.value = p.at("value").get<std::string>();
 					entry.patches.push_back(std::move(patch));
 				}
-				if (item.contains("hiddenGroups") && item["hiddenGroups"].is_array()) {
-					for (auto& g : item["hiddenGroups"]) {
-						if (g.is_string())
-							entry.hiddenGroups.push_back(g.get<std::string>());
-					}
-				}
 				entries.push_back(std::move(entry));
 			}
 		} catch (const std::exception& e) {
@@ -50,16 +45,7 @@ namespace Util::SettingsPatches
 
 	static bool FilenameMatches(const std::string& effectName, const std::string& pattern)
 	{
-		return std::equal(effectName.begin(), effectName.end(), pattern.begin(), pattern.end(), [](char a, char b) {
-			return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
-		});
-	}
-
-	static std::string GetUniqueKey(const Effect::UIVariable& uiVar)
-	{
-		if (!uiVar.uniqueName.empty())
-			return uiVar.uniqueName;
-		return uiVar.group.empty() ? uiVar.displayName : uiVar.group + "." + uiVar.displayName;
+		return Util::IEquals(effectName, pattern);
 	}
 
 	void Apply(Effect& effect)
@@ -71,20 +57,13 @@ namespace Util::SettingsPatches
 			if (!FilenameMatches(effect.GetName(), entry.file))
 				continue;
 
-			for (auto& hiddenGroup : entry.hiddenGroups) {
-				for (auto& uiVar : effect.uiVariables) {
-					if (uiVar.group == hiddenGroup || uiVar.group.starts_with(hiddenGroup + "."))
-						uiVar.isHidden = true;
-				}
-			}
-
 			for (auto& patch : entry.patches) {
 				bool found = false;
 				for (auto& uiVar : effect.uiVariables) {
 					if (uiVar.isLabel)
 						continue;
 
-					if (GetUniqueKey(uiVar) != patch.variable)
+					if (uiVar.displayName != patch.variable)
 						continue;
 
 					found = true;
@@ -110,8 +89,7 @@ namespace Util::SettingsPatches
 						break;
 					case Effect::UIVariableType::Bool:
 						{
-							std::string lv = patch.value;
-							std::transform(lv.begin(), lv.end(), lv.begin(), ::tolower);
+							std::string lv = Util::ToLowerAscii(patch.value);
 							if (lv == "true" || lv == "1" || lv == "false" || lv == "0") {
 								bool val = (lv == "true" || lv == "1");
 								if (uiVar.effectVariable && SUCCEEDED(uiVar.effectVariable->AsScalar()->SetBool(val))) {

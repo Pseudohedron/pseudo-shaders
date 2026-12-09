@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include "SceneSettingsManager.h"
+#include "Utils/SettingsControl.h"
 
 struct Feature;
 
@@ -50,33 +51,24 @@ namespace SceneWidgetInterceptor
 
 	/// A control that binds a stack temporary rather than its settings member, as the Util:: wrappers
 	/// that rescale a value before handing it to ImGui do.
-	struct Proxy
-	{
-		/// The settings member the control stands for, which is what the catalog resolves.
-		const void* member = nullptr;
-		/// Temporary value = member value * displayScale, matching the catalog's displayScale.
-		float displayScale = 1.0f;
-	};
+	using Proxy = SettingsControl::Proxy;
 
 	/// Declares the proxy for the ImGui control drawn inside it, so a rescaled temporary still binds.
-	class ProxyScope
-	{
-	public:
-		ProxyScope(const void* a_member, float a_displayScale);
-		~ProxyScope();
-
-		ProxyScope(const ProxyScope&) = delete;
-		ProxyScope& operator=(const ProxyScope&) = delete;
-
-	private:
-		Proxy previous;
-	};
+	using ProxyScope = SettingsControl::ProxyScope;
 
 	/**
 	 * @brief Binds a custom int control no detour sees, e.g. Util::SegmentedControl, as the ImGui ones are bound.
 	 * @param a_draw Draws the control against the int it is handed and returns whether it changed it.
 	 */
 	bool InterceptInt(const char* a_label, int& a_value, const std::function<bool(int&)>& a_draw);
+	/** @brief Binds a custom string choice through the shared setting contract. */
+	bool InterceptString(const char* label, std::string& value, const SettingsControl::StringDrawer& draw);
+	/** @brief Captures a baseline edit after the outermost settings UI scope returns. */
+	void RequestExternalCapture();
+	/** @brief Whether the generator proved a uniquely labelled static visibility control is UI-only. */
+	bool IsUiOnlyControl(const char* label, std::string_view kind);
+	/** @brief Whether this frame's input can activate or edit a settings control. */
+	bool InputMayEditSettings();
 
 	/** @brief Binds a custom control that edits an RGB setting, including derived intensity controls. */
 	bool InterceptFloat3(const char* a_label, float* a_value, const std::function<bool(float*)>& a_draw);

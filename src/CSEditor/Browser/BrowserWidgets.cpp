@@ -4,6 +4,8 @@
 #include "IconsTabler.h"
 #include "Menu.h"
 #include "Menu/Fonts.h"
+#include "Menu/MenuIcons.h"
+#include "Menu/ThemeManager.h"
 #include "Utils/UI.h"
 #include "imgui_internal.h"
 
@@ -28,6 +30,8 @@ namespace
 	constexpr float kTintedChipFillAlpha = 0.14f;
 	constexpr float kTintedChipFillHoveredAlpha = 0.22f;
 	constexpr float kTintedChipBorderAlpha = 0.5f;
+	constexpr float kStripeWidth = 3.0f;
+	constexpr float kStripeInsetY = 3.0f;
 	/// Floor for the alternating row tint, so long lists stay scannable under themes that leave it clear.
 	constexpr float kMinRowShadeAlpha = 0.04f;
 	constexpr float kStarRadiusScale = 0.5f;
@@ -103,7 +107,7 @@ void DrawIconFlag(ImVec2 center, float height, ImU32 color, bool filled)
 {
 	auto* drawList = ImGui::GetWindowDrawList();
 	const float width = height * 0.9f;
-	const float thickness = std::max(1.0f, height * 0.1f);
+	const float thickness = std::max(ThemeManager::Constants::CONTROL_OUTLINE_WIDTH * Util::GetUIScale(), height * 0.1f);
 	const ImVec2 top(center.x - width * 0.4f, center.y - height * 0.5f);
 	const ImVec2 bottom(top.x, center.y + height * 0.5f);
 	const ImVec2 tip(top.x + width, top.y + height * 0.25f);
@@ -172,8 +176,8 @@ namespace BrowserUI
 		const float rounding = height * 0.5f;
 
 		if (active) {
-			drawList->AddRectFilled(min, max, WithAlpha(tint, ThemeManager::Constants::SELECTED_FILL_ALPHA + (kToggleFillHoveredAlpha - ThemeManager::Constants::SELECTED_FILL_ALPHA) * hover), rounding);
-			drawList->AddRect(min, max, WithAlpha(tint, ThemeManager::Constants::SELECTED_OUTLINE_ALPHA), rounding, 0, std::max(1.0f, scale));
+			drawList->AddRectFilled(min, max, WithAlpha(tint, Util::Surface::FillOpacity(ThemeManager::Constants::SELECTED_FILL_ALPHA + (kToggleFillHoveredAlpha - ThemeManager::Constants::SELECTED_FILL_ALPHA) * hover)), rounding);
+			drawList->AddRect(min, max, WithAlpha(tint, ThemeManager::Constants::SELECTED_OUTLINE_ALPHA), rounding, 0, ThemeManager::Constants::CONTROL_OUTLINE_WIDTH * scale);
 		} else {
 			drawList->AddRectFilled(min, max, Util::Anim::LerpU32(ImGui::GetColorU32(ImGuiCol_FrameBg), ImGui::GetColorU32(ImGuiCol_FrameBgHovered), hover), rounding);
 		}
@@ -219,8 +223,8 @@ namespace BrowserUI
 
 		const float hover = Util::Anim::ItemBlend(ImGui::GetItemID(), hovered, false, false).hover;
 		if (tint) {
-			drawList->AddRectFilled(min, max, WithAlpha(*tint, kTintedChipFillAlpha + (kTintedChipFillHoveredAlpha - kTintedChipFillAlpha) * hover), rounding);
-			drawList->AddRect(min, max, WithAlpha(*tint, kTintedChipBorderAlpha), rounding, 0, std::max(1.0f, scale));
+			drawList->AddRectFilled(min, max, WithAlpha(*tint, Util::Surface::FillOpacity(kTintedChipFillAlpha + (kTintedChipFillHoveredAlpha - kTintedChipFillAlpha) * hover)), rounding);
+			drawList->AddRect(min, max, WithAlpha(*tint, kTintedChipBorderAlpha), rounding, 0, ThemeManager::Constants::CONTROL_OUTLINE_WIDTH * scale);
 		} else {
 			drawList->AddRectFilled(min, max, Util::Anim::LerpU32(ImGui::GetColorU32(ImGuiCol_FrameBg), ImGui::GetColorU32(ImGuiCol_FrameBgHovered), hover), rounding);
 		}
@@ -246,14 +250,14 @@ namespace BrowserUI
 
 	void SameLineIfFits(float width)
 	{
-		ImGui::SameLine();
-		if (ImGui::GetContentRegionAvail().x < width)
-			ImGui::NewLine();
+		Util::SameLineIfFits(width);
 	}
 
-	void InlineBadge(const char* label, const ImVec4& tint, float height)
+	void InlineBadge(const char* label, const ImVec4& tint, float height, std::optional<float> rowTop)
 	{
+		const float top = rowTop.value_or(ImGui::GetItemRectMin().y);
 		ImGui::SameLine();
+		ImGui::SetCursorPosY(top - ImGui::GetWindowPos().y + ImGui::GetScrollY());
 		Util::Badge(label, tint, { .rowHeight = height > 0.0f ? height : ImGui::GetFrameHeight() });
 	}
 
@@ -323,7 +327,8 @@ namespace BrowserUI
 		DrawClippedText(window->DrawList, pos, width, label, size, ImGui::GetStyleColorVec4(ImGuiCol_TextLink));
 		if (hovered) {
 			ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-			window->DrawList->AddLine(ImVec2(bb.Min.x, bb.Max.y), bb.Max, ImGui::GetColorU32(ImGuiCol_TextLink));
+			window->DrawList->AddLine(ImVec2(bb.Min.x, bb.Max.y), bb.Max, ImGui::GetColorU32(ImGuiCol_TextLink),
+				ThemeManager::Constants::CONTROL_OUTLINE_WIDTH * Util::GetUIScale());
 			if (size.x > maxWidth)
 				ImGui::SetTooltip("%s", label);
 		}
@@ -347,7 +352,8 @@ namespace BrowserUI
 		const float x1 = alignRight ? min.x - gap : right;
 		if (x0 < x1) {
 			const float y = (min.y + max.y) * 0.5f;
-			ImGui::GetWindowDrawList()->AddLine(ImVec2(x0, y), ImVec2(x1, y), ImGui::GetColorU32(ImGuiCol_Separator));
+			ImGui::GetWindowDrawList()->AddLine(ImVec2(x0, y), ImVec2(x1, y), ImGui::GetColorU32(ImGuiCol_Separator),
+				ThemeManager::Constants::CONTROL_OUTLINE_WIDTH * Util::GetUIScale());
 		}
 	}
 
@@ -381,14 +387,23 @@ namespace BrowserUI
 		max = ImVec2(ImGui::GetItemRectMax().x - (style.ItemSpacing.x - padLeft), ImGui::GetItemRectMax().y - halfGap);
 	}
 
-	void RowStripe(ImU32 color, float rowHeight)
+	float RowStripeWidth()
+	{
+		return kStripeWidth * Util::GetUIScale();
+	}
+
+	float RowStripe(ImU32 color, float rowHeight, float insetX)
 	{
 		ImGuiTable* table = ImGui::GetCurrentTable();
 		if (!table)
-			return;
-		const float x0 = ImGui::TableGetCellBgRect(table, table->CurrentColumn).Min.x;
-		ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(x0, table->RowPosY1),
-			ImVec2(x0 + Util::Surface::ListHighlightBarWidth(), table->RowPosY1 + rowHeight), color);
+			return 0.0f;
+		const float scale = Util::GetUIScale();
+		const float x0 = ImGui::TableGetCellBgRect(table, table->CurrentColumn).Min.x + insetX;
+		const float y0 = table->RowPosY1 + kStripeInsetY * scale;
+		const float y1 = table->RowPosY1 + rowHeight - kStripeInsetY * scale;
+		const float width = RowStripeWidth();
+		ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + width, y1), color, width * 0.5f);
+		return x0 + width;
 	}
 
 	namespace
@@ -533,7 +548,7 @@ namespace BrowserUI
 	}
 
 	void StackedSplit(const char* id, float& topRatio, float defaultTopRatio, bool resetLayout, const PaneDrawer& drawTop,
-		const PaneDrawer& drawBottom)
+		const PaneDrawer& drawBottom, float bottomReveal)
 	{
 		constexpr float kSplitterThickness = 6.0f;
 		constexpr float kMinPaneHeight = 80.0f;
@@ -545,14 +560,23 @@ namespace BrowserUI
 		const float thickness = kSplitterThickness * scale;
 		const float minPaneHeight = kMinPaneHeight * scale;
 		float topHeight = std::clamp(avail.y * topRatio, minPaneHeight, std::max(minPaneHeight, avail.y - minPaneHeight - thickness));
+		if (bottomReveal < 1.0f) {
+			drawTop(ImVec2(avail.x, std::lerp(avail.y, topHeight, bottomReveal)));
+			if (ImGui::GetContentRegionAvail().y > 0.0f)
+				drawBottom(ImVec2(avail.x, 0.0f));
+			return;
+		}
 		drawTop(ImVec2(avail.x, topHeight));
 
 		const ImVec2 splitterPos = ImGui::GetCursorScreenPos();
 		float bottomHeight = ImGui::GetContentRegionAvail().y - thickness;
-		const ImRect splitterBounds(splitterPos, ImVec2(splitterPos.x + avail.x, splitterPos.y + thickness));
+		const float lineThickness = std::max(1.0f, ThemeManager::Constants::SEPARATOR_THICKNESS * scale);
+		const float hoverExtension = (thickness - lineThickness) * 0.5f;
+		const float lineTop = splitterPos.y + hoverExtension;
+		const ImRect splitterBounds(ImVec2(splitterPos.x, lineTop), ImVec2(splitterPos.x + avail.x, lineTop + lineThickness));
 		ImGui::PushID(id);
 		if (ImGui::SplitterBehavior(splitterBounds, ImGui::GetID("##StackedSplit"), ImGuiAxis_Y, &topHeight, &bottomHeight,
-				minPaneHeight, minPaneHeight, 0.0f, 0.0f, ImGui::GetColorU32(ImGuiCol_Separator)))
+				minPaneHeight, minPaneHeight, hoverExtension))
 			topRatio = topHeight / avail.y;
 		ImGui::PopID();
 		ImGui::Dummy(ImVec2(avail.x, thickness));
@@ -564,8 +588,23 @@ namespace BrowserUI
 		const float scale = Util::GetUIScale();
 		const ImVec2 avail = ImGui::GetContentRegionAvail();
 
+		if (spec.resetLayout) {
+			stackedRatio = spec.defaultStackedRatio;
+			const auto id = ImGui::GetID(spec.id);
+			if (auto* table = ImGui::TableFindByID(id))
+				table->IsResetAllRequest = true;
+			if (auto* saved = ImGui::TableSettingsFindByID(id)) {
+				saved->SaveFlags = ImGuiTableFlags_None;
+				ImGui::MarkIniSettingsDirty();
+			}
+		}
+
+		if (spec.detailReveal <= 0.0f) {
+			drawList(avail);
+			return;
+		}
 		if (avail.x < spec.besideMinWidth * scale) {
-			StackedSplit(spec.id, stackedRatio, spec.defaultStackedRatio, spec.resetLayout, drawList, drawDetail);
+			StackedSplit(spec.id, stackedRatio, spec.defaultStackedRatio, false, drawList, drawDetail, spec.detailReveal);
 			return;
 		}
 
@@ -576,16 +615,23 @@ namespace BrowserUI
 		ImGui::PopStyleVar();
 		if (!split)
 			return;
-		ImGui::TableSetupColumn("##List", ImGuiTableColumnFlags_WidthStretch);
-		ImGui::TableSetupColumn("##Detail", ImGuiTableColumnFlags_WidthFixed, spec.detailWidth * scale);
-		// Must precede TableNextRow: the first row locks the layout, after which widths are ignored.
-		if (spec.resetLayout)
-			ImGui::TableSetColumnWidth(1, spec.detailWidth * scale);
+		const float detailWidth = spec.detailWidth * scale;
+		const bool sliding = spec.detailReveal < 1.0f;
+		const auto resizeFlags = sliding ? ImGuiTableColumnFlags_NoResize : ImGuiTableColumnFlags_None;
+		ImGui::TableSetupColumn("##List", ImGuiTableColumnFlags_WidthStretch | resizeFlags,
+			spec.stretchDetail ? std::max(ImGui::GetFontSize(), avail.x - detailWidth) : 0.0f);
+		auto& detail = ImGui::GetCurrentTable()->Columns[1];
+		const float expandedWidth = !spec.resetLayout && detail.WidthRequest > 0.0f ? detail.WidthRequest : detailWidth;
+		const auto detailFlags = spec.stretchDetail ? ImGuiTableColumnFlags_WidthStretch : ImGuiTableColumnFlags_WidthFixed;
+		ImGui::TableSetupColumn("##Detail", detailFlags | resizeFlags,
+			sliding ? std::max(1.0f, expandedWidth * spec.detailReveal) : detailWidth);
 		ImGui::TableNextRow();
 		ImGui::TableSetColumnIndex(0);
 		drawList(ImVec2(0.0f, ImGui::GetContentRegionAvail().y));
 		ImGui::TableSetColumnIndex(1);
-		drawDetail(ImVec2(0.0f, 0.0f));
+		drawDetail(ImVec2(sliding ? expandedWidth : 0.0f, 0.0f));
+		if (sliding)
+			detail.WidthRequest = expandedWidth;
 		ImGui::EndTable();
 	}
 }

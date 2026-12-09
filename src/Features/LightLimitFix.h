@@ -1,55 +1,38 @@
 #pragma once
 
 #include "Buffer.h"
+#include "LightLimitFix/ShadowCasterManager.h"
 #include "OverlayFeature.h"
+#include "Utils/ClusteredLightData.h"
+#include "Utils/LazyShader.h"
+#include "Utils/ParticleLightPipeline.h"
+#include "Utils/PlacedLightIntensity.h"
+#include "Utils/StagingReadbackRing.h"
+
+#include <array>
+#include <atomic>
+#include <mutex>
+#include <shared_mutex>
 
 struct LightLimitFix : OverlayFeature
 {
-	static constexpr uint MAX_LIGHTS = 1024;
-	// ClusterCullingCS stages every light in one thread group (16 x 16 x 4) of shared memory.
+private:
+	void DrawContactShadowSettings();
+	void DrawLightAttachSettings();
+	void DrawParticleLightSettings();
+	void DrawPlacedLightSettings();
+	void DrawLightStatistics();
+	void DrawLightDebugSettings();
+
+	static constexpr uint32_t MAX_LIGHTS = ClusteredLighting::kMaxLights;
 	static_assert(MAX_LIGHTS <= 16 * 16 * 4);
-
-	struct ParticleLightConfig
-	{
-		bool cull = false;
-	};
-
-	struct ParticleLightConfigStore
-	{
-		ankerl::unordered_dense::map<std::string, ParticleLightConfig> configs;
-
-		void Load();
-	};
-
-	struct ResolvedParticleLight
-	{
-		RE::NiPoint3 position;
-		RE::NiColorA color;
-		float radius;
-	};
-
-	struct VertexColorCacheEntry
-	{
-		bool valid = false;
-		bool colorManagementEnabled = false;
-		bool acescgEnabled = false;
-		ParticleLightConfig config{};
-		RE::NiColorA baseColor{ 1.0f, 1.0f, 1.0f, 1.0f };
-	};
-
-	ParticleLightConfigStore particleLightConfigs;
-
-	eastl::hash_map<RE::BSGeometry*, VertexColorCacheEntry> vertexColorCache;
-	eastl::vector<ResolvedParticleLight> queuedParticleLights;
-	eastl::vector<ResolvedParticleLight> currentParticleLights;
-	std::shared_mutex particleLightsMutex;
-
-	bool CheckParticleLights(RE::BSRenderPass* a_pass, uint32_t a_technique);
-
-	/** @brief Queues or culls a candidate particle light pass. Kept out of line so other passes skip its vector register saves. */
-	[[msvc::noinline]] bool CheckParticleLightPass(RE::BSRenderPass* a_pass);
+	// Per-cluster visible-light cap; sizes the global lightIndexList pool as
+	// clusterCount * CLUSTER_MAX_LIGHTS. MUST match MAX_CLUSTER_LIGHTS in the
+	// shader-side Common.hlsli or the cull pass can overrun the pool.
+	static constexpr uint32_t CLUSTER_MAX_LIGHTS = 128;
 
 public:
+	static constexpr float kSoftShadowScaleMax = 2.0f;
 	virtual inline std::string GetName() override { return "Light Limit Fix"; }
 	virtual std::string GetDisplayName() override { return T("feature.light_limit_fix.name", "Light Limit Fix"); }
 	virtual inline std::string GetShortName() override { return "LightLimitFix"; }
@@ -59,164 +42,24 @@ public:
 	/** @brief Returns a localized description and list of key features for the UI summary panel. */
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
 	{
-		return { T("feature.light_limit_fix.description", "Light Limit Fix removes the vanilla game's 4-light limit, allowing unlimited dynamic lights in scenes.\nThis dramatically improves lighting quality and enables more realistic illumination scenarios."),
+		return {
+			T("feature.light_limit_fix.description",
+				"Light Limit Fix removes the vanilla game's 4-light limit, allowing unlimited dynamic lights in scenes. "
+				"It also extends shadow support to all point and spot lights."),
 			{ T("feature.light_limit_fix.key_feature_1", "Removes 4-light limit"),
 				T("feature.light_limit_fix.key_feature_2", "Unlimited dynamic lights"),
-				T("feature.light_limit_fix.key_feature_3", "Improved lighting quality"),
-				T("feature.light_limit_fix.key_feature_4", "Enhanced visual realism") } };
-	};
+				T("feature.light_limit_fix.key_feature_3", "Shadow support for point and spot lights"),
+				T("feature.light_limit_fix.key_feature_4", "Improved lighting quality"),
+				T("feature.light_limit_fix.key_feature_5", "Particle lights from configurable INI") }
+		};
+	}
 
 	bool HasShaderDefine(RE::BSShader::Type) override { return true; };
 
-	/** @brief Flags describing light properties for clustered rendering. */
-	enum class LightFlags : std::uint32_t
-	{
-		PortalStrict = (1 << 0),
-		Shadow = (1 << 1), /**< Has an engine shadow mask channel (shadowMaskIndex). */
-		Simple = (1 << 2),
-		ShadowCaster = (1 << 3), /**< Is a BSShadowLight, whether or not it has shadow data this frame. */
-		LocalShadow = (1 << 4),  /**< Has a cached local shadow slice (localShadowIndex). */
-		Lightning = (1 << 5),    /**< Current-frame source; excluded from fog's light history. */
-		NoWater = (1 << 6),      /**< BSLight::affectWater is off, so water skips it. */
+	using LightFlags = PointLightFlags::Flags;
 
-		Initialised = (1 << 8),
-		Disabled = (1 << 9),
-		InverseSquare = (1 << 10),
-		Linear = (1 << 11),
-	};
-
-	struct PositionOpt
-	{
-		float3 data;
-		uint pad0;
-	};
-
-	struct alignas(16) LightData
-	{
-		float3 color;
-		float fade = 1.0f;
-		float radius;
-		float invRadius;
-		float fadeZone;
-		float sizeBias;
-		PositionOpt positionWS;
-		uint128_t roomFlags = uint32_t(0);
-		stl::enumeration<LightFlags> lightFlags;
-		uint32_t shadowMaskIndex = 0;
-		uint32_t localShadowIndex = 0;
-		uint pad1;
-	};
-	STATIC_ASSERT_ALIGNAS_16(LightData);
-
-	static constexpr uint32_t SHADOW_MASK_CHANNEL_COUNT = 4;
-	static constexpr uint32_t NO_SHADOW_MASK_INDEX = 255;
-	static constexpr uint32_t ENGINE_SHADOW_MAP_SLICES = 8;
-	static constexpr uint32_t MIN_LOCAL_SHADOW_SLOTS = 4;
-	static constexpr uint32_t MAX_LOCAL_SHADOW_SLOTS = 64;
-	/** @brief Frames to wait before retrying a cache allocation that failed. */
-	static constexpr uint32_t LOCAL_SHADOW_ALLOC_RETRY_FRAMES = 600;
-	static constexpr uint32_t LOCAL_SHADOW_SWEEP_INTERVAL = 30;
-	static constexpr uint32_t LOCAL_SHADOW_EVICT_AGE = 120;
-	static constexpr uint32_t LOCAL_SHADOW_REJECT_MAX_FRAMES = 120;
-	static constexpr uint32_t LOCAL_SHADOW_CAMERA_HOLD_FRAMES = 60;
-	/** @brief Frames a caster stays on screen after its light sphere leaves the view frustum. */
-	static constexpr uint32_t LOCAL_SHADOW_SCREEN_HOLD_FRAMES = 30;
-	static constexpr float LOCAL_SHADOW_FADE_IN_FRAMES = 10.0f;
-	static constexpr uint32_t LOCAL_SHADOW_STATIC_STARVE_FRAMES = 60;
-	static constexpr float LOCAL_SHADOW_AGE_URGENCY = 64.0f;
-	static constexpr float LOCAL_SHADOW_ACTOR_SCORE = 1000.0f;
-	static constexpr uint32_t LOCAL_SHADOW_TYPE_SPOT = 0;
-	static constexpr uint32_t LOCAL_SHADOW_TYPE_HEMISPHERE = 1;
-	static constexpr uint32_t LOCAL_SHADOW_TYPE_OMNI = 2;
-	static constexpr float LOCAL_SHADOW_ACTOR_EXTENT = 96.0f;
-	static constexpr float LOCAL_SHADOW_ANIMATION_SPEED = 90.0f;
-	static constexpr float LOCAL_SHADOW_MAX_SLACK = 24.0f;
-	static constexpr float LOCAL_SHADOW_DEFAULT_POISSON_RADIUS = 4.0f;
-	static constexpr float LOCAL_SHADOW_TELEPORT_DISTANCE = 128.0f;
-	static constexpr float LOCAL_SHADOW_TELEPORT_RADIUS_FRACTION = 0.25f;
-	static constexpr std::array<uint32_t, 3> LOCAL_SHADOW_RESOLUTION_OPTIONS = { 512, 1024, 2048 };
-	static constexpr std::array<uint32_t, 3> LOCAL_SHADOW_SAMPLE_OPTIONS = { 1, 4, 8 };
-	static constexpr uint32_t LOCAL_SHADOW_MIN_RESOLUTION = 128;
-	static constexpr float LOCAL_SHADOW_FILTER_SCALE_MIN = 0.25f;
-	static constexpr float LOCAL_SHADOW_FILTER_SCALE_MAX = 2.0f;
-	static constexpr float LOCAL_SHADOW_MAX_POISSON_RADIUS = 16.0f;
-	/** @brief Base depth bias per engine texel, scaled by the light's shadowBiasScale to match the engine's own bias. */
-	static constexpr float LOCAL_SHADOW_DEPTH_BIAS = 0.00025f;
-	static constexpr float LOCAL_SHADOW_DEFAULT_SPOT_FALLOFF = 2.0f;
-	/** @brief Score tiers: never-rendered casters outrank moved casters, which outrank actor-lit and static casters. */
-	static constexpr float LOCAL_SHADOW_NEWCOMER_SCORE = 1000000.0f;
-	static constexpr float LOCAL_SHADOW_MOVED_SCORE = 100000.0f;
-	static constexpr float LOCAL_SHADOW_MOVE_THRESHOLD = 12.0f;
-	static constexpr float LOCAL_SHADOW_MOVE_RADIUS_FRACTION = 0.02f;
-	static constexpr float LOCAL_SHADOW_STATIC_IMPORTANCE_BASE = 0.25f;
-	static constexpr float LOCAL_SHADOW_ACTOR_MAX_SPEED = 64.0f;
-	static constexpr float LOCAL_SHADOW_ACTOR_REST_SPEED = 0.5f;
-	static constexpr float LOCAL_SHADOW_ACTOR_PROXIMITY_DISTANCE = 512.0f;
-	static constexpr float LOCAL_SHADOW_ACTOR_EDGE_WEIGHT = 0.25f;
-	static constexpr float LOCAL_SHADOW_ACTOR_STALENESS_WEIGHT = 0.15f;
-	static constexpr float LOCAL_SHADOW_ACTOR_STICKY_BONUS = 0.5f;
-	static constexpr float LOCAL_SHADOW_INTERVAL_EMA_WEIGHT = 0.3f;
-	static constexpr float LOCAL_SHADOW_INTERVAL_EMA_MAX = 60.0f;
-	static constexpr uint32_t LOCAL_SHADOW_REJECT_BASE_FRAMES = 15;
-	static constexpr uint32_t LOCAL_SHADOW_REJECT_MAX_STREAK = 4;
-	static constexpr float LOCAL_SHADOW_MAX_FRAME_TIME = 0.1f;
-	static constexpr uint32_t LOCAL_SHADOW_LOG_INTERVAL_FRAMES = 600;
-	/** @brief Must match numthreads in LocalShadowCopyCS.hlsl. */
-	static constexpr uint32_t LOCAL_SHADOW_COPY_GROUP_SIZE = 8;
-
-	struct alignas(16) LocalShadowData
-	{
-		float4x4 ShadowProj;
-		float4 Params;
-		float4 Params2;
-		float4 Origin;
-	};
-	STATIC_ASSERT_ALIGNAS_16(LocalShadowData);
-
-	struct alignas(16) LocalShadowCopyCB
-	{
-		uint SourceSlice;
-		uint TargetSlice;
-		uint Scale;
-		uint TargetSize;
-	};
-	STATIC_ASSERT_ALIGNAS_16(LocalShadowCopyCB);
-
-	/** @brief Per-light bookkeeping for the local shadow cache and the caster rotation. */
-	struct LocalShadowCaster
-	{
-		RE::BSShadowLight* light = nullptr;
-		RE::NiLight* niLight = nullptr;
-		int32_t slice = -1;
-		uint32_t lastSeenFrame = 0;
-		uint32_t lastEvaluatedFrame = 0;
-		uint32_t lastEligibleFrame = 0;
-		uint32_t lastRenderedFrame = 0;
-		uint32_t lastOnScreenFrame = 0;
-		/** @brief First render into the current slice, which starts the light's fade-in. */
-		uint32_t shadowReadyFrame = 0;
-		/** @brief Frame the engine rendered this caster but no cache slice was available, which is not an engine rejection. */
-		uint32_t slotDeniedFrame = 0;
-		uint32_t rejectUntilFrame = 0;
-		uint32_t rejectStreak = 0;
-		RE::NiPoint3 position{};
-		RE::NiPoint3 renderedPosition{};
-		RE::NiMatrix3 rotation{};
-		RE::NiMatrix3 renderedRotation{};
-		float radius = 0.0f;
-		float importance = 0.0f;
-		float score = -1.0f;
-		float actorImportance = 0.0f;
-		float actorSpeed = 0.0f;
-		float intervalEma = 1.0f;
-		bool hidden = false;
-		bool dynamic = false;
-		float4x4 shadowProj{};
-		float4 shadowParams{};
-		float4 shadowParams2{};
-	};
-
-	void AddParticleLightsToBuffer(eastl::vector<LightData>& a_lightsData);
+	using PositionOpt = ClusteredLighting::PositionOpt;
+	using LightData = ClusteredLighting::LightData;
 
 	struct ClusterAABB
 	{
@@ -249,82 +92,209 @@ public:
 	};
 	STATIC_ASSERT_ALIGNAS_16(LightCullingCB);
 
-	struct alignas(16) PerFrame
+	struct alignas(16) ShadowDemandCB
 	{
-		uint EnableLightsVisualisation;
-		uint LightsVisualisationMode;
-		float pad0[2];
+		float LightsNear;
+		float LightsFar;
+		float InvLogFarOverNear;
+		uint FrameIndex;  ///< 0 = jitter disabled (unjittered centre tap)
 		uint ClusterSize[4];
-		uint EnableLocalShadows;
-		uint LocalShadowSamples;
-		float LocalShadowFilterRadius;
-		float LocalShadowTexelSize;
+		uint TapCount;  ///< Spatial samples per tile per frame; forced to 1 when FrameIndex == 0.
+		uint DebugLit;  ///< Nonzero records each light's best lit tap and its tile.
+		uint pad[2];
 	};
-	STATIC_ASSERT_ALIGNAS_16(PerFrame);
+	STATIC_ASSERT_ALIGNAS_16(ShadowDemandCB);
+
+	struct alignas(16) ShadowDepthPyramidCB
+	{
+		uint ClusterSize[4];
+	};
+	STATIC_ASSERT_ALIGNAS_16(ShadowDepthPyramidCB);
+	// Must match MAX_SHADOW_DEMAND_SLOTS in ShadowDemandCS.hlsl.
+	static constexpr uint32_t MAX_SHADOW_DEMAND_SLOTS = 128;
+
+	using PerFrame = ClusteredLighting::PerFrame;
 
 	/** @brief Populates and returns the per-frame constant buffer data for light visualization settings. */
 	PerFrame GetCommonBufferData();
 
-	struct alignas(16) StrictLightDataCB
-	{
-		uint NumStrictLights;
-		int RoomIndex;
-		uint ShadowBitMask;
-		uint FirstPerson;
-		float4 WorldEyePosition;
-		LightData StrictLights[15];
-	};
-	STATIC_ASSERT_ALIGNAS_16(StrictLightDataCB);
+	using StrictLightDataCB = ClusteredLighting::StrictLightDataCB;
 
 	StrictLightDataCB strictLightDataTemp;
 
+	ParticleLighting::Pipeline particleLighting;
+	std::atomic<uint32_t> clusteredLightCount{ 0 };
+	std::atomic<uint32_t> bufferedParticleLightCount{ 0 };
+
+	// JSON-placed light cache (rebuilt per frame); paired with the light runtime metadata.
+	Util::PlacedLightIntensity placedIntensity;
+
 	ConstantBuffer* strictLightDataCB = nullptr;
 
-	bool previousEnableLightsVisualisation = settings.EnableLightsVisualisation;
-	bool currentEnableLightsVisualisation = settings.EnableLightsVisualisation;
+	// Keep raw runtime check for ctor-time default before globals::ReInit().
+	int eyeCount = !REL::Module::IsVR() ? 1 : 2;
 
-	ID3D11ComputeShader* clusterBuildingCS = nullptr;
-	ID3D11ComputeShader* clusterCullingCS = nullptr;
+	// Debug-only visualization state. Lives on the instance rather than in
+	// Settings so it can't accidentally persist into a user's config: a
+	// shipped JSON with `EnableLightsVisualisation = true` would force every
+	// load to compile the heavier LLFDEBUG shader permutation. These reset to
+	// off on each session.
+	bool EnableLightsVisualisation = false;
+	uint LightsVisualisationMode = 0;
+	bool previousEnableLightsVisualisation = false;
+	bool currentEnableLightsVisualisation = false;
+
+	Util::LazyShader<ID3D11ComputeShader> clusterBuildingCS;
+	Util::LazyShader<ID3D11ComputeShader> clusterCullingCS;
+	Util::LazyShader<ID3D11ComputeShader> shadowDemandCS;
+	Util::LazyShader<ID3D11ComputeShader> shadowDepthPyramidCS;
 
 	ConstantBuffer* lightBuildingCB = nullptr;
 	ConstantBuffer* lightCullingCB = nullptr;
+	ConstantBuffer* shadowDemandCB = nullptr;
+	ConstantBuffer* shadowDepthPyramidCB = nullptr;
 
 	eastl::unique_ptr<Buffer> lights = nullptr;
 	eastl::unique_ptr<Buffer> clusters = nullptr;
-	eastl::unique_ptr<Buffer> lightIndexCounter = nullptr;
 	eastl::unique_ptr<Buffer> lightIndexList = nullptr;
 	eastl::unique_ptr<Buffer> lightGrid = nullptr;
 
+	// Depth extremes from ShadowDepthPyramidCS's exhaustive reduction, used
+	// by ShadowDemandCS for an occlusion test. Written then read same-frame.
+	eastl::unique_ptr<Buffer> tileDepthRange = nullptr;  // RWStructuredBuffer<float2>[clusterSize.x*clusterSize.y*eyes]
+	// GPU-measured per-slot occlusion demand, consumed by DemandSkipEligible
+	// to exempt an unseen light's shadow from this frame's redraw.
+	eastl::unique_ptr<Buffer> shadowDemand = nullptr;          // RWStructuredBuffer<uint>[MAX_SHADOW_DEMAND_SLOTS], DEFAULT+UAV
+	eastl::unique_ptr<Buffer> shadowDemandOverflow = nullptr;  // RWStructuredBuffer<uint>[1], DEFAULT+UAV
+	// Per-tile maxima plus the trailing cluster-saturation flag; the max is the
+	// magnitude signal a hard skip needs, which the sum conflates away.
+	// Per-slot lit blocks follow the saturation flag; match LIT_*_BASE in ShadowDemandCS.hlsl.
+	static constexpr uint32_t kShadowDemandLitMaxBase = MAX_SHADOW_DEMAND_SLOTS + 1;
+	static constexpr uint32_t kShadowDemandLitReasonBase = kShadowDemandLitMaxBase + MAX_SHADOW_DEMAND_SLOTS;
+	static constexpr uint32_t kShadowDemandLitSumBase = kShadowDemandLitReasonBase + MAX_SHADOW_DEMAND_SLOTS;
+	static constexpr uint32_t kShadowDemandLitTileBits = 11;
+	static constexpr uint32_t kShadowDemandMaxElements = kShadowDemandLitSumBase + MAX_SHADOW_DEMAND_SLOTS;
+	eastl::unique_ptr<Buffer> shadowDemandMax = nullptr;  // RWStructuredBuffer<uint>[kShadowDemandMaxElements], DEFAULT+UAV
+	// Spatial taps per tile per frame. Shipped at 1: more taps made the demand
+	// signal more sensitive to a flame's own flicker, worsening false skips --
+	// don't raise without new evidence. Must be a power of two in {1,2,4,8}:
+	// the jitter hash cycle (ShadowDemandCS.hlsl) advances every 8 taps.
+	static constexpr uint32_t kDemandTapCount = 1;
+	static constexpr uint32_t kShadowDemandRingSize = 3;
+	// Each slot holds the demand and max buffers, read together, and the TapCount dispatched with them --
+	// a live devbench override change mid-flight can't normalize with the wrong divisor.
+	Util::StagingReadbackRing<ID3D11Buffer, kShadowDemandRingSize, uint32_t, 2> shadowDemandReadback;
+	uint64_t shadowDemandFrameCounter = 0;
+	// Asymmetric EMA: instant attack, slow decay (a symmetric EMA stacks readback
+	// lag into visible lag after a camera turn). A slot with no reading yet must
+	// be treated as high demand, not 0.
+	std::array<float, MAX_SHADOW_DEMAND_SLOTS> shadowDemandEMA{};
+	bool shadowDemandEMAInitialized = false;
+	uint64_t shadowDemandLastLogFrame = 0;
+
+	// Unlike the EMA: raw last-drained reading, no temporal filter -- the streak
+	// filter needs each sample distinct (hence the serial) and needs to detect stalls.
+	std::array<uint32_t, MAX_SHADOW_DEMAND_SLOTS> shadowDemandMaxLatest{};
+	std::array<uint32_t, MAX_SHADOW_DEMAND_SLOTS> shadowDemandLitLatest{};
+	std::array<uint32_t, MAX_SHADOW_DEMAND_SLOTS> shadowDemandLitTile{};
+	std::array<uint32_t, MAX_SHADOW_DEMAND_SLOTS> shadowDemandLitReason{};
+	std::array<uint32_t, MAX_SHADOW_DEMAND_SLOTS> shadowDemandLitSum{};
+	bool shadowDemandClusterSaturated = false;
+	uint32_t shadowDemandSampleSerial = 0;
+	uint64_t shadowDemandLastDrainFrame = 0;
+	// kDemandStaleFrames is a frame count, so a faster frame rate can push
+	// every drain past it and silently report a null result.
+	uint32_t shadowDemandDrainLagMin = UINT32_MAX;
+	uint32_t shadowDemandDrainLagMax = 0;
+	uint64_t shadowDemandDrainLagSum = 0;
+	uint64_t shadowDemandDrainCount = 0;
+
+	// Debug-only, mirrors EnableLightsVisualisation: lives on the instance, not
+	// Settings, so it never persists into a shipped JSON or taxes every load.
+	bool ShadowDemandInstrumentation = false;
+
+	/** @brief Dispatches the Phase-0 shadow-demand instrumentation pass and, on
+	 *  a readback-ready frame, updates the CPU-side EMA and logs its distribution. */
+	void UpdateShadowDemand();
+
 	std::uint32_t lightCount = 0;
-	std::uint32_t particleLightCount = 0;
 	float lightsNear = 1;
 	float lightsFar = 16384;
 
-	RE::NiPoint3 eyePositionCached{};
+	RE::NiPoint3 eyePositionCached[2]{};
 	bool wasEmpty = false;
 	bool wasWorld = false;
 	bool wasFirstPerson = false;
 	RE::NiPoint3 previousWorldEyePosition{};
 	int previousRoomIndex = -1;
-	uint previousShadowBitMask = 0;
 
 	Util::FrameChecker frameChecker;
 
+	// Point/spot shadow resources (t102, t103 -- t100/t101 reserved for Grass Collision)
+	// shadowLights is lazily allocated in CopyShadowLightData() since shadowMapSlots
+	// is not known until Deferred::SetupResources() runs (after Feature::SetupResources()).
+	Buffer* shadowLights = nullptr;
+	uint32_t shadowLightsCapacity = 0;
+
+	// Per-frame shadow accounting (displayed in DrawSettings Statistics tree).
+	uint32_t shadowLightCount = 0;            // distinct lights processed (including dropped)
+	uint32_t shadowUnshadowedLightCount = 0;  // lights that exceeded slot capacity
+
+	/// Generate a text legend mapping each shadow-map slot index to its golden-ratio hue
+	/// and light type.  Used for RenderDoc capture comments when mode 8 is active.
+	std::string BuildShadowSlotColorLegend() const;
+
 	/** @brief Creates GPU buffers, compute shaders, and constant buffers for clustered lighting. */
 	virtual void SetupResources() override;
+	/** @brief Compiles (or re-lazily-compiles) the clustering and shadow-demand compute shaders. */
+	void CompileComputeShaders();
+	virtual void Reset() override;
+	virtual void OnSceneTransitionReset(bool opening) override;
+	virtual bool WantsRenderPassSkipHook() const override { return true; }
+	/** @copydoc Feature::ShouldSkipRenderPass */
+	virtual bool ShouldSkipRenderPass(const RE::BSRenderPass* a_pass) override;
+	/** @copydoc Feature::RegisterUxActions */
+	virtual void RegisterUxActions() override;
 
-	virtual void SaveSettings(json& o_json) override;
 	virtual void LoadSettings(json& o_json) override;
+	virtual void SaveSettings(json& o_json) override;
 	virtual void RestoreDefaultSettings() override;
+
+	/** @brief Live particle/clustered light counts, for devbench's openshaders.feature action=diagnostics. */
+	virtual json GetDiagnostics() override;
+
+	/** @brief Exposes ShadowDemandInstrumentation for devbench's openshaders.feature action=runtimeGet/runtimeSet. */
+	virtual json GetRuntimeFlags() override;
+	virtual bool SetRuntimeFlag(std::string_view name, bool value) override;
 
 	/** @brief Draws the ImGui settings UI for light limit fix configuration and debug visualization. */
 	virtual void DrawSettings() override;
-	virtual bool HasDebugSection() const override { return true; }
-	virtual void DrawDebugSection() override;
+	/** @brief Hub view: the raw caster-cull sliders only -- presets live in
+	 *  DrawPerformancePresets so they stay visible outside Advanced. Empty
+	 *  when Shadow Limit Fix is off -- nothing to tune. */
+	void DrawPerformanceSettings() override;
+	/** @brief Hub view: draws an indented "Shadow Limit Fix" subsection link (the feature
+	 *  is otherwise labeled by its real display name, matching every other hub entry)
+	 *  and a disabled-state note. The hub's own preset row already applies the profile
+	 *  to this feature via ApplyPerformanceProfile, so no buttons are duplicated here. */
+	void DrawPerformancePresets() override;
+	/** @brief Section header is this feature's real display name (matching every
+	 *  other hub entry); the Shadow Limit Fix naming lives in the subsection
+	 *  DrawPerformancePresets draws underneath it, not in this top-level label. */
+	std::string GetPerformanceSectionLabel() override { return GetDisplayName(); }
+	int GetPerformanceOrder() const override { return 25; }
+	/** @brief Maps the hub profile onto the same Caster Cull + Light Impact Floor
+	 *  presets DrawImpactCullControls' own Quality/Balanced/Performance buttons use. */
+	void ApplyPerformanceProfile(PerfProfile profile) override;
+	bool MatchesPerformanceProfile(PerfProfile profile) const override;
 	/** @brief Draws the debug overlay warning when light visualization is enabled. */
 	virtual void DrawOverlay() override;
 	/** @brief Returns whether the debug overlay should be displayed. */
-	virtual bool IsOverlayVisible() const override { return settings.EnableLightsVisualisation; }
+	virtual bool IsOverlayVisible() const override
+	{
+		return EnableLightsVisualisation || settings.ShowShadowOverlay ||
+		       ShadowCasterManager::HasSuppressedLights() || ShadowCasterManager::HasAnyOverrides();
+	}
 
 	/** @brief Installs shader setup geometry hooks and the inverse-square light creation and luminance hooks. */
 	virtual void PostPostLoad() override;
@@ -334,134 +304,32 @@ public:
 	virtual void ClearShaderCache() override;
 
 	/**
-	 * @brief Calculates the distance from the camera to a light for culling purposes.
-	 * @param a_lightPosition World-space position of the light.
-	 * @param a_radius The light's effective radius.
-	 * @return The effective distance for sorting/culling.
-	 */
-	float CalculateLightDistance(float3 a_lightPosition, float a_radius);
-	/**
 	 * @brief Sets the world-space position of a light relative to the cached eye position.
 	 * @param a_light The light data struct to update.
 	 * @param a_initialPosition The light's world-space position.
 	 * @param a_cached Whether to use the cached eye position or recompute it.
 	 */
 	void SetLightPosition(LightLimitFix::LightData& a_light, RE::NiPoint3 a_initialPosition, bool a_cached = true);
+
 	/** @brief Gathers all active scene lights and uploads them to the GPU light buffer. */
 	void UpdateLights();
+	std::array<ID3D11ShaderResourceView*, 3> GetClusterViews() const;
 	/** @brief Rebuilds the light cluster structure and performs GPU light culling. */
 	void UpdateStructure();
-	/** @brief Runs the light update and binds clustered light SRVs for the frame. */
-	virtual void Prepass() override;
-	/** @brief Copies the shadow maps the engine just rendered into the local shadow cache. */
 	virtual void EarlyPrepass() override;
 
-	eastl::vector<LocalShadowCaster> localShadowCasters;
-	ankerl::unordered_dense::map<RE::BSShadowLight*, uint32_t> localShadowCasterLookup;
-	eastl::vector<RE::BSShadowLight*> localShadowAllowed;
-	eastl::vector<RE::BSShadowLight*> localShadowSliceOwner;
-	struct LocalShadowActor
-	{
-		RE::NiPoint3 position;
-		float speed = 0.0f;
-	};
+	/** @brief Runs the light update and binds clustered light SRVs for the frame. */
+	virtual void Prepass() override;
+	void CopyShadowLightData();
+	/** @brief Binds this frame's point and spot light shadow data (t102-t104) to the compute stage; false when there is none to sample. */
+	bool BindShadowResourcesCS() const;
+	/** @brief Unbinds the compute-stage slots bound by BindShadowResourcesCS. */
+	void UnbindShadowResourcesCS() const;
 
-	eastl::vector<LocalShadowActor> localShadowActors;
-	ankerl::unordered_dense::map<RE::FormID, RE::NiPoint3> localShadowActorHistory;
-	ankerl::unordered_dense::map<RE::FormID, RE::NiPoint3> localShadowActorHistoryNext;
-	bool localShadowSelecting = false;
-	bool localShadowHooksInstalled = false;
-	/** @brief True inside the first-person pass, which rebases posAdjust, so shaders take the world eye from WorldEyePosition. */
-	bool localShadowFirstPersonPass = false;
-	uint32_t localShadowFrame = 0;
-	uint32_t localShadowEngineBudget = SHADOW_MASK_CHANNEL_COUNT - 1;
-	RE::NiPoint3 localShadowCameraPosition{};
+	// Shadow rendering helpers (implemented in LightLimitFix/ShadowRenderer.cpp)
 
-	eastl::unique_ptr<Texture2D> localShadowCache = nullptr;
-	eastl::unique_ptr<Buffer> localShadowBuffer = nullptr;
-	ConstantBuffer* localShadowCopyCB = nullptr;
-	ID3D11ComputeShader* localShadowCopyCS = nullptr;
-	bool localShadowCopyCSCompiled = false;
-	uint32_t localShadowCacheSlots = 0;
-	uint32_t localShadowRequestedSlots = 0;
-	uint32_t localShadowCacheResolution = 0;
-	uint32_t localShadowEngineResolution = 0;
-	DXGI_FORMAT localShadowCacheFormat = DXGI_FORMAT_UNKNOWN;
-	uint32_t localShadowEngineMipLevels = 1;
-	uint32_t localShadowEngineSlices = 0;
-	bool localShadowDirectCopy = false;
-	uint32_t localShadowAllocFailedFrame = 0;
-	RE::Setting* poissonRadiusScaleSetting = nullptr;
-	bool poissonRadiusScaleLookedUp = false;
-
-	uint32_t localShadowStatTracked = 0;
-	uint32_t localShadowStatCached = 0;
-	uint32_t localShadowStatRendered = 0;
-
-	/** @brief True when local shadows are enabled and their hooks were installed at startup. */
-	bool IsLocalShadowsEnabled() const { return settings.EnableLocalShadows && localShadowHooksInstalled; }
-	/** @brief True when local shadows are enabled and the cache texture exists. */
-	bool IsLocalShadowCacheActive() const { return IsLocalShadowsEnabled() && localShadowCache; }
-	/** @brief Draws the experimental local shadow settings. */
-	void DrawLocalShadowSettings();
-	void DrawLightAttachSettings();
-	/** @brief Compiles LocalShadowCopyCS and its constant buffer on first use; false when compilation failed. */
-	bool EnsureLocalShadowCopyShader();
-	/** @brief True when the engine found the caster in range within the camera hold window. */
-	static bool IsLocalShadowCasterInView(const LocalShadowCaster& a_caster, uint32_t a_frame);
-	/** @brief True when the caster's light sphere touched the view frustum within the screen hold window. */
-	static bool IsLocalShadowCasterOnScreen(const LocalShadowCaster& a_caster, uint32_t a_frame) { return a_frame - a_caster.lastOnScreenFrame <= LOCAL_SHADOW_SCREEN_HOLD_FRAMES; }
-	/** @brief Video memory of one cache slice; the cache format is always R16_UNORM or R32_FLOAT. */
-	static uint64_t GetLocalShadowSlotBytes(uint32_t a_resolution, DXGI_FORMAT a_format) { return static_cast<uint64_t>(a_resolution) * a_resolution * (a_format == DXGI_FORMAT_R16_UNORM ? 2 : 4); }
-	/** @brief Ramps from near 0 to 1 over LOCAL_SHADOW_FADE_IN_FRAMES after the caster's slot was first filled. */
-	static float GetLocalShadowFadeIn(const LocalShadowCaster& a_caster, uint32_t a_frame) { return std::min(static_cast<float>(a_frame - a_caster.shadowReadyFrame + 1) / LOCAL_SHADOW_FADE_IN_FRAMES, 1.0f); }
-
-	/**
-	 * @brief Picks which shadow casters the engine may render this frame so the cache covers every caster over time.
-	 * Runs before the engine selects its point/spot shadow-casting lights.
-	 */
-	void ScheduleLocalShadowCasters();
-	/** @brief Point/spot shadow maps the engine can render this frame: every mask channel, minus one when the sun takes a shadow map. */
-	static uint32_t GetEngineLocalShadowBudget();
-	/**
-	 * @brief Records the engine's own range test for a caster and hides casters not scheduled this frame.
-	 * @param a_light The shadow light being evaluated by the engine.
-	 * @param a_result The engine's UpdateCamera result.
-	 * @return The result the engine should see.
-	 */
-	bool FilterLocalShadowCaster(RE::BSShadowLight* a_light, const RE::NiCamera* a_camera, bool a_result);
-	/** @brief Copies this frame's engine shadow map slices into the cache and uploads the projection data. */
-	void CopyLocalShadowMaps();
-	/** @brief Binds the local shadow cache and projection buffer for pixel shaders. */
-	void BindLocalShadowResources();
-	/** @brief Creates or recreates the cache texture and projection buffer to match the settings and the engine shadow map. */
-	void EnsureLocalShadowResources(ID3D11Texture2D* a_engineShadowMaps);
-	/** @brief Releases the cache resources and forgets every slice assignment. */
-	void ReleaseLocalShadowResources();
-	/** @brief Finds a free cache slice or reclaims the least recently rendered reclaimable one; an actor-lit caster may take the least important static caster's slice. */
-	int32_t AcquireLocalShadowSlice(RE::BSShadowLight* a_light, uint32_t a_frame);
-	/** @brief True when taking a slice from this owner cannot remove a shadow that is on screen. */
-	static bool IsLocalShadowSliceReclaimable(const LocalShadowCaster* a_owner, uint32_t a_frame);
-	/** @brief Looks up the tracked caster entry for a light, or nullptr. */
-	LocalShadowCaster* FindLocalShadowCaster(RE::BSShadowLight* a_light);
-	/** @brief Flags a light as an engine shadow-mask light only when it owns one of the four mask channels. */
-	static void TryAssignShadowMask(LightData& a_light, RE::BSShadowLight* a_shadowLight);
-	/** @brief Returns the shadow mask channel of a light, or NO_SHADOW_MASK_INDEX when it has none. */
-	static uint32_t GetShadowMaskIndex(RE::BSShadowLight* a_shadowLight);
-	/** @brief True when the engine rendered this light's shadow map this frame; maskIndex alone goes stale once a light is removed. */
-	static bool IsShadowMapRendered(RE::ShadowSceneNode* a_shadowSceneNode, RE::BSShadowLight* a_shadowLight);
-	/**
-	 * @brief Engine light LOD fade (fLightLODStartFade to its end distance) for a light.
-	 * @param a_distanceSquared Squared camera distance minus the light's squared radius, as the engine measures it.
-	 */
-	static float GetLightLODDimmer(float a_distanceSquared);
-
-	/** @brief Adjusts the saturation of an RGB color value. */
-	static inline float3 Saturation(float3 color, float saturation);
 	/**
 	 * @brief Checks whether a BSLight is valid (non-null and not hidden).
-	 * @param a_light The light to validate.
-	 * @return True if the light is valid for processing.
 	 */
 	static inline bool IsValidLight(RE::BSLight* a_light);
 	/**
@@ -471,20 +339,45 @@ public:
 	 */
 	static inline bool IsGlobalLight(RE::BSLight* a_light);
 
-	struct Settings
+	struct Settings : ParticleLighting::Settings, Util::PlacedLightSettings
 	{
-		bool EnableParticleLights = true;
-		bool EnableParticleLightsCulling = true;
-		bool EnableLightsVisualisation = false;
-		uint LightsVisualisationMode = 0;
-		bool EnableLocalShadows = false;
-		uint LocalShadowSlots = 16;
-		uint LocalShadowResolution = 0;
-		uint LocalShadowSamples = 8;
-		float LocalShadowFilterScale = 1.0f;
+		bool EnableContactShadows = false;
+		// Max raymarch steps at zero depth; linearly ramps to 0 at MaxDistance.
+		uint ContactShadowMaxSteps = 4;
+		// View-space depth at which contact shadows fade fully off.
+		float ContactShadowMaxDistance = 1024.0f;
+		// Ray length toward each light in view-space units; grows with depth so the shadow
+		// keeps its screen-space size.
+		float ContactShadowLength = 8.0f;
+		// Assumed view-space thickness of a surface; a ray passing further behind one goes
+		// around it.
+		float ContactShadowDepthThickness = 16.0f;
+		// Skip contact shadows for CLUSTERED lights whose normalized distance falloff
+		// (1 - (lightDist/radius)^2) at the pixel is below this threshold. Strict
+		// lights always raymarch. 0 = never skip; 1 = always skip.
+		float ContactShadowMinIntensity = 0.25f;
+
+		/// Show the shadow caster overlay (suppression / debug-override table)
+		/// independently of the visualization mode and suppression state.
+		/// Without this, the overlay only appeared when a light was suppressed
+		/// or visualisation was active — making it hard to access the overlay's
+		/// debug controls (cycle button, solo, hover-pulse) in the default state.
+		bool ShowShadowOverlay = false;
+
+		// Shadow caster scheduling (ShadowCasterManager)
+		ShadowCasterManager::Settings ShadowSettings;
+
+		bool EnableParticleContactShadows = false;
+
+		/// Hair takes the directional shadow the deferred pass computed instead of the engine's cheaper forward lookup, so it is lit by the sun like the rest of the scene.
+		bool SunLitHair = true;
+
+		/// Widens a point light's shadow edge with the distance between caster and receiver, sized by the light's own size; 0 keeps every edge hard.
+		float SoftShadowScale = 0.0f;
 
 		// Light attach gate: skips the engine's per-frame attach walk for unchanged dynamic lights.
 		bool SkipRedundantLightAttach = true;
+		int LightAttachRefreshFrames = 60;
 	};
 
 	uint clusterSize[3] = { 16 };
@@ -505,85 +398,20 @@ public:
 	/** @brief Contains vtable hooks for BSLightingShader, BSEffectShader, and BSWaterShader geometry setup. */
 	struct Hooks
 	{
-		struct BSLightingShader_SetupGeometry
+		struct AIProcess_CalculateLightValue_GetLuminance
 		{
-			static void thunk(RE::BSShader* This, RE::BSRenderPass* Pass, uint32_t RenderFlags);
+			static float thunk(RE::ShadowSceneNode* shadowSceneNode,
+				RE::NiPoint3& targetPosition,
+				int& numHits,
+				float& sunLightLevel,
+				float& lightLevel,
+				RE::NiLight& refLight,
+				int32_t shadowBitMask);
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
-
-		struct BSEffectShader_SetupGeometry
-		{
-			static void thunk(RE::BSShader* This, RE::BSRenderPass* Pass, uint32_t RenderFlags);
-			static inline REL::Relocation<decltype(thunk)> func;
-		};
-
-		struct BSWaterShader_SetupGeometry
-		{
-			static void thunk(RE::BSShader* This, RE::BSRenderPass* Pass, uint32_t RenderFlags);
-			static inline REL::Relocation<decltype(thunk)> func;
-		};
-
-		template <int N>
-		struct ValidLight
-		{
-			static bool thunk(RE::BSShaderProperty* a_property, RE::BSLight* a_light)
-			{
-				return func(a_property, a_light) && (a_light->portalStrict || !a_light->portalGraph || a_light->IsShadowLight());
-			}
-			static inline REL::Relocation<decltype(thunk)> func;
-		};
-
-		using ValidLight1 = ValidLight<1>;
-		using ValidLight2 = ValidLight<2>;
-		using ValidLight3 = ValidLight<3>;
-
-		template <int N>
-		struct BSBatchRenderer_RenderPassImmediately
-		{
-			static void thunk(RE::BSRenderPass* a_pass, uint32_t a_technique, bool a_alphaTest, uint32_t a_renderFlags);
-			static inline REL::Relocation<decltype(thunk)> func;
-		};
-
-		using RenderPass1 = BSBatchRenderer_RenderPassImmediately<1>;
-		using RenderPass2 = BSBatchRenderer_RenderPassImmediately<2>;
-		using RenderPass3 = BSBatchRenderer_RenderPassImmediately<3>;
-		using RenderPass4 = BSBatchRenderer_RenderPassImmediately<4>;
-
-		struct BSGeometry_Destroy
-		{
-			static void thunk(RE::BSGeometry* This);
-			static inline REL::Relocation<decltype(thunk)> func;
-		};
-
-		struct CalculateActiveShadowCasterLights
-		{
-			static void thunk();
-			static inline REL::Relocation<decltype(thunk)> func;
-		};
-
-		struct Main_RenderFirstPersonView
-		{
-			static void thunk(bool a1, bool a2);
-			static inline REL::Relocation<decltype(thunk)> func;
-		};
-
-		struct BSShadowParabolicLight_UpdateCamera
-		{
-			static bool thunk(RE::BSShadowLight* This, const RE::NiCamera* a_camera);
-			static inline REL::Relocation<decltype(thunk)> func;
-		};
-
-		struct BSShadowFrustumLight_UpdateCamera
-		{
-			static bool thunk(RE::BSShadowLight* This, const RE::NiCamera* a_camera);
-			static inline REL::Relocation<decltype(thunk)> func;
-		};
-
-		static void Install();
-		/** @brief Installs the shadow caster rotation hooks; only called when local shadows are enabled at startup. */
-		static void InstallLocalShadows();
 	};
 
+	virtual bool SupportsVR() override { return true; };
 	virtual bool IsCore() const override { return true; }
 
 	/**
@@ -628,53 +456,5 @@ public:
 	};
 
 private:
-	static constexpr float DefaultCutoff = 0.05f;
-	static constexpr float DefaultShadowCasterCutoff = 0.022f;
-
-	static constexpr float Scale = 0.8f;
-	static constexpr float MetresToUnits = 70.f;
-	static constexpr float MetresToUnitsSq = MetresToUnits * MetresToUnits;
-	static constexpr float ScaledUnitsSq = Scale * MetresToUnitsSq;
-	static constexpr float FadeZoneBase = 4.5f * Scale * MetresToUnits;
-
 	static void SetExtLightData(RE::NiLight* niLight, const RE::TESObjectLIGH* ligh);
-
-	static inline float SmoothStep(float edge0, float edge1, float x);
-
-	VertexColorCacheEntry GetParticleLightConfig(RE::BSRenderPass* a_pass);
-	bool QueueParticleLight(RE::BSRenderPass* a_pass, VertexColorCacheEntry& a_reference);
-};
-
-template <>
-struct fmt::formatter<LightLimitFix::LightData>
-{
-	// Presentation format: 'f' - fixed.
-	char presentation = 'f';
-
-	// Parses format specifications of the form ['f'].
-	constexpr auto parse(format_parse_context& ctx) -> format_parse_context::iterator
-	{
-		auto it = ctx.begin(), end = ctx.end();
-		if (it != end && (*it == 'f'))
-			presentation = *it++;
-
-		// Check if reached the end of the range:
-		if (it != end && *it != '}')
-			throw format_error("invalid format");
-
-		// Return an iterator past the end of the parsed range:
-		return it;
-	}
-
-	// Formats the point p using the parsed format specification (presentation)
-	// stored in this formatter.
-	auto format(const LightLimitFix::LightData& l, format_context& ctx) const -> format_context::iterator
-	{
-		// ctx.out() is an output iterator to write to.
-		return fmt::format_to(ctx.out(), "{{address {:x} color {} radius {} posWS {}}}",
-			reinterpret_cast<uintptr_t>(&l),
-			(Vector3)l.color,
-			l.radius,
-			(Vector3)l.positionWS.data);
-	}
 };

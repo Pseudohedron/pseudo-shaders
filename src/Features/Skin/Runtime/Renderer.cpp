@@ -25,7 +25,7 @@ void Skin::SetupResources()
 	RestoreSampler();
 	detailSampler = nullptr;
 	PerGeometryCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<PerGeometryData>(), "Skin::PerGeometryCB");
-	perGeometryUploaded = false;
+	lastPerGeometryData.Reset();
 	D3D11_SAMPLER_DESC sampler{};
 	sampler.Filter = D3D11_FILTER_ANISOTROPIC;
 	sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
@@ -285,21 +285,29 @@ Skin::SkinData Skin::MakeData(const SkinMaterials::Material& a_material, bool a_
 		value = std::isfinite(value) ? std::clamp(value, field.minimum, field.maximum) : field.initial;
 	}
 	SkinData data{};
-	data.skinParams = { p[Parameter::Roughness], p[Parameter::SecondaryRoughness], p[Parameter::SpecularTextureMultiplier], float(settings.EnableSkin) };
-	data.skinParams2 = { p[Parameter::SecondarySpecularStrength], settings.ExtraSkinWetness, p[Parameter::Reflectance], p[Parameter::BaseColorMultiplier] };
+	data.skinParams = float4{ p[Parameter::Roughness], p[Parameter::SecondaryRoughness], p[Parameter::SpecularTextureMultiplier], float(settings.EnableSkin) };
+	data.skinParams2 = float4{ p[Parameter::SecondarySpecularStrength], settings.ExtraSkinWetness, p[Parameter::Reflectance], p[Parameter::BaseColorMultiplier] };
 	const float bodyTiling = a_head ? 1.0f : p[Parameter::BodyTilingMultiplier];
-	data.skinDetailParams = { p[Parameter::DetailTiling] * bodyTiling, bodyTiling, p[Parameter::DetailStrength], float(p[Parameter::DetailEnabled] != 0) };
-	data.sssParams = { p[Parameter::Transmission], p[Parameter::TransmissionDepth], p[Parameter::SSSAmount], p[Parameter::TransmissionEnabled] };
-	data.fuzzParams = { p[Parameter::Fuzz], p[Parameter::FuzzRoughness], p[Parameter::FuzzF0], p[Parameter::ExtraEdgeRoughness] };
-	data.physicalParams = { p[Parameter::PhysicalMainRoughnessMultiplier], p[Parameter::PhysicalSecondRoughnessMultiplier], p[Parameter::PhysicalSpecularStrength], p[Parameter::WetResponse] };
+	data.skinDetailParams = float4{ p[Parameter::DetailTiling] * bodyTiling, bodyTiling, p[Parameter::DetailStrength], float(p[Parameter::DetailEnabled] != 0) };
+	data.sssParams = float4{ p[Parameter::Transmission], p[Parameter::TransmissionDepth], p[Parameter::SSSAmount], p[Parameter::TransmissionEnabled] };
+	data.fuzzParams = float4{ p[Parameter::Fuzz], p[Parameter::FuzzRoughness], p[Parameter::FuzzF0], p[Parameter::ExtraEdgeRoughness] };
+	data.physicalParams = float4{ p[Parameter::PhysicalMainRoughnessMultiplier], p[Parameter::PhysicalSecondRoughnessMultiplier], p[Parameter::PhysicalSpecularStrength], p[Parameter::WetResponse] };
 	data.wetParams = settings.WetParams;
 	return data;
+}
+
+const Skin::SkinData& Skin::DefaultData(bool a_head)
+{
+	return defaultData.Get(revision, [this] {
+		const auto material = Resolve({}, settings.DefaultProfile);
+		return std::array{ MakeData(material, false), MakeData(material, true) };
+	})[a_head];
 }
 
 Skin::SkinData Skin::GetCommonBufferData()
 {
 	std::lock_guard lock(mutex);
-	return MakeData(Resolve({}, settings.DefaultProfile), false);
+	return DefaultData(false);
 }
 
 void Skin::RestoreSampler()
@@ -322,7 +330,7 @@ void Skin::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 	if (!PerGeometryCB)
 		return;
 	PerGeometryData data{};
-	data.profile = MakeData(Resolve({}, settings.DefaultProfile), false);
+	data.profile = DefaultData(false);
 	data.profile.skinParams.w = 0;
 	if (a_pass && a_pass->geometry && !SkinSurfaces::IsRaceMenuOverlay(a_pass->geometry, a_pass->shaderProperty)) {
 		// GetWetness walks the parent chain to find the actor; skip statics, which are never skinned.
@@ -330,7 +338,7 @@ void Skin::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 			data.skinPerGeometry = GetWetness(a_pass->geometry);
 		if (SkinMaterials::IsCompatible(a_pass->shaderProperty)) {
 			auto& entry = Observe(a_pass->geometry, a_pass->shaderProperty);
-			data.profile = MakeData(Resolve({}, settings.DefaultProfile), entry.head);
+			data.profile = DefaultData(entry.head);
 			data.profile.skinDetailParams.w = 0;
 			if (entry.ready && entry.revision == revision && entry.characterRevision == characterRevision) {
 				data.profile = MakeData(entry.effective, entry.head);
@@ -338,21 +346,20 @@ void Skin::BSLightingShader_SetupGeometry(RE::BSRenderPass* a_pass)
 					if (entry.textures[i] && (i == 2 || !entry.textures[i]->resource.reconstructNormal))
 						pendingViews[i] = entry.textures[i]->resource.view;
 				}
-				data.materialFlags = { float(bool(pendingViews[0])), float(bool(pendingViews[1])),
+				data.materialFlags = float4{ float(bool(pendingViews[0])), float(bool(pendingViews[1])),
 					float(entry.textures[2] && entry.textures[2]->resource.reconstructNormal), float(entry.thickness) };
 				if (!pendingViews[2])
 					data.profile.skinDetailParams.w = 0;
 				if (editor.open && editor.previewWetness >= 0 &&
 					((!editor.draftKey.empty() && (entry.activeKey == editor.draftKey || entry.diffuseKey == editor.draftKey || entry.normalKey == editor.draftKey)) ||
 						(!entry.target.empty() && entry.target == editor.draftTarget.key)))
-					data.skinPerGeometry = { editor.previewWetness, 0, 0, 0 };
+					data.skinPerGeometry = float4{ editor.previewWetness, 0, 0, 0 };
 			}
 		}
 	}
-	if (!perGeometryUploaded || std::memcmp(&data, &uploadedPerGeometryData, sizeof(data)) != 0) {
+	if (lastPerGeometryData.Differs(data)) {
 		PerGeometryCB->Update(data);
-		uploadedPerGeometryData = data;
-		perGeometryUploaded = true;
+		lastPerGeometryData.Record(data);
 	}
 	ID3D11Buffer* buffer = PerGeometryCB->CB();
 	globals::d3d::context->PSSetConstantBuffers(7, 1, &buffer);

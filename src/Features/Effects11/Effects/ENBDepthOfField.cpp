@@ -3,16 +3,25 @@
 #include "../EffectManager.h"
 #include "../SettingManager.h"
 #include "../TextureManager.h"
+#include "Globals.h"
 #include "State.h"
+#include "Utils/D3D.h"
+#include "Utils/Game.h"
+
+#include <algorithm>
+#include <array>
+#include <ranges>
 
 static constexpr std::array<std::string_view, 3> FocusTechniques = { "Aperture", "ReadFocus", "Focus" };
 
 bool ENBDepthOfField::Apply()
 {
-	historyValid = false;
+	historyValid.fill(false);
+	historyIndex.fill(0);
+	apertureSRV.fill(nullptr);
+	apertureFrame.fill(UINT32_MAX);
 	const bool applied = EffectBase::Apply();
 
-	// Lowest name keeps the fallback deterministic across unordered_map iteration
 	fallbackTechnique.clear();
 	for (const auto& name : techniques | std::views::keys)
 		if (std::ranges::find(FocusTechniques, name) == FocusTechniques.end() && (fallbackTechnique.empty() || name < fallbackTechnique))
@@ -29,7 +38,10 @@ void ENBDepthOfField::Execute()
 	if (!renderer)
 		return;
 
-	auto& textureMain = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
+	auto& manager = EffectManager::GetSingleton();
+	const auto eye = std::max(0, manager.currentEyeIndex);
+	const std::string suffix = eye == 1 ? "Right" : "";
+	auto& textureMain = manager.GetTextureOriginal();
 	if (!textureMain.texture || !textureMain.SRV)
 		return;
 
@@ -38,30 +50,28 @@ void ENBDepthOfField::Execute()
 	if (!textureHDRTemp || !textureHDRTemp2)
 		return;
 
-	const bool swap = (textureManager.GetTextureSwap() & 1) != 0;
+	const bool swap = historyIndex[eye] != 0;
 
-	auto& textureApertureRead = effectTextureCache[swap ? "TextureApertureSwap" : "TextureAperture"];
-	auto& textureApertureWrite = effectTextureCache[swap ? "TextureAperture" : "TextureApertureSwap"];
-	auto& textureReadFocus = effectTextureCache["TextureReadFocus"];
-	auto& textureFocusRead = effectTextureCache[swap ? "TextureFocusSwap" : "TextureFocus"];
-	auto& textureFocusWrite = effectTextureCache[swap ? "TextureFocus" : "TextureFocusSwap"];
+	auto& textureApertureRead = effectTextureCache[std::string(swap ? "TextureApertureSwap" : "TextureAperture") + suffix];
+	auto& textureApertureWrite = effectTextureCache[std::string(swap ? "TextureAperture" : "TextureApertureSwap") + suffix];
+	auto& textureReadFocus = effectTextureCache[std::string("TextureReadFocus") + suffix];
+	auto& textureFocusRead = effectTextureCache[std::string(swap ? "TextureFocusSwap" : "TextureFocus") + suffix];
+	auto& textureFocusWrite = effectTextureCache[std::string(swap ? "TextureFocus" : "TextureFocusSwap") + suffix];
 
 	if (!textureApertureRead.srv || !textureApertureWrite.rtv || !textureReadFocus.rtv ||
 		!textureFocusRead.srv || !textureFocusWrite.rtv)
 		return;
 
-	// Fresh textures hold undefined data; UpdateEffectVariables also skips history blending this frame
-	if (!historyValid) {
+	if (!historyValid[eye]) {
 		static constexpr float clearColor[4] = {};
 		globals::d3d::context->ClearRenderTargetView(textureApertureRead.rtv.get(), clearColor);
 		globals::d3d::context->ClearRenderTargetView(textureFocusRead.rtv.get(), clearColor);
 	}
 
 	SetShaderResourceVariable("TexturePrevious", textureApertureRead.srv.get());
-	// Publish the aperture only when the pass wrote it; an effect without a valid Aperture technique leaves it unwritten
 	if (ExecuteTechnique("Aperture", textureApertureWrite)) {
-		apertureSRV = textureApertureWrite.srv.get();
-		apertureFrame = globals::state->frameCount;
+		apertureSRV[eye] = textureApertureWrite.srv.get();
+		apertureFrame[eye] = globals::state->frameCount;
 	}
 
 	SetShaderResourceVariable("TextureAperture", textureApertureWrite.srv.get());
@@ -70,17 +80,20 @@ void ENBDepthOfField::Execute()
 	SetShaderResourceVariable("TexturePrevious", textureFocusRead.srv.get());
 	SetShaderResourceVariable("TextureCurrent", textureReadFocus.srv.get());
 	ExecuteTechnique("Focus", textureFocusWrite);
-	historyValid = true;
+	historyIndex[eye] ^= 1;
+	historyValid[eye] = true;
 
 	SetShaderResourceVariable("TextureFocus", textureFocusWrite.srv.get());
-	SetShaderResourceVariable("TextureOriginal", REX::W32::AsReal(textureMain.SRV));
+	SetShaderResourceVariable("TextureOriginal", Util::AsReal(textureMain.SRV));
 
 	const auto technique = selectedTechniqueIndex < uiTechniques.size() ? GetSelectedTechnique() : fallbackTechnique;
-	auto [executed, inOutput, inTemp] = ExecuteTechniqueSequence(technique, REX::W32::AsReal(textureMain.SRV), *textureHDRTemp, *textureHDRTemp2);
+	auto [executed, inOutput, inTemp] = ExecuteTechniqueSequence(technique, Util::AsReal(textureMain.SRV), *textureHDRTemp, *textureHDRTemp2);
 
 	if (executed && (inOutput || inTemp)) {
 		auto* result = inOutput ? textureHDRTemp : textureHDRTemp2;
-		EffectManager::GetSingleton().CopyToTarget(result->texture.get(), result->srv.get(), REX::W32::AsReal(textureMain.texture), REX::W32::AsReal(textureMain.RTV));
+		manager.CopyTexture(manager.GetEyeCroppedSRV(*result), Util::AsReal(textureMain.RTV), false);
+		ID3D11RenderTargetView* nullRTV = nullptr;
+		globals::d3d::context->OMSetRenderTargets(1, &nullRTV, nullptr);
 	}
 }
 
@@ -95,39 +108,38 @@ void ENBDepthOfField::UpdateEffectVariables()
 		idsCached = true;
 	}
 
-	// DOF runs before adaptation, so only last frame's result exists yet; a failed
-	// enbadaptation.fx never writes it
 	ID3D11ShaderResourceView* adaptationSRV = nullptr;
-	if (idEnableAdaptation != 0xFFFFFFFF && settingManager.GetValue<bool>(idEnableAdaptation) && EffectManager::GetSingleton().enbAdaptation.IsCompiled()) {
-		auto& textureManager = TextureManager::GetSingleton();
-		auto* texture = textureManager.FindCommonTexture((textureManager.GetTextureSwap() & 1) ? "TextureAdaptationSwap" : "TextureAdaptation");
-		adaptationSRV = texture ? texture->srv.get() : nullptr;
+	if (idEnableAdaptation != 0xFFFFFFFF && settingManager.GetValue<bool>(idEnableAdaptation)) {
+		adaptationSRV = EffectManager::GetSingleton().enbAdaptation.GetHistorySRV();
 	}
 	SetShaderResourceVariable("TextureAdaptation", adaptationSRV);
 
 	const float deltaTime = globals::game::deltaTime ? (*globals::game::deltaTime) : 0.0f;
-	auto blendFactor = [&](uint32_t settingID) {
-		const float time = settingManager.GetValue<float>(settingID);
-		return historyValid ? std::clamp(time > 0.0f ? deltaTime / time : 1.0f, 0.0f, 1.0f) : 1.0f;
-	};
+	const float apertureTime = settingManager.GetValue<float>(idApertureTime);
+	const float focusingTime = settingManager.GetValue<float>(idFocusingTime);
 
+	const auto eye = std::max(0, EffectManager::GetSingleton().currentEyeIndex);
 	float4 dofParameters{};
-	dofParameters.z = blendFactor(idApertureTime);
-	dofParameters.w = blendFactor(idFocusingTime);
+	dofParameters.z = historyValid[eye] ? std::clamp((apertureTime > 0.0f) ? (deltaTime / apertureTime) : 1.0f, 0.0f, 1.0f) : 1.0f;
+	dofParameters.w = historyValid[eye] ? std::clamp((focusingTime > 0.0f) ? (deltaTime / focusingTime) : 1.0f, 0.0f, 1.0f) : 1.0f;
 
 	SetVectorVariable("DofParameters", &dofParameters, sizeof(dofParameters));
 }
 
 ID3D11ShaderResourceView* ENBDepthOfField::GetApertureSRV() const
 {
-	return apertureFrame == globals::state->frameCount ? apertureSRV : nullptr;
+	const auto eye = std::max(0, EffectManager::GetSingleton().currentEyeIndex);
+	return apertureFrame[eye] == globals::state->frameCount ? apertureSRV[eye] : nullptr;
 }
 
 void ENBDepthOfField::CreateEffectTextures()
 {
-	effectTextureCache["TextureAperture"] = CreateTexture(1, 1, DXGI_FORMAT_R32_FLOAT, "ENBDepthOfField::TextureAperture");
-	effectTextureCache["TextureApertureSwap"] = CreateTexture(1, 1, DXGI_FORMAT_R32_FLOAT, "ENBDepthOfField::TextureApertureSwap");
-	effectTextureCache["TextureReadFocus"] = CreateTexture(16, 16, DXGI_FORMAT_R32_FLOAT, "ENBDepthOfField::TextureReadFocus");
-	effectTextureCache["TextureFocus"] = CreateTexture(1, 1, DXGI_FORMAT_R32_FLOAT, "ENBDepthOfField::TextureFocus");
-	effectTextureCache["TextureFocusSwap"] = CreateTexture(1, 1, DXGI_FORMAT_R32_FLOAT, "ENBDepthOfField::TextureFocusSwap");
+	for (uint32_t eye = 0; eye < Util::EyeCount(); ++eye) {
+		const std::string suffix = eye == 1 ? "Right" : "";
+		effectTextureCache["TextureAperture" + suffix] = CreateTexture(1, 1, DXGI_FORMAT_R32_FLOAT, "ENBDepthOfField::TextureAperture" + suffix);
+		effectTextureCache["TextureApertureSwap" + suffix] = CreateTexture(1, 1, DXGI_FORMAT_R32_FLOAT, "ENBDepthOfField::TextureApertureSwap" + suffix);
+		effectTextureCache["TextureReadFocus" + suffix] = CreateTexture(16, 16, DXGI_FORMAT_R32_FLOAT, "ENBDepthOfField::TextureReadFocus" + suffix);
+		effectTextureCache["TextureFocus" + suffix] = CreateTexture(1, 1, DXGI_FORMAT_R32_FLOAT, "ENBDepthOfField::TextureFocus" + suffix);
+		effectTextureCache["TextureFocusSwap" + suffix] = CreateTexture(1, 1, DXGI_FORMAT_R32_FLOAT, "ENBDepthOfField::TextureFocusSwap" + suffix);
+	}
 }

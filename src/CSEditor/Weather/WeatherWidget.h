@@ -97,7 +97,7 @@ public:
 	/** @brief Renders the full weather editor UI with tabs for properties, DALC, atmosphere, clouds, fog, and records. */
 	void DrawWidget() override;
 
-	/** @brief Opens and focuses the window on its Scene Manager tab. */
+	/** @brief Opens the standalone Scene Manager page. */
 	void OpenSceneManagerTab();
 
 	/** @brief Returns the human-readable widget type name for window sizing. */
@@ -138,14 +138,9 @@ public:
 	void Delete() override;
 
 	/** @brief Restored form references are only read when the weather reinitializes. */
-	void RestoreEdits(const UndoHistory::Snapshot& snapshot) override
-	{
-		pendingReinit = true;
-		SettingsWidget::RestoreEdits(snapshot);
-	}
+	void RestoreEdits(const UndoHistory::Snapshot& snapshot) override;
 
 private:
-	void NavigateToSearchResult(const SearchResult& result) override;
 	void InitializeInheritFlags();
 	void DrawDALCSettings();
 	void DrawWeatherColorSettings();

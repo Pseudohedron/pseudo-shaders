@@ -56,6 +56,8 @@ namespace FeatureIssues
 			OBSOLETE,          // Known obsolete feature with replacement info
 			VERSION_MISMATCH,  // Feature exists but version is incompatible
 			BASELINE_FAILED,   // Baseline preset file failed to load or apply
+			OVERRIDE_FAILED,   // Installed override file failed to load or apply
+			CONFLICT,          // A mod that cannot coexist with the feature was detected
 			UNKNOWN            // Feature not recognized by this CS version
 		};
 
@@ -66,8 +68,12 @@ namespace FeatureIssues
 		bool IsObsolete() const { return issueType == IssueType::OBSOLETE; }
 		/** @brief Checks if issue type is VERSION_MISMATCH. */
 		bool IsVersionMismatch() const { return issueType == IssueType::VERSION_MISMATCH; }
+		/** @brief Checks if an installed override failed to load or apply. */
+		bool IsOverrideFailed() const { return issueType == IssueType::OVERRIDE_FAILED; }
 		/** @brief Checks if issue type is BASELINE_FAILED. */
 		bool IsBaselineFailed() const { return issueType == IssueType::BASELINE_FAILED; }
+		/** @brief Checks if issue type is CONFLICT. */
+		bool IsConflict() const { return issueType == IssueType::CONFLICT; }
 		/** @brief Checks if issue type is UNKNOWN. */
 		bool IsUnknown() const { return issueType == IssueType::UNKNOWN; }
 		/** @brief Checks whether a replacement feature is specified. */
@@ -83,6 +89,9 @@ namespace FeatureIssues
 	 */
 	const std::vector<FeatureIssueInfo>& GetFeatureIssues();
 
+	/** @brief Returns a thread-safe snapshot of the display names of rejected features. */
+	std::vector<std::string> GetRejectedFeatureNames();
+
 	/**
 	 * Clear the list of feature issues (useful after cleanup operations)
 	 */
@@ -93,6 +102,12 @@ namespace FeatureIssues
 	 * @return true if there are any feature issues that need attention
 	 */
 	bool HasFeatureIssues();
+
+	/**
+	 * Count the issues that mean a feature failed to load, which excludes conflicts
+	 * with other mods (those are expected and need no action before compiling).
+	 */
+	size_t CountLoadFailures();
 
 	/**
 	 * Check if any obsolete features that modified shader directory are present
@@ -139,7 +154,7 @@ namespace FeatureIssues
 	 */
 	void DrawFeatureIssuesUI();
 
-	/** @brief The cleanup steps the actions card supports, as one tooltip text. */
+	/** @brief Shared cleanup guidance for feature issue views. */
 	std::string GetCleanupGuide();
 
 	/**
@@ -177,7 +192,7 @@ namespace FeatureIssues
 	 *
 	 * This function scans the Data/Shaders/Features/ directory for INI files that
 	 * correspond to features not currently in the active feature list (e.g., obsolete
-	 * features, unknown features). It identifies whether
+	 * features, VR features in non-VR mode, unknown features). It identifies whether
 	 * these orphaned INI files are known obsolete features or completely unknown features
 	 * and adds them to the feature issues tracking system.
 	 *

@@ -1,6 +1,8 @@
 #include "GrassMeshLibrary.h"
 #include "Features/GrassLighting.h"
+#include "GpuPass.h"
 #include "TruePBR/BSLightingShaderMaterialPBR.h"
+#include "Utils/D3D.h"
 
 GrassMeshLibrary::~GrassMeshLibrary()
 {
@@ -105,7 +107,7 @@ ID3D11ShaderResourceView* GrassMeshLibrary::GetTextureClassification(RE::NiSourc
 
 	auto& entry = found->second;
 	auto* rt = tex ? tex->rendererTexture : nullptr;
-	auto* resourceView = rt ? REX::W32::AsReal(rt->resourceView) : nullptr;
+	auto* resourceView = rt ? Util::AsReal(rt->resourceView) : nullptr;
 	if (entry.normalLength && entry.resourceView == resourceView) {
 		return entry.normalLength->srv.get();
 	}
@@ -135,6 +137,7 @@ ID3D11ShaderResourceView* GrassMeshLibrary::GetTextureClassification(RE::NiSourc
 			return nullptr;
 		}
 	}
+	CS_GPU_PASS("GrassOptimizations::DetectComplex");
 	// The previous grass draw may still have this result bound for reading.
 	ID3D11ShaderResourceView* nullSRV = nullptr;
 	ctx->VSSetShaderResources(5, 1, &nullSRV);
@@ -161,7 +164,7 @@ ID3D11ComputeShader* GrassMeshLibrary::GetDetectCS()
 
 		if (!detectCS) {
 			detectCSFailed = true;
-			logger::error("[GRASS OPTIMIZATIONS] detect CS load failed — complex detection disabled");
+			logger::error("[GRASS OPTIMIZATIONS] detect CS load failed â€” complex detection disabled");
 		}
 	}
 
@@ -283,8 +286,8 @@ void GrassMeshLibrary::LoadLODMesh(LODMesh& entry, const std::string& stem, LODT
 			auto* rd = grd.rendererData;
 
 			if (rd && rd->vertexBuffer && rd->indexBuffer) {
-				entry.vertexBuffer = reinterpret_cast<ID3D11Buffer*>(rd->vertexBuffer);
-				entry.indexBuffer = reinterpret_cast<ID3D11Buffer*>(rd->indexBuffer);
+				entry.vertexBuffer = Util::AsReal(rd->vertexBuffer);
+				entry.indexBuffer = Util::AsReal(rd->indexBuffer);
 				// Match the source grass instancing flags while retaining the LOD vertex format.
 				entry.vertexDesc = *reinterpret_cast<const uint64_t*>(&grd.vertexDesc) | 0x8000000000000080ull;
 				entry.vertexStride = VertexStrideFromDesc(entry.vertexDesc);

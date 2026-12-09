@@ -8,12 +8,20 @@
 #include "ThemeManager.h"
 #include "Utils/UI.h"
 
+#include <algorithm>
 #include <format>
 
 namespace MenuFonts::Selector
 {
 	namespace
 	{
+		void SetFontComboWidth(const char* label)
+		{
+			const float labelWidth = ImGui::CalcTextSize(label, nullptr, true).x + ImGui::GetStyle().ItemInnerSpacing.x;
+			const float available = std::max(ImGui::GetFrameHeight(), ImGui::GetContentRegionAvail().x - labelWidth);
+			ImGui::SetNextItemWidth(std::min(ThemeManager::Constants::FONT_SELECTOR_WIDTH_EM * ImGui::GetFontSize(), available));
+		}
+
 		/// "<Role> <Suffix>" label with a unique ID suffix, e.g. "Body Family##3".
 		std::string RoleLabel(const char* key, const char* fallback, std::string_view roleDisplayName, size_t roleIndex)
 		{
@@ -49,7 +57,7 @@ namespace MenuFonts::Selector
 			ImGui::PushID(family.name.c_str());
 			const Util::Fonts::StyleInfo* previewStyle = ResolveFamilyDefaultStyle(family);
 			ImFontGuard previewFont(previewStyle ? GetPreviewFont(previewStyle->file) : nullptr);
-			const bool clicked = Util::Selectable(family.displayName.c_str(), isSelected);
+			const bool clicked = Util::RoundedSelectable(family.displayName.c_str(), isSelected);
 			ImGui::PopID();
 			return clicked;
 		}
@@ -58,7 +66,7 @@ namespace MenuFonts::Selector
 		{
 			ImGui::PushID(styleInfo.file.c_str());
 			ImFontGuard previewFont(GetPreviewFont(styleInfo.file));
-			const bool clicked = Util::Selectable(styleInfo.displayName.c_str(), isSelected);
+			const bool clicked = Util::RoundedSelectable(styleInfo.displayName.c_str(), isSelected);
 			ImGui::PopID();
 			return clicked;
 		}
@@ -76,8 +84,9 @@ namespace MenuFonts::Selector
 			const char* familyPreview = catalog.families.empty() ? T("menu.settings.no_families", "No families") : catalog.families[familyIndex].displayName.c_str();
 			const std::string familyLabel = RoleLabel("menu.settings.font_family_label", "{role} Family", roleDisplayName, roleIndex);
 
-			ImFontGuard rolePreviewFont(menu.GetFont(role));
+			ImFontGuard controlFont(menu.GetFont(Menu::FontRole::Body));
 			ImGui::PushID("Family");
+			SetFontComboWidth(familyLabel.c_str());
 			if (!ImGui::BeginCombo(familyLabel.c_str(), familyPreview)) {
 				ImGui::PopID();
 				return;
@@ -130,8 +139,9 @@ namespace MenuFonts::Selector
 			const char* stylePreview = selectedFamily.styles.empty() ? T("menu.settings.no_styles", "No styles") : selectedFamily.styles[styleIndex].displayName.c_str();
 			const std::string styleLabel = RoleLabel("menu.settings.font_style_label", "{role} Style", roleDisplayName, roleIndex);
 
-			ImFontGuard rolePreviewFont(menu.GetFont(role));
+			ImFontGuard controlFont(menu.GetFont(Menu::FontRole::Body));
 			ImGui::PushID("Style");
+			SetFontComboWidth(styleLabel.c_str());
 			if (!ImGui::BeginCombo(styleLabel.c_str(), stylePreview)) {
 				ImGui::PopID();
 				return;
@@ -169,8 +179,10 @@ namespace MenuFonts::Selector
 		auto& roleSettings = themeSettings.FontRoles[roleIndex];
 		const auto& descriptor = Menu::FontRoleDescriptors[roleIndex];
 
+		const std::string_view roleName = descriptor.displayName;
+
 		int familyIndex = Util::Fonts::FindFamilyIndex(catalog, roleSettings.Family);
-		RenderFamilyCombo(menu, themeSettings, roleSettings, catalog, role, roleIndex, descriptor.displayName, familyIndex);
+		RenderFamilyCombo(menu, themeSettings, roleSettings, catalog, role, roleIndex, roleName, familyIndex);
 
 		const Util::Fonts::FamilyInfo* selectedFamily =
 			catalog.families.empty() ? nullptr : &catalog.families[familyIndex];
@@ -178,11 +190,13 @@ namespace MenuFonts::Selector
 		if (selectedFamily && selectedFamily->styles.empty()) {
 			Util::Text::Warning("%s", T("menu.settings.no_style_variants", "No style variants found for this family."));
 		} else if (selectedFamily) {
-			int styleIndex = Util::Fonts::FindStyleIndex(*selectedFamily, roleSettings.Style);
-			RenderStyleCombo(menu, themeSettings, roleSettings, *selectedFamily, role, roleIndex, descriptor.displayName, styleIndex);
+			const auto selectedStyle = std::find_if(selectedFamily->styles.begin(), selectedFamily->styles.end(),
+				[&](const auto& style) { return style.file == roleSettings.File; });
+			int styleIndex = selectedStyle != selectedFamily->styles.end() ? static_cast<int>(selectedStyle - selectedFamily->styles.begin()) : Util::Fonts::FindStyleIndex(*selectedFamily, roleSettings.Style);
+			RenderStyleCombo(menu, themeSettings, roleSettings, *selectedFamily, role, roleIndex, roleName, styleIndex);
 		}
 
-		const std::string scaleLabel = RoleLabel("menu.settings.font_scale_label", "{role} Scale", descriptor.displayName, roleIndex);
+		const std::string scaleLabel = RoleLabel("menu.settings.font_scale_label", "{role} Scale", roleName, roleIndex);
 		if (ImGui::SliderFloat(scaleLabel.c_str(), &roleSettings.SizeScale, ThemeManager::Constants::FONT_ROLE_SCALE_MIN, ThemeManager::Constants::FONT_ROLE_SCALE_MAX, "%.2fx", ImGuiSliderFlags_AlwaysClamp)) {
 			MenuFonts::GetAtlasState().pendingFontReload = true;
 		}

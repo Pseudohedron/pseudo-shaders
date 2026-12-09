@@ -40,17 +40,20 @@ struct LightEditor : ExternalTool
 	bool ApplyOverrides(RE::NiLight* niLight, LLFCommon::RuntimeLightDataExt* runtimeData) const;
 
 	const char* GetTargetName() const override { return "Light Placer"; }
-	std::string DescribeChanges() const override { return selected.name; }
+	std::string DescribeChanges() const override;
 	/** @brief Whether the selected light differs from its state at selection, in anything Reset would put back. */
 	bool HasUnwrittenChanges() const override;
 	/** @brief A Light Placer light with a matching JSON entry; other lights' edits are previews only. */
-	bool CanWriteChanges() const override { return lpInfo.isLPLight && lpMatchFound; }
+	bool CanWriteChanges() const override { return selected.isSelected && lpInfo.isLPLight && lpMatchFound; }
 	/** @brief Writes the selected light to its Light Placer entry, as Write to Light Placer does. */
 	bool WriteChanges() override;
 	void DiscardChanges() override { ResetOverrides(); }
 
 	/** @brief The undo target for the selected light's edits; it lapses once another light is selected. */
 	UndoHistory::Target MakeUndoTarget();
+
+	/** @brief Counts down a pending refresh and fires the deferred Enable; call once per frame before any early-out. */
+	void UpdateRefRefresh();
 
 private:
 	struct LightInfo
@@ -73,7 +76,7 @@ private:
 
 		bool operator==(const LightInfo& other) const noexcept
 		{
-			return id == other.id && index == other.index;
+			return id == other.id && index == other.index && (!(isOther || other.isOther) || ptr == other.ptr);
 		}
 	};
 
@@ -163,6 +166,9 @@ private:
 	std::vector<LightInfo> lights = {};
 	std::unordered_map<RE::TESObjectREFR*, uint32_t> lightsAttached = {};
 
+	std::uint64_t selectionGeneration = 0;
+	void InvalidateUndoHistory();
+
 	LightInfo selected = {};
 	LightInfo previous = {};
 	LightInfo savedSelection = {};
@@ -245,8 +251,6 @@ private:
 	void ApplyShadowDepthBias();
 	/** @brief Disables refr now and schedules its Enable kRefreshEnableDelay frames later to force a light-flag rebuild. */
 	void RequestRefRefresh(RE::TESObjectREFR* refr);
-	/** @brief Counts down a pending refresh and fires the deferred Enable; call once per frame before any early-out. */
-	void UpdateRefRefresh();
 
 	/** @brief Builds the cached LIGH form list on first use. */
 	static void EnsureLighFormListBuilt();

@@ -1,4 +1,6 @@
 #include "FidelityFX.h"
+#include "Features/ReverseZ.h"
+#include "Utils/Game.h"
 
 #include <directx/d3dx12.h>
 
@@ -12,39 +14,152 @@ ffxFunctions ffxModule;
 
 std::vector<std::pair<std::string, std::string>> FidelityFX::dllVersions = {};
 
+namespace
+{
+	DLL_DIRECTORY_COOKIE s_fidelityFxDllDirectoryCookie = nullptr;
+
+	std::string GetFidelityFxPathText(const std::filesystem::path& a_path)
+	{
+		return stl::utf16_to_utf8(a_path.wstring()).value_or("<unprintable path>");
+	}
+
+	void EnsureFidelityFxDllDirectory(const std::filesystem::path& a_pluginDir)
+	{
+		if (s_fidelityFxDllDirectoryCookie)
+			return;
+
+		auto kernel32 = GetModuleHandleW(L"kernel32.dll");
+		if (!kernel32) {
+			const auto error = GetLastError();
+			logger::warn("[FidelityFX] Failed to access kernel32 while registering '{}' (Win32 error {})",
+				GetFidelityFxPathText(a_pluginDir), error);
+			return;
+		}
+
+		using AddDllDirectoryFn = DLL_DIRECTORY_COOKIE(WINAPI*)(PCWSTR);
+		auto addDllDirectory = reinterpret_cast<AddDllDirectoryFn>(reinterpret_cast<void*>(GetProcAddress(kernel32, "AddDllDirectory")));
+		if (!addDllDirectory) {
+			const auto error = GetLastError();
+			logger::warn("[FidelityFX] AddDllDirectory is unavailable for '{}' (Win32 error {})",
+				GetFidelityFxPathText(a_pluginDir), error);
+			return;
+		}
+
+		s_fidelityFxDllDirectoryCookie = addDllDirectory(a_pluginDir.c_str());
+		if (!s_fidelityFxDllDirectoryCookie) {
+			const auto error = GetLastError();
+			logger::warn("[FidelityFX] Failed to register DLL directory '{}' (Win32 error {})",
+				GetFidelityFxPathText(a_pluginDir), error);
+		}
+	}
+
+	HMODULE LoadFidelityFxDll(const std::filesystem::path& a_path, DWORD& a_error)
+	{
+		constexpr DWORD kLoadFlags =
+			LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+			LOAD_LIBRARY_SEARCH_DEFAULT_DIRS |
+			LOAD_LIBRARY_SEARCH_USER_DIRS;
+
+		a_error = ERROR_SUCCESS;
+		auto loadedModule = LoadLibraryExW(a_path.c_str(), nullptr, kLoadFlags);
+		if (!loadedModule)
+			a_error = GetLastError();
+		return loadedModule;
+	}
+
+	bool FidelityFxDllExists(const std::filesystem::path& a_path, std::error_code& a_error)
+	{
+		a_error.clear();
+		return std::filesystem::is_regular_file(a_path, a_error);
+	}
+}
+
 void FidelityFX::LoadFFX()
 {
-	// Load uframe generation DLL and its function pointers
-	std::wstring framegenDllName = L"amd_fidelityfx_framegeneration_dx12.dll";
-	std::wstring framegenPath = std::wstring(FidelityFX::PluginDir) + L"\\" + framegenDllName;
-	featureFSR3FG = LoadLibrary(framegenPath.c_str());
+	featureFSR3FG = false;
+	featureRuntimeUpscaler = false;
 
-	// Load loader DLL from plugin directory
-	std::wstring loaderDllName = L"amd_fidelityfx_loader_dx12.dll";
-	std::wstring pluginLoaderPath = std::wstring(FidelityFX::PluginDir) + L"\\" + loaderDllName;
+	const auto pluginDir = (Util::PathHelpers::GetDataPath() / "Shaders" / "Upscaling" / "FidelityFX").lexically_normal();
+	if (!pluginDir.is_absolute()) {
+		logger::error("[FidelityFX] Refusing non-absolute DLL directory '{}'", GetFidelityFxPathText(pluginDir));
+		return;
+	}
 
-	module = LoadLibrary(pluginLoaderPath.c_str());
+	EnsureFidelityFxDllDirectory(pluginDir);
 
-	// Cache all DLL versions in the FidelityFX directory
-	std::filesystem::path pluginDir = std::filesystem::path(FidelityFX::PluginDir);
+	const auto loaderPath = pluginDir / "amd_fidelityfx_loader_dx12.dll";
+	const auto frameGenerationPath = pluginDir / "amd_fidelityfx_framegeneration_dx12.dll";
+	const auto runtimeUpscalerPath = pluginDir / RuntimeUpscalerDllName;
+
 	FidelityFX::dllVersions = Util::EnumerateDllVersions(pluginDir);
 	for (const auto& [name, versionStr] : FidelityFX::dllVersions)
 		logger::info("[FidelityFX] {} version: {}", name, versionStr);
 
-	if (module) {
-		logger::info("[FidelityFX] Loader DLL loaded successfully from plugin directory");
-
-		ffxLoadFunctions(&ffxModule, module);
-
-		if (featureFSR3FG) {
-			logger::info("[FidelityFX] Frame generation DLL found and available");
-		} else {
-			logger::warn("[FidelityFX] Frame generation DLL not found - FSR3 frame generation disabled");
+	const auto loadDll = [](const char* a_label, const std::filesystem::path& a_path, HMODULE& a_module) {
+		if (a_module) {
+			logger::info("[FidelityFX] {} loaded from '{}'", a_label, GetFidelityFxPathText(a_path));
+			return true;
 		}
-	} else {
-		logger::error("[FidelityFX] Failed to load {} from plugin directory",
-			stl::utf16_to_utf8(loaderDllName).value_or("loader DLL"));
+
+		std::error_code fileError;
+		if (!FidelityFxDllExists(a_path, fileError)) {
+			if (fileError) {
+				logger::error("[FidelityFX] Failed to inspect {} at '{}': {}", a_label,
+					GetFidelityFxPathText(a_path), fileError.message());
+			} else {
+				logger::warn("[FidelityFX] {} is missing at '{}'", a_label, GetFidelityFxPathText(a_path));
+			}
+			return false;
+		}
+
+		DWORD loadError = ERROR_SUCCESS;
+		a_module = LoadFidelityFxDll(a_path, loadError);
+		if (!a_module) {
+			logger::error("[FidelityFX] {} exists but failed to load from '{}' (Win32 error {})",
+				a_label, GetFidelityFxPathText(a_path), loadError);
+			return false;
+		}
+
+		logger::info("[FidelityFX] {} loaded from '{}'", a_label, GetFidelityFxPathText(a_path));
+		return true;
+	};
+
+	const bool loaderLoaded = loadDll("Loader DLL", loaderPath, module);
+	if (loaderLoaded) {
+		ffxModule = {};
+		ffxLoadFunctions(&ffxModule, module);
 	}
+
+	const bool loaderReady = loaderLoaded &&
+	                         ffxModule.CreateContext &&
+	                         ffxModule.DestroyContext &&
+	                         ffxModule.Configure &&
+	                         ffxModule.Query &&
+	                         ffxModule.Dispatch;
+	if (loaderLoaded && !loaderReady)
+		logger::error("[FidelityFX] Loader DLL is missing one or more required API exports at '{}'", GetFidelityFxPathText(loaderPath));
+
+	if (!loaderReady) {
+		const auto reportSkippedDll = [](const char* a_label, const std::filesystem::path& a_path) {
+			std::error_code fileError;
+			if (FidelityFxDllExists(a_path, fileError)) {
+				logger::warn("[FidelityFX] {} exists at '{}' but was not loaded because the loader is unavailable",
+					a_label, GetFidelityFxPathText(a_path));
+			} else if (fileError) {
+				logger::error("[FidelityFX] Failed to inspect {} at '{}': {}", a_label,
+					GetFidelityFxPathText(a_path), fileError.message());
+			} else {
+				logger::warn("[FidelityFX] {} is missing at '{}'", a_label, GetFidelityFxPathText(a_path));
+			}
+		};
+
+		reportSkippedDll("Frame generation DLL", frameGenerationPath);
+		reportSkippedDll("Runtime upscaler DLL", runtimeUpscalerPath);
+		return;
+	}
+
+	featureFSR3FG = loadDll("Frame generation DLL", frameGenerationPath, frameGenerationModule);
+	featureRuntimeUpscaler = loadDll("Runtime upscaler DLL", runtimeUpscalerPath, runtimeUpscalerModule);
 }
 
 void FidelityFX::SetupFrameGeneration()
@@ -55,6 +170,8 @@ void FidelityFX::SetupFrameGeneration()
 	createFg.displaySize = { swapChain.swapChainDesc.Width, swapChain.swapChainDesc.Height };
 	createFg.maxRenderSize = createFg.displaySize;
 	createFg.flags = FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT;
+	if (globals::features::reverseZ.IsActive())
+		createFg.flags |= FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
 	createFg.backBufferFormat = ffxApiGetSurfaceFormatDX12(swapChain.swapChainDesc.Format);
 
 	ffx::CreateBackendDX12Desc backendDesc{};
@@ -96,8 +213,7 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 	// Use seq_cst for both to ensure the callback sees both values consistently
 	hdrPeakNits.store(peakNits, std::memory_order_seq_cst);
 	isHDRActive.store(a_isHDR, std::memory_order_seq_cst);
-	if (hdrParamsChanged || globals::state->ShouldResetHistory())
-		needsReset.store(true, std::memory_order_seq_cst);
+	needsReset.store(hdrParamsChanged, std::memory_order_seq_cst);
 
 	ffx::ConfigureDescFrameGeneration configParameters{};
 
@@ -143,7 +259,7 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 	// If HDR parameters changed, skip a frame ID to force FidelityFX to reset its history
 	// This prevents interpolation artifacts when frames were encoded with different parameters
 	// Per FidelityFX docs: "Any non-exactly-one difference will reset the frame generation logic"
-	if ((hdrParamsChanged || globals::state->ShouldResetHistory()) && a_useFrameGeneration) {
+	if (hdrParamsChanged && a_useFrameGeneration) {
 		frameID += 2;  // Skip one ID to trigger reset
 	}
 
@@ -153,7 +269,9 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 	configParameters.flags = 0;
 	configParameters.allowAsyncWorkloads = true;
 
-	auto renderSize = float2{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight } * upscaling.resolutionScale;
+	auto state = globals::state;
+
+	auto renderSize = state->screenSize * upscaling.resolutionScale;
 
 	configParameters.generationRect.left = (swapChain.swapChainDesc.Width - swapChain.swapChainDesc.Width) / 2;
 	configParameters.generationRect.top = (swapChain.swapChainDesc.Height - swapChain.swapChainDesc.Height) / 2;
@@ -211,7 +329,6 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 		ffx::DispatchDescFrameGenerationPrepareCameraInfo cameraConfig{};
 
 		auto viewMatrix = globals::game::frameBufferCached.GetCameraViewInverse().Transpose();
-		auto cameraViewToClip = globals::game::frameBufferCached.GetCameraProjUnjittered().Transpose();
 
 		cameraConfig.cameraRight[0] = viewMatrix._11;
 		cameraConfig.cameraRight[1] = viewMatrix._12;
@@ -242,6 +359,15 @@ void FidelityFX::Present(bool a_useFrameGeneration, bool a_isHDR)
 
 void FidelityFX::CreateFSRResources()
 {
+	auto state = globals::state;
+
+	// Tear down any live runtime-upscaler contexts/resources so a resolution/mode change
+	// doesn't leave them sized for the previous configuration (see RuntimeUpscaler.cpp).
+	WaitForRuntimeUpscalerIdle();
+	DestroyRuntimeUpscalerContexts(false);
+	DestroyRuntimeUpscalerResources(false);
+	ResetRuntimeUpscalerTracking(true);
+
 	// Prevent multiple allocations
 	if (fsrScratchBuffer) {
 		logger::warn("[FidelityFX] FSR resources already created, skipping allocation");
@@ -250,7 +376,7 @@ void FidelityFX::CreateFSRResources()
 
 	auto fsrDevice = ffxGetDeviceDX11_Fsr31(globals::d3d::device);
 
-	uint32_t numContexts = 1;
+	uint32_t numContexts = Util::EyeCount();
 	size_t scratchBufferSize = ffxGetScratchMemorySizeDX11(numContexts);
 	fsrScratchBuffer = calloc(scratchBufferSize, 1);
 	if (!fsrScratchBuffer) {
@@ -267,40 +393,64 @@ void FidelityFX::CreateFSRResources()
 		return;
 	}
 
-	float2 screenSize{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight };
+	auto screenSize = state->screenSize;
 	auto renderSize = Util::ConvertToDynamic(screenSize);
 
-	uint32_t displayWidth = (uint32_t)screenSize.x;
-	uint32_t displayHeight = (uint32_t)screenSize.y;
-	uint32_t renderWidth = (uint32_t)renderSize.x;
+	// PerfMode bridge: when the BSOpenVR size hook is live, state->screenSize is polluted
+	// to renderRes (engine RTs were allocated small). FSR3 still needs to upscale to the
+	// real HMD display resolution, so use perfMode's snapshot for displaySize/maxUpscaleSize.
+	// maxRenderSize stays at screenSize (which IS renderRes under the hook — that's FSR's
+	// expected input extent).
+	auto& perfMode = globals::features::upscaling.perfMode;
+	const bool dlssperfActive = perfMode.IsHookActive();
+	const auto displaySize = dlssperfActive ? perfMode.GetDisplayScreenSize() : screenSize;
+
+	uint32_t displayWidth = (uint32_t)(Util::EyeWidth(displaySize.x));
+	uint32_t displayHeight = (uint32_t)displaySize.y;
+	uint32_t renderWidth = (uint32_t)(Util::EyeWidth(renderSize.x));
 	uint32_t renderHeight = (uint32_t)renderSize.y;
 
-	FfxFsr3ContextDescription contextDescription;
-	contextDescription.maxRenderSize.width = renderWidth;
-	contextDescription.maxRenderSize.height = renderHeight;
-	contextDescription.maxUpscaleSize.width = displayWidth;
-	contextDescription.maxUpscaleSize.height = displayHeight;
-	contextDescription.displaySize.width = displayWidth;
-	contextDescription.displaySize.height = displayHeight;
-	// FSR upscales kMAIN before the tonemap, so its input is HDR radiance whatever the display mode
-	contextDescription.flags = FFX_FSR3_ENABLE_UPSCALING_ONLY | FFX_FSR3_ENABLE_AUTO_EXPOSURE | FFX_FSR3_ENABLE_HIGH_DYNAMIC_RANGE;
-	contextDescription.backBufferFormat = globals::features::hdrDisplay.loaded ? FFX_SURFACE_FORMAT_R10G10B10A2_UNORM : FFX_SURFACE_FORMAT_R8G8B8A8_UNORM;
-	contextDescription.backendInterfaceUpscaling = fsrInterface;
+	for (uint32_t i = 0; i < numContexts; ++i) {
+		FfxFsr3ContextDescription contextDescription;
+		contextDescription.maxRenderSize.width = renderWidth;
+		contextDescription.maxRenderSize.height = renderHeight;
+		contextDescription.maxUpscaleSize.width = displayWidth;
+		contextDescription.maxUpscaleSize.height = displayHeight;
+		contextDescription.displaySize.width = displayWidth;
+		contextDescription.displaySize.height = displayHeight;
+		contextDescription.flags = FFX_FSR3_ENABLE_UPSCALING_ONLY | FFX_FSR3_ENABLE_AUTO_EXPOSURE | FFX_FSR3_ENABLE_HIGH_DYNAMIC_RANGE;
+		if (globals::features::reverseZ.IsActive())
+			contextDescription.flags |= FFX_FSR3_ENABLE_DEPTH_INVERTED;
+		if (globals::features::hdrDisplay.loaded) {
+			contextDescription.backBufferFormat = FFX_SURFACE_FORMAT_R10G10B10A2_UNORM;
+		} else {
+			contextDescription.backBufferFormat = FFX_SURFACE_FORMAT_R8G8B8A8_UNORM;
+		}
+		contextDescription.backendInterfaceUpscaling = fsrInterface;
 
-	if (ffxFsr3ContextCreate(&fsrContext[0], &contextDescription) != FFX_OK) {
-		logger::critical("[FidelityFX] Failed to initialize FSR3 context!");
-		free(fsrScratchBuffer);
-		fsrScratchBuffer = nullptr;
-		return;
+		if (ffxFsr3ContextCreate(&fsrContext[i], &contextDescription) != FFX_OK) {
+			logger::critical("[FidelityFX] Failed to initialize FSR3 context for eye {}!", i);
+			for (uint32_t j = 0; j < i; ++j)
+				ffxFsr3ContextDestroy(&fsrContext[j]);
+			free(fsrScratchBuffer);
+			fsrScratchBuffer = nullptr;
+			return;
+		}
 	}
-	logger::info("[FidelityFX] Created FSR3 context (Display: {}x{}, Render: {}x{})",
-		displayWidth, displayHeight, renderWidth, renderHeight);
+	logger::info("[FidelityFX] Created {} FSR3 contexts (Display: {}x{}, Render: {}x{})",
+		numContexts, displayWidth, displayHeight, renderWidth, renderHeight);
 }
 
 void FidelityFX::DestroyFSRResources()
 {
-	if (fsrScratchBuffer && ffxFsr3ContextDestroy(&fsrContext[0]) != FFX_OK)
-		logger::critical("[FidelityFX] Failed to destroy FSR3 context!");
+	WaitForHostFsrIdle();
+	ResetFSRIdleFence();
+
+	uint32_t numContexts = Util::EyeCount();
+	for (uint32_t i = 0; fsrScratchBuffer && i < numContexts; ++i) {
+		if (ffxFsr3ContextDestroy(&fsrContext[i]) != FFX_OK)
+			logger::critical("[FidelityFX] Failed to destroy FSR3 context for eye {}!", i);
+	}
 
 	// Free the scratch buffer to prevent memory leak
 	if (fsrScratchBuffer) {
@@ -310,6 +460,12 @@ void FidelityFX::DestroyFSRResources()
 
 	// Reset crash logging flag when resources are destroyed
 	fsrDispatchCrashLogged.Reset();
+
+	WaitForRuntimeUpscalerIdle();
+	DestroyRuntimeUpscalerContexts(false);
+	DestroyRuntimeUpscalerResources(false);
+	ResetRuntimeCommandContexts();
+	ResetRuntimeUpscalerTracking(true);
 }
 
 FfxResource ffxGetResource(ID3D11Resource* dx11Resource,
@@ -330,59 +486,87 @@ FfxResource ffxGetResource(ID3D11Resource* dx11Resource,
 	return resource;
 }
 
-void FidelityFX::Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_reactiveMask, ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_motionVectors, float a_sharpness)
+void FidelityFX::Upscale(ID3D11Resource* a_upscalingTexture, ID3D11Resource* a_depth, ID3D11Resource* a_reactiveMask, ID3D11Resource* a_transparencyCompositionMask, ID3D11Resource* a_motionVectors, float a_sharpness, ID3D11Resource* a_colorOut)
 {
-	auto renderer = globals::game::renderer;
-	auto context = globals::d3d::context;
 	auto state = globals::state;
-	auto& depthTexture = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
 
-	float2 screenSize{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight };
+	auto screenSize = state->screenSize;
 	auto renderSize = Util::ConvertToDynamic(screenSize);
 
 	auto& upscaling = globals::features::upscaling;
-	auto jitter = upscaling.jitter;
 
-	if (state->frameAnnotations)
-		state->BeginPerfEvent("FSR Dispatch");
+	// state->screenSize is polluted to renderRes under PerfMode's hook -- mirror
+	// CreateFSRResources' dlssperfActive check or the upscale target size is wrong.
+	auto& perfMode = upscaling.perfMode;
+	const bool dlssperfActive = perfMode.IsHookActive();
+	const auto displaySize = dlssperfActive ? perfMode.GetDisplayScreenSize() : screenSize;
 
-	FfxFsr3DispatchUpscaleDescription dispatchParameters{};
-	dispatchParameters.commandList = ffxGetCommandListDX11(context);
-	dispatchParameters.color = ffxGetResource(a_upscalingTexture, L"FSR3_Input_OutputColor");
-	dispatchParameters.depth = ffxGetResource(REX::W32::AsReal(depthTexture.texture), L"FSR3_InputDepth");
-	dispatchParameters.motionVectors = ffxGetResource(a_motionVectors, L"FSR3_InputMotionVectors");
-	dispatchParameters.exposure = ffxGetResource(nullptr, L"FSR3_InputExposure");
-	dispatchParameters.upscaleOutput = ffxGetResource(a_upscalingTexture, L"FSR3_OutputColor");
-	dispatchParameters.reactive = ffxGetResource(a_reactiveMask, L"FSR3_InputReactiveMap");
-	dispatchParameters.transparencyAndComposition = ffxGetResource(a_transparencyCompositionMask, L"FSR3_TransparencyAndCompositionMap");
+	// Default to in-place output when caller didn't supply a separate destination.
+	if (!a_colorOut)
+		a_colorOut = a_upscalingTexture;
 
-	dispatchParameters.motionVectorScale.x = renderSize.x;
-	dispatchParameters.motionVectorScale.y = renderSize.y;
-	dispatchParameters.renderSize.width = (uint)renderSize.x;
-	dispatchParameters.renderSize.height = (uint)renderSize.y;
+	auto DispatchFSR = [&](uint32_t contextIndex, ID3D11Resource* r_color, ID3D11Resource* r_depth, ID3D11Resource* r_mvec,
+						   ID3D11Resource* r_reactive, ID3D11Resource* r_trans, ID3D11Resource* r_output,
+						   uint32_t r_width, float mv_scale_x) {
+		if (state->frameAnnotations) {
+			if (globals::game::isVR) {
+				char buf[32];
+				snprintf(buf, sizeof(buf), "FSR Dispatch Eye %u", contextIndex);
+				state->BeginPerfEvent(buf);
+			} else {
+				state->BeginPerfEvent("FSR Dispatch");
+			}
+		}
 
-	dispatchParameters.jitterOffset.x = -jitter.x;
-	dispatchParameters.jitterOffset.y = -jitter.y;
+		const uint32_t displayWidth = (uint32_t)(Util::EyeWidth(displaySize.x));
+		const uint32_t displayHeight = (uint32_t)displaySize.y;
 
-	dispatchParameters.frameTimeDelta = *globals::game::deltaTime * 1000.f;
-	dispatchParameters.cameraFar = *globals::game::cameraFar;
-	dispatchParameters.cameraNear = *globals::game::cameraNear;
-	dispatchParameters.enableSharpening = true;
-	dispatchParameters.sharpness = a_sharpness;
-	dispatchParameters.cameraFovAngleVertical = Util::GetVerticalFOVRad();
-	dispatchParameters.viewSpaceToMetersFactor = 0.01428222656f;
-	dispatchParameters.reset = globals::state->ShouldResetHistory();
-	dispatchParameters.preExposure = globals::state->preExposure;
-	dispatchParameters.flags = 0;
+		const bool dispatched = UpscaleRegion(contextIndex, r_color, r_depth, r_mvec, r_reactive, r_trans, r_output,
+			r_width, (uint32_t)renderSize.y, displayWidth, displayHeight,
+			mv_scale_x, renderSize.y, a_sharpness);
+		if (!dispatched)
+			logger::critical("[FidelityFX] Failed to dispatch upscaling for eye {}!", contextIndex);
 
-	__try {
-		if (ffxFsr3ContextDispatchUpscale(&fsrContext[0], &dispatchParameters) != FFX_OK)
-			logger::critical("[FidelityFX] Failed to dispatch upscaling!");
-	} __except (EXCEPTION_EXECUTE_HANDLER) {
-		if (fsrDispatchCrashLogged.First())
-			logger::critical("[FidelityFX] FSR3 dispatch crashed - this may be caused by RenderDoc capture interfering with FSR operations. Try disabling RenderDoc capture.");
+		if (state->frameAnnotations)
+			state->EndPerfEvent();
+
+		return dispatched;
+	};
+
+	if (globals::game::isVR) {
+		// Prepare per-eye inputs and clear mask
+		upscaling.PreparePerEyeInputs(a_upscalingTexture);
+
+		uint32_t numViews = 2;
+		uint32_t eyeWidth = (uint32_t)(renderSize.x / 2);
+		bool allEvaluated = true;
+		for (uint32_t i = 0; i < numViews; ++i) {
+			if (!DispatchFSR(i,
+					upscaling.vrIntermediateColorIn[i]->resource.get(),
+					upscaling.vrIntermediateLinearDepth[i]->resource.get(),
+					upscaling.vrIntermediateMotionVectors[i]->resource.get(),
+					upscaling.vrIntermediateReactiveMask[i]->resource.get(),
+					upscaling.vrIntermediateTransparencyMask[i]->resource.get(),
+					upscaling.vrIntermediateColorOut[i]->resource.get(),
+					eyeWidth,
+					renderSize.x / 2.0f))
+				allEvaluated = false;
+		}
+
+		// Merge outputs into the supplied displayRes destination (kMAIN by default;
+		// perfMode.testTexture when PerfMode has shrunk the engine RTs). Skip on a failed
+		// eye -- FinalizePerEyeOutputs would otherwise merge an unwritten/stale eye texture.
+		if (allEvaluated)
+			upscaling.FinalizePerEyeOutputs(a_colorOut);
+	} else {
+		DispatchFSR(0,
+			a_upscalingTexture,
+			a_depth,
+			a_motionVectors,
+			a_reactiveMask,
+			a_transparencyCompositionMask,
+			a_colorOut,
+			(uint)renderSize.x,
+			renderSize.x);
 	}
-
-	if (state->frameAnnotations)
-		state->EndPerfEvent();
 }

@@ -17,8 +17,8 @@ namespace Util::Climate
 		float nightStart;   // Sky colours fully night again: sunset end + fDaytimeColorExtension
 	};
 
-	/** @brief Per-ColorTime weights, indexed by RE::TESWeather::ColorTime. */
-	using ColorTimeWeights = std::array<float, RE::TESWeather::ColorTime::kTotal>;
+	/** @brief Per-ColorTime weights, indexed by RE::TESWeather::ColorTimes. */
+	using ColorTimeWeights = std::array<float, RE::TESWeather::ColorTimes::kTotal>;
 
 	/** @brief Middle of a sunrise or sunset interval in hours, matching Sun::Update's float ops. */
 	inline float GetMiddleHour(const RE::TESClimate::Timing::Interval& interval)

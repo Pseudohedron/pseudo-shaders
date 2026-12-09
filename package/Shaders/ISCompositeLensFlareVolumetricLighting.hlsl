@@ -3,6 +3,8 @@
 #include "Common/FrameBuffer.hlsli"
 #include "Common/PreExposure.hlsli"
 #include "Common/SharedData.hlsli"
+#include "Common/VR.hlsli"
+#include "Common/VRStereoEffects.hlsli"
 
 #if defined(PSHADER) && defined(VOLUMETRIC_LIGHTING) && defined(PHYSICAL_SKY)
 #	include "PhysicalSky/Common.hlsli"
@@ -35,6 +37,11 @@ PS_OUTPUT main(PS_INPUT input)
 
 #	if defined(VOLUMETRIC_LIGHTING)
 	float2 screenPosition = FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(input.TexCoord);
+#		if defined(VR)
+	uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(input.TexCoord);
+	screenPosition = VRStereoEffects::ClampDynamicStereoUVToEyeTexel(
+		screenPosition, eyeIndex, VLSourceTex, FrameBuffer::DynamicResolutionParams1.xy);
+#		endif
 	float volumetricLightingPower = VLSourceTex.Sample(VLSourceSampler, screenPosition).x;
 	float3 volumetricLightingColor = VolumetricLightingColor.xyz;
 #		if defined(EFFECTS11)
@@ -52,16 +59,15 @@ PS_OUTPUT main(PS_INPUT input)
 	if (SharedData::physSkyData.enabled)
 		volumetricLightingColor *= PhysSky::SampleDirLightTr(VLSourceSampler);
 #		endif
-	color += volumetricLightingColor * volumetricLightingPower;
+	volumetricLightingColor = Color::AdjustUtilityColor(volumetricLightingColor, float2(SharedData::csUtilitySettings.vlSaturation, 0.0));
+	color += volumetricLightingColor * Color::VolumetricLighting(volumetricLightingPower);
 #	endif
 
 #	if defined(LENS_FLARE)
 	float3 lensFlareColor = LFSourceTex.Sample(LFSourceSampler, input.TexCoord).xyz;
-#		if defined(ENABLE_LL)
-	color += TransferFunctions::GameGammaToLinear(lensFlareColor);
-#		else
+	if (ENABLE_LL)
+		lensFlareColor = Color::SceneGammaToLinear(lensFlareColor);
 	color += lensFlareColor;
-#		endif
 #	endif
 
 	psout.Color = PreExposure::Encode(color);

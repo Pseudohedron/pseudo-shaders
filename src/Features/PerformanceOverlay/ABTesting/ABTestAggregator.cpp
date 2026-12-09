@@ -2,6 +2,7 @@
 #include "Features/PerformanceOverlay.h"
 #include "Utils/PerfUtils.h"
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <numeric>
 
@@ -13,21 +14,34 @@ void ABTestAggregator::OnABSwitch(ABVariant variant)
 	// End the current interval if it exists
 	if (currentInterval) {
 		currentInterval->endTime = now;
-		intervals.push_back(std::move(*currentInterval));
+		if (!currentInterval->warmup) {
+			headlineIntervals.push_back({ currentInterval->variant, std::move(currentHeadline), std::move(currentFrameTimes) });
+			intervals.push_back(std::move(*currentInterval));
+		}
 	}
+	currentHeadline.clear();
+	currentFrameTimes.clear();
+
+	const bool warmup = initialBWarmupPending && variant == ABVariant::B;
+	if (variant == ABVariant::A)
+		initialBWarmupPending = false;
 
 	// Start a new interval
-	currentInterval = std::make_unique<ABInterval>(variant, std::vector<std::vector<DrawCallRow>>{}, now, now);
+	currentInterval = std::make_unique<ABInterval>(variant, std::vector<std::vector<DrawCallRow>>{}, now, now, warmup);
 
-	// Record test start time on first switch
-	if (intervals.empty()) {
+	// Measured duration starts after the initial B warm-up interval.
+	if (!warmup && intervals.empty()) {
 		testStartTime = now;
 	}
 }
 
 void ABTestAggregator::OnFrame(const std::vector<DrawCallRow>& rows)
 {
-	if (!currentInterval)
+	if (!currentInterval || currentInterval->warmup)
+		return;
+
+	++currentInterval->framesSeen;
+	if (IsSettling())
 		return;
 
 	// Find the Total row to check for outliers and shader compilation
@@ -68,6 +82,26 @@ void ABTestAggregator::OnFrame(const std::vector<DrawCallRow>& rows)
 	}
 }
 
+bool ABTestAggregator::OnHeadline(float ms)
+{
+	if (!currentInterval || currentInterval->warmup || IsSettling())
+		return false;
+	if (!(ms > 0.0f) || ms > kMaxOutlierFrameTime)
+		return false;
+	currentHeadline.push_back(ms);
+	return true;
+}
+
+bool ABTestAggregator::OnFrameTime(float ms)
+{
+	if (!currentInterval || currentInterval->warmup || IsSettling())
+		return false;
+	if (!(ms > 0.0f) || ms > kMaxOutlierFrameTime)
+		return false;
+	currentFrameTimes.push_back(ms);
+	return true;
+}
+
 void ABTestAggregator::OnTestEnd()
 {
 	auto now = std::chrono::steady_clock::now();
@@ -76,7 +110,12 @@ void ABTestAggregator::OnTestEnd()
 
 	if (currentInterval) {
 		currentInterval->endTime = now;
-		intervals.push_back(std::move(*currentInterval));
+		if (!currentInterval->warmup) {
+			headlineIntervals.push_back({ currentInterval->variant, std::move(currentHeadline), std::move(currentFrameTimes) });
+			intervals.push_back(std::move(*currentInterval));
+		}
+		currentHeadline.clear();
+		currentFrameTimes.clear();
 		currentInterval.reset();
 	}
 }
@@ -84,6 +123,9 @@ void ABTestAggregator::OnTestEnd()
 void ABTestAggregator::Clear()
 {
 	intervals.clear();
+	headlineIntervals.clear();
+	currentHeadline.clear();
+	currentFrameTimes.clear();
 	currentInterval.reset();
 	cachedResults.reset();
 	recentFrameTimes.clear();
@@ -91,6 +133,7 @@ void ABTestAggregator::Clear()
 	hasSettingsB = false;
 	settingsA.clear();
 	settingsB.clear();
+	initialBWarmupPending = true;
 }
 
 static float median(std::vector<float> v)

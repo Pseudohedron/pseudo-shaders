@@ -107,10 +107,8 @@ struct UnifiedWater : OverlayFeature
 		static bool Register();
 	};
 
-	virtual bool HasDebugSection() const override { return true; }
-
-	/** @brief Draws the Debug section (flowmap and water cache regeneration). */
-	virtual void DrawDebugSection() override;
+	/** @brief Draws the flowmap and water cache regeneration buttons. */
+	virtual void DrawSettings() override;
 
 	/** @brief Draws the debug overlay showing water cache build progress. */
 	virtual void DrawOverlay() override;
@@ -121,6 +119,7 @@ struct UnifiedWater : OverlayFeature
 	virtual void DataLoaded() override;
 
 	virtual bool IsCore() const override { return true; }
+	virtual bool SupportsVR() override { return true; }
 
 	/** @brief Installs engine hooks for water mesh replacement and worldspace handling. */
 	virtual void PostPostLoad() override;
@@ -130,11 +129,11 @@ private:
 	Flowmap* flowmap = nullptr;
 	WaterCache* waterCache = nullptr;
 
-	RE::NiNode** gWaterLOD = nullptr;
+	RE::NiPointer<RE::NiNode>* gWaterLOD = nullptr;
 	RE::NiPointer<RE::NiSourceTexture>* gFlowMapSourceTex = nullptr;
 	int32_t* gFlowMapSize = nullptr;
 	float4* gDisplacementCellTexCoordOffset = nullptr;
-	RE::NiPoint2* gDisplacementMeshPos = nullptr;
+	RE::NiPoint3* gDisplacementMeshPos = nullptr;
 	RE::NiPoint2* gDisplacementMeshFlowCellOffset = nullptr;
 
 	std::atomic_bool exteriorWorldspaceActive{ false };

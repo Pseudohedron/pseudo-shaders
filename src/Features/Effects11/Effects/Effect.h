@@ -29,7 +29,7 @@ public:
 	virtual bool Apply();   // Clear resources, load settings, recompile, create resources
 	virtual void Unload();  // Clear all resources
 
-	bool IsCompiled() const { return filePresent && errors.empty(); }
+	bool IsCompiled() const { return effect && filePresent && errors.empty(); }
 	bool IsFilePresent() const { return filePresent; }
 	const std::vector<std::string>& GetErrors() const { return errors; }
 
@@ -43,7 +43,7 @@ public:
 	virtual void CreateEffectTextures() {}
 
 	// UI System
-	virtual void RenderImGui();
+	virtual void RenderImGui() = 0;
 	void LoadUIVariables();
 	void UpdateUIVariables();
 
@@ -68,8 +68,6 @@ public:
 		std::vector<TechniqueBinding> bindings;
 		uint32_t passCount = 0;
 	};
-
-	Profiler* profiler = nullptr;
 
 	winrt::com_ptr<ID3DX11Effect> effect;
 	std::unordered_map<std::string, std::vector<TechniqueInfo>> techniques;
@@ -109,8 +107,8 @@ public:
 
 	struct UIVariable
 	{
-		UIVariableType type;
-		UIWidgetType widgetType;
+		UIVariableType type = UIVariableType::Float;
+		UIWidgetType widgetType = UIWidgetType::Default;
 		std::string name;
 		std::string displayName;
 		std::string group;
@@ -119,7 +117,7 @@ public:
 		// Value storage
 		union
 		{
-			float floatValue;
+			float floatValue = 0.0f;
 			int intValue;
 			bool boolValue;
 		};
@@ -304,12 +302,21 @@ public:
 
 private:
 	bool LoadFXFile();
-	/** @brief Builds variable, texture, technique and UI state from the created effect. */
 	void ReflectCompiledEffect();
+	/** @brief Drops every pointer into the effect's variables and techniques, then the effect that owns them. */
+	void ReleaseEffect();
 
 	std::unordered_map<std::string, ID3DX11EffectVariable*> variableCache;
 	std::unordered_map<std::string, TextureManager::Texture*> commonTexturePointerCache;
-	std::unordered_map<ID3D11RenderTargetView*, std::pair<uint32_t, uint32_t>> rtvDimensionCache;
+	struct RTVDimensionEntry
+	{
+		winrt::com_ptr<ID3D11Resource> resource;
+		uint32_t width;
+		uint32_t height;
+	};
+	// resource lets a lookup detect a released RTV's address reused for a new view (routine
+	// with EffectManager::EnsureCropTarget's per-eye targets) instead of trusting a stale size.
+	std::unordered_map<ID3D11RenderTargetView*, RTVDimensionEntry> rtvDimensionCache;
 
 	void EnumerateAllVariables();
 

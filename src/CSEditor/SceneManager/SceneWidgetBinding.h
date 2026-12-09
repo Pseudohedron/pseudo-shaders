@@ -12,7 +12,7 @@
 #include "SceneSettingsCatalog.generated.h"
 #include "SceneSettingsManager.h"
 
-/// Binds one intercepted ImGui control to a scene entry and owns its gutter toggle.
+/// Binds one intercepted ImGui control to a scene entry.
 namespace SceneWidgetBinding
 {
 	/// The caller's storage, erased to the primitive kinds the catalog can persist.
@@ -28,7 +28,8 @@ namespace SceneWidgetBinding
 			Int,
 			Float,
 			FloatVector,
-			Scalar
+			Scalar,
+			String
 		};
 
 		Kind kind = Kind::Float;
@@ -39,6 +40,7 @@ namespace SceneWidgetBinding
 		/** @brief Typed constructors, one per Kind. */
 		static Value Bool(bool* a_data) { return { Kind::Bool, a_data, 1, ImGuiDataType_COUNT }; }
 		static Value Int(int* a_data) { return { Kind::Int, a_data, 1, ImGuiDataType_COUNT }; }
+		static Value String(std::string* a_data) { return { Kind::String, a_data, 1, ImGuiDataType_COUNT }; }
 		static Value Float(float* a_data) { return { Kind::Float, a_data, 1, ImGuiDataType_COUNT }; }
 		static Value FloatVector(float* a_data, std::uint8_t a_count)
 		{
@@ -54,14 +56,19 @@ namespace SceneWidgetBinding
 	struct ValueStorage
 	{
 		alignas(std::uint64_t) std::byte bytes[sizeof(float) * Value::kMaxComponents]{};
-	};
+		std::optional<std::string> text;
 
-	/// Whether this call owns the gutter: a radio group's buttons share one address, so members defer to
-	/// one toggle (see SceneWidgetInterceptor radio path).
-	enum class GutterPolicy : std::uint8_t
-	{
-		Owner,
-		GroupMember
+		/** @brief Returns initialized storage for the control's value type. */
+		void* Data(Value::Kind kind)
+		{
+			if (kind != Value::Kind::String)
+				return bytes;
+			if (!text)
+				text.emplace();
+			return &*text;
+		}
+		/** @brief Returns the previously captured value storage. */
+		const void* Data(Value::Kind kind) const { return kind == Value::Kind::String ? static_cast<const void*>(&text.value()) : bytes; }
 	};
 
 	/// How the bound control resolved this frame. Kept public so the deferred winning/losing
@@ -82,16 +89,32 @@ namespace SceneWidgetBinding
 	/// Which layer a main-menu control's value comes from, highest precedence last.
 	enum class BaselineLayer : std::uint8_t
 	{
-		Base,   // the user's base setting
-		Scene,  // a Scene Manager preset supplies it
-		Sketch  // edited over the Scene Manager's value, until the menu moves on
+		Base,    // the default value
+		Pack,    // a Baseline preset supplies it
+		Edited,  // the user's edit over the default or a Baseline preset's value
+		Scene,   // a Scene Manager preset supplies it
+		Sketch   // edited over the Scene Manager's value, until the menu moves on
+	};
+
+	/** @brief Hides Scene and Sketch decorations without changing baseline edit handling. */
+	class HideBaselineScenePresentationGuard
+	{
+	public:
+		HideBaselineScenePresentationGuard();
+		~HideBaselineScenePresentationGuard();
+
+		HideBaselineScenePresentationGuard(const HideBaselineScenePresentationGuard&) = delete;
+		HideBaselineScenePresentationGuard& operator=(const HideBaselineScenePresentationGuard&) = delete;
+
+	private:
+		bool previous;
 	};
 
 	/// Wraps one intercepted widget call for the duration of that call.
 	class Guard
 	{
 	public:
-		Guard(const char* a_label, const Value& a_value, GutterPolicy a_policy = GutterPolicy::Owner);
+		Guard(const char* a_label, const Value& a_value);
 		~Guard();
 
 		Guard(const Guard&) = delete;
@@ -104,16 +127,26 @@ namespace SceneWidgetBinding
 		int* Int();
 		float* Float();
 
-		/** @brief Closes the disabled scope, commits any edit, and draws the gutter and menu.
+		/** @brief Closes the disabled scope, commits any edit, and draws scene actions.
 		 *  @return What the intercepted function should return: never true while paused. */
 		bool Finish(bool a_changed);
 
 		/** @brief How the control resolved this frame. */
 		State GetState() const { return state; }
+		/** @brief Whether an unresolved replica control is isolated from its caller's storage. */
+		bool IsReadOnly() const { return replicaReadOnly; }
 
 	private:
 		/// Greys the control for the rest of the call, so an unbindable one cannot edit the base value.
 		void OpenDisabled();
+
+		struct PresetTarget
+		{
+			const SceneSettingsManager::SettingEntry* entry = nullptr;
+			const SceneSettingsManager::SceneContextId* context = nullptr;
+			explicit operator bool() const { return entry != nullptr; }
+			bool IsApplying() const { return entry && !entry->paused; }
+		};
 
 		/// One catalog component behind this control, and the entries that persist it.
 		struct Component
@@ -124,6 +157,7 @@ namespace SceneWidgetBinding
 			std::uint8_t widgetComponent = 0;
 			/// Owning entry per period; only the periods this control writes are filled.
 			std::array<std::optional<size_t>, SceneSettingsManager::kPeriodCount> periodEntries{};
+			PresetTarget preset;
 		};
 
 		/// Collects the catalog components the control covers, each with the entries behind it.
@@ -135,11 +169,13 @@ namespace SceneWidgetBinding
 		 * @brief Highest layer behind a main-menu control: sketch, scene, the user's edit, Baseline preset, else default.
 		 * @param a_packId Receives the Baseline pack supplying the value beneath, or is cleared.
 		 */
-		BaselineLayer ResolveBaselineLayer() const;
+		BaselineLayer ResolveBaselineLayer(std::string& a_packId) const;
+		/** @brief Tint for baselineLayer, nothing for Base. */
+		std::optional<ImVec4> ResolveBaselineColor() const;
 		/** @brief Tooltip for baselineLayer, empty for Base. */
 		std::string ResolveBaselineTooltip() const;
-		/// Jumps to the Scene Manager page supplying the value, or commits a sketch into it.
-		void DrawBaselineGutter();
+		/** @brief Sends shared setting information to the sidebar after the normal hover delay. */
+		void ReportSettingHint(std::string message) const;
 
 		/// A component's own address; `identity` answers for the first component only.
 		SceneSettingsManager::SettingIdentity ComponentIdentity(const Component& a_component) const;
@@ -168,52 +204,46 @@ namespace SceneWidgetBinding
 		/// running now, since that is the only one of a periodic layer that reaches the scene.
 		std::uint8_t CoveredPeriodMask() const;
 
+		/// The effective scene source used by the frame tint and sidebar hint.
+		SceneSettingsManager::SettingLayer ResolveVisibleLayer() const;
+		/// Finds the preset entry this component edits, including paused entries.
+		PresetTarget FindPresetTarget(const SceneSettingsManager::SettingIdentity& setting) const;
 		/// Colour standing for where the value comes from, or nothing when the feature's base wins.
-		/// Shared by the control's tint and the gutter's toggle so the two never disagree.
 		std::optional<ImVec4> ResolveProvenanceColor() const;
 
-		/// Sentence describing what holds this value, shared by the gutter's toggle and the control.
+		/// Explains scene-editing restrictions in the sidebar.
 		std::string ResolveStatusTooltip() const;
 		/// Opens the page that can actually edit a greyed Unbound/Unavailable setting.
 		void NavigateGreyedSetting() const;
 
-		/** @brief Applies the same enable path as ticking the left override checkbox. */
+		/** @brief Captures or resumes the control's scene override. */
 		void EnableOverride();
-		/** @brief Double-click / Ctrl+click / Shift+click on a greyed control ticks the override on.
+		/** @brief Double-click / Ctrl+click / Shift+click creates a missing or suppressed entry.
 		 *  @return True when the gesture fired and the override was enabled. */
 		bool TryEnableOverrideFromGesture();
 		/** @brief Middle-click on a main-menu control writes back the feature's code default.
 		 *  @return True when the gesture fired and changed the value. */
 		bool TryResetFromGesture();
+		enum class ResetSource : std::uint8_t
+		{
+			Defaults,
+			BaseSettings
+		};
+		/** @brief Finds this setting's value in the requested installed or default layer. */
+		const json* FindResetValue(const Component& component, ResetSource source, json& storage) const;
+		/** @brief Restores the control's components from the requested settings layer. */
+		bool ResetToSource(ResetSource source);
+		/** @brief Offers resets to the available defaults, overwrites and Base Settings presets. */
+		bool DrawBaselineContextMenu();
 
 		/** @brief Writes an edit into this control's entries, reviving a tombstone and creating missing entries first. */
-		void Commit();
-		/** @brief Draws the leading marker column.
-		 *  @return Whether it changed which entries exist or whether they apply, so the caller can
-		 *          re-resolve only then instead of on every control every frame. */
-		bool DrawGutter();
-		/// Whether this control can carry a location transition duration, by the same rule the
-		/// document loader applies: a Location page, and every component transitionable.
-		bool SupportsTransition() const;
-		/// The gutter's third slot: the per-entry duration, or a reserved gap that keeps the column straight.
-		void DrawTransitionSlot();
-		/// Takes the feature's SetNextItemWidth aside, since the gutter's own items would consume it
-		/// before the control it was meant for ever ran.
-		void CaptureNextItemWidth();
-		/// Shrinks the control by the space the leading gutter took, so it still fits the panel.
-		void PushCompensatedItemWidth();
-		/** @brief Undoes PushCompensatedItemWidth, if it pushed. */
-		void PopCompensatedItemWidth();
-		/** @brief Right-click menu: the stored value, revert, delete or restore the mod's value. */
-		void DrawContextMenu();
-
-		/// Drops every entry this control owns, shared by the gutter's remove button and the
-		/// context menu's "Delete override" item.
-		void DeleteOverride();
-
-		/** @brief Tombstones or clears every covered period of every component this control spans.
-		 *  @param a_tombstoned Whether the address ends up suppressed. */
-		void SetTombstoned(bool a_tombstoned);
+		void Commit(bool editingPreset);
+		/** @brief Offers the selected setting's scene actions on hover. */
+		void DrawSceneActionFlyout();
+		bool CanUseSceneActions() const;
+		void DrawSceneActions();
+		/// Clears saved suppressions when the user restores or recreates a setting.
+		void ClearSuppressions();
 
 		/// Whether a period slot is one this control reads and writes.
 		bool IsCoveredSlot(int a_slot) const;
@@ -266,21 +296,19 @@ namespace SceneWidgetBinding
 		void WriteComponent(void* a_storage, const Component& a_component, const json& a_stored) const;
 
 		/// The caller's post-call storage, as the primitive one component persists.
-		json ReadEditedValue(const Component& a_component) const;
-
-		/// The stored override on one line; an aggregate lists every component.
-		std::string DescribeStoredValue() const;
+		json ReadEditedValue(const Component& a_component, const void* storage = nullptr) const;
 
 		/** @brief The edited value of each component, for every entry that component owns. */
 		std::vector<SceneSettingsManager::EntryValueUpdate> BuildEntryValueUpdates() const;
 
 		const char* label;
 		Value value;
-		GutterPolicy policy;
 		State state = State::Unsupported;
 		BaselineLayer baselineLayer = BaselineLayer::Base;
+		/// The Baseline pack supplying the value beneath the control, for its tooltip.
+		std::string baselinePackId;
 		/// Layer winning at this address, which drives the colour independently of `state`. A paused
-		/// user entry stays Paused so the checkbox has something to resume, but reads as the mod's.
+		/// user entry stays Paused so it can be resumed, but reads as the mod's.
 		SceneSettingsManager::SettingLayer winningLayer = SceneSettingsManager::SettingLayer::None;
 		/// Layer beneath this page supplying the address, resolved only when this page supplies
 		/// nothing. This page outranks it, so it only names the value's origin in the tooltip.
@@ -291,6 +319,7 @@ namespace SceneWidgetBinding
 		std::size_t valueSize = 0;
 		/// Widget value = persisted value * widgetScale; only a proxied control scales.
 		float widgetScale = 1.0f;
+		bool transformedTemporary = false;
 
 		const SceneSettingsCatalog::SettingMetadata* metadata = nullptr;
 		SceneSettingsManager::SceneContextId contextId;
@@ -311,18 +340,16 @@ namespace SceneWidgetBinding
 		ValueStorage preCall;
 		/// Storage a bound scene control reads and writes, so no write reaches the feature member.
 		ValueStorage holding;
+		ValueStorage displayedBeforeEdit;
 		/// Whether the control was bound to `holding` rather than the caller's storage.
 		bool boundToHolding = false;
+		bool replicaReadOnly = false;
 
 		bool commitDeferred = false;
+		bool disabledByCaller = false;
 		bool disabledOpened = false;
 		bool mixedFlagPushed = false;
-
-		/// Horizontal space the leading gutter took, measured so the control can be shrunk by it.
-		float gutterConsumedWidth = 0.0f;
-		bool itemWidthPushed = false;
-		/// The feature's own SetNextItemWidth, held across the gutter and reapplied trimmed.
-		float capturedNextItemWidth = 0.0f;
-		bool nextItemWidthCaptured = false;
+		bool tintPushed = false;
+		bool actionOutlinePushed = false;
 	};
 }

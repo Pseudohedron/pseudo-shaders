@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: MIT AND (LicenseRef-GPL-3.0-with-Modding-Exception WITH GPL-3.0-linking-source-exception)
 // Original code Copyright (c) 2022 Ilya Perapechka (MIT), modifications GPL-3.0 with Modding Exception (see EXCEPTIONS.md)
 
-#include "Common/ColorManagement.hlsli"
+#define DISTANT_TREE
+
+#include "Common/Color.hlsli"
 #include "Common/FrameBuffer.hlsli"
 #include "Common/GBuffer.hlsli"
 #include "Common/MotionBlur.hlsli"
 #include "Common/Permutation.hlsli"
+#include "Common/PreExposure.hlsli"
 #include "Common/Random.hlsli"
 #include "Common/SharedData.hlsli"
+#include "Common/VR.hlsli"
+
 #if !defined(DYNAMIC_CUBEMAPS) && defined(IBL)
 #	undef IBL
 #endif
@@ -21,6 +26,9 @@ struct VS_INPUT
 	float4 InstanceData2: TEXCOORD5;
 	float4 InstanceData3: TEXCOORD6;
 	float4 InstanceData4: TEXCOORD7;
+#	if defined(VR)
+	uint InstanceID: SV_INSTANCEID;
+#	endif  // VR
 };
 #endif
 
@@ -36,6 +44,12 @@ struct VS_OUTPUT
 	float4 PreviousWorldPosition: POSITION2;
 #endif  // RENDER_DEPTH
 	float4 ViewPosition: POSITION3;
+
+#if defined(VR)
+	float ClipDistance: SV_ClipDistance0;  // o11
+	float CullDistance: SV_CullDistance0;  // p11
+	uint EyeIndex: EYEIDX0;
+#endif  // VR
 #if defined(TREE_WIND) && !defined(RENDER_DEPTH)
 	// The billboard before sway: its facing and shadow, and so its lighting, stay put while the top bends
 	float3 RestWorldPosition: POSITION4;
@@ -50,9 +64,15 @@ cbuffer PerTechnique : register(b0)
 
 cbuffer PerGeometry : register(b2)
 {
-	row_major float4x4 WorldViewProj : packoffset(c0);
-	row_major float4x4 World : packoffset(c4);
-	row_major float4x4 PreviousWorld : packoffset(c8);
+#	if !defined(VR)
+	row_major float4x4 WorldViewProj[1] : packoffset(c0);
+	row_major float4x4 World[1] : packoffset(c4);
+	row_major float4x4 PreviousWorld[1] : packoffset(c8);
+#	else
+	row_major float4x4 WorldViewProj[2] : packoffset(c0);
+	row_major float4x4 World[2] : packoffset(c8);
+	row_major float4x4 PreviousWorld[2] : packoffset(c16);
+#	endif  // !VR
 };
 
 #	if defined(TREE_WIND)
@@ -66,6 +86,11 @@ cbuffer PerGeometry : register(b2)
 VS_OUTPUT main(VS_INPUT input)
 {
 	VS_OUTPUT vsout = (VS_OUTPUT)0;
+	uint eyeIndex = Stereo::GetEyeIndexVS(
+#	if defined(VR)
+		input.InstanceID
+#	endif  // VR
+	);
 
 	TREE_WIND_PRECISE float3 scaledModelPosition = input.InstanceData1.www * input.Position.xyz;
 	TREE_WIND_PRECISE float3 adjustedModelPosition = 0.0.xxx;
@@ -75,30 +100,38 @@ VS_OUTPUT main(VS_INPUT input)
 	TREE_WIND_PRECISE float4 finalModelPosition = float4(input.InstanceData1.xyz + adjustedModelPosition.xyz, 1.0);
 	TREE_WIND_PRECISE float4 previousModelPosition = finalModelPosition;
 #	if defined(TREE_WIND) && !defined(RENDER_DEPTH)
-	vsout.RestWorldPosition = mul(World, finalModelPosition).xyz;
+	vsout.RestWorldPosition = mul(World[eyeIndex], finalModelPosition).xyz;
 #	endif
 
 #	if defined(TREE_WIND)
-	if (TreeWind::IsEnabled()) {
-		precise float cameraDistance = length(mul(World, finalModelPosition).xyz);
-		finalModelPosition.xy += TreeWind::GetBillboardOffset(input.InstanceData1.xyz, input.Position.z, input.InstanceData1.w, cameraDistance, TreeWind::Wind.x);
-		previousModelPosition.xy += TreeWind::GetBillboardOffset(input.InstanceData1.xyz, input.Position.z, input.InstanceData1.w, cameraDistance, TreeWind::Wind.y);
+	if (TreeLodWind::IsEnabled()) {
+		precise float cameraDistance = length(mul(World[eyeIndex], finalModelPosition).xyz);
+		finalModelPosition.xy += TreeLodWind::GetBillboardOffset(input.InstanceData1.xyz, input.Position.z, input.InstanceData1.w, cameraDistance, TreeLodWind::Wind.x);
+		previousModelPosition.xy += TreeLodWind::GetBillboardOffset(input.InstanceData1.xyz, input.Position.z, input.InstanceData1.w, cameraDistance, TreeLodWind::Wind.y);
 	}
 #	endif
 
-	TREE_WIND_PRECISE float4 viewPosition = mul(WorldViewProj, finalModelPosition);
+	TREE_WIND_PRECISE float4 viewPosition = mul(WorldViewProj[eyeIndex], finalModelPosition);
 
 #	ifdef RENDER_DEPTH
 	vsout.Depth.xy = viewPosition.zw;
 	vsout.Depth.zw = input.InstanceData2.zw;
 #	else
-	vsout.WorldPosition = mul(World, finalModelPosition);
-	vsout.PreviousWorldPosition = mul(PreviousWorld, previousModelPosition);
+	vsout.WorldPosition = mul(World[eyeIndex], finalModelPosition);
+	vsout.PreviousWorldPosition = mul(PreviousWorld[eyeIndex], previousModelPosition);
 	vsout.ViewPosition = viewPosition;
 #	endif  // RENDER_DEPTH
 
 	vsout.Position = viewPosition;
 	vsout.TexCoord = float3(input.TexCoord0.xy, FogParam.z);
+
+#	ifdef VR
+	vsout.EyeIndex = eyeIndex;
+	Stereo::VR_OUTPUT VRout = Stereo::GetVRVSOutput(vsout.Position, eyeIndex);
+	vsout.Position = VRout.VRPosition;
+	vsout.ClipDistance.x = VRout.ClipDistance;
+	vsout.CullDistance.x = VRout.CullDistance;
+#	endif  // VR
 
 	return vsout;
 }
@@ -111,6 +144,9 @@ struct PS_OUTPUT
 	float4 Diffuse: SV_Target0;
 
 #if !defined(RENDER_DEPTH)
+#	if defined(IBL) && !defined(DEFERRED)
+	float4 ReflectionRadiance: SV_Target7;
+#	endif
 #	if defined(DEFERRED)
 	float2 MotionVector: SV_Target1;
 	float4 Normal: SV_Target2;
@@ -128,10 +164,18 @@ SamplerState SampShadowMaskSampler : register(s14);
 
 Texture2D<float4> TexDiffuse : register(t0);
 
+#	if defined(SCREEN_SPACE_SHADOWS) && defined(DEFERRED)
+#		include "ScreenSpaceShadows/ScreenSpaceShadows.hlsli"
+
+static const float ScreenSpaceShadowStrength = 0.8;
+#	endif
+
+#	if !defined(VR)
 cbuffer AlphaTestRefCB : register(b11)
 {
 	float AlphaTestRefRS : packoffset(c0);
 }
+#	endif  // !VR
 
 cbuffer PerFrame : register(b12)
 {
@@ -165,12 +209,17 @@ const static float DepthOffsets[16] = {
 	0.333333343
 };
 
-#	if defined(SCREEN_SPACE_SHADOWS)
-#		include "ScreenSpaceShadows/ScreenSpaceShadows.hlsli"
-#	endif
-
 #	if defined(IBL)
 #		include "IBL/IBL.hlsli"
+#	endif
+
+#	if defined(SNOW_COVER)
+#		undef SNOW
+#		undef PROJECTED_UV
+#		undef SPARKLE
+#		define BASIC_SNOW_COVER
+#		define SampColorSampler SampDiffuse
+#		include "SnowCover/SnowCover.hlsli"
 #	endif
 
 #	if defined(EXP_HEIGHT_FOG)
@@ -187,18 +236,23 @@ const static float DepthOffsets[16] = {
 #	include "Common/ShadowSampling.hlsli"
 
 #	if defined(EXP_HEIGHT_FOG)
-void ApplyReflectionExponentialHeightFog(inout float3 color, float3 positionWS, float4 screenPosition)
+void ApplyReflectionExponentialHeightFog(inout float3 color, float3 positionWS, float4 screenPosition, uint eyeIndex)
 {
-	float3 fogColor = ColorManagement::SRGBToWorking(AmbientColor.xyz);
-	float4 exponentialHeightFog = ExponentialHeightFog::GetExponentialHeightFogNoVolumetric(positionWS, FrameBuffer::CameraPosAdjust.xyz, fogColor, float4(screenPosition.xy * FrameBuffer::DynamicResolutionParams2.xy, screenPosition.z, 1));
+	float3 fogColor = Color::Fog(AmbientColor.xyz);
+	float4 exponentialHeightFog = ExponentialHeightFog::GetExponentialHeightFogNoVolumetric(positionWS, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, fogColor, float4(screenPosition.xy * FrameBuffer::DynamicResolutionParams2.xy, screenPosition.z, 1));
 	color = lerp(color, exponentialHeightFog.xyz, exponentialHeightFog.w);
 }
 #	endif
 
-PS_OUTPUT main(PS_INPUT input)
+PS_OUTPUT ShadeDistantTree(PS_INPUT input, bool sampleDistantShadow)
 {
 	PS_OUTPUT psout;
 
+#	if !defined(VR)
+	uint eyeIndex = 0;
+#	else
+	uint eyeIndex = input.EyeIndex;
+#	endif  // !VR
 #	if defined(EXP_HEIGHT_FOG)
 	const bool inReflection = (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection) != 0;
 #	endif
@@ -224,7 +278,7 @@ PS_OUTPUT main(PS_INPUT input)
 	psout.Diffuse.w = 0;
 #	else
 	float4 baseColor = TexDiffuse.SampleBias(SampDiffuse, input.TexCoord.xy, SharedData::MipBias);
-	baseColor.xyz = Color::Albedo(ColorManagement::DiffuseToWorking(baseColor.xyz));
+	baseColor.xyz = Color::Diffuse(baseColor.xyz);
 
 	if ((baseColor.w - AlphaTestRefRS) < 0) {
 		discard;
@@ -247,37 +301,35 @@ PS_OUTPUT main(PS_INPUT input)
 #		endif
 
 #		if defined(DEFERRED)
-	float3 viewPosition = mul(FrameBuffer::CameraView, float4(input.WorldPosition.xyz, 1)).xyz;
-	float2 screenUV = FrameBuffer::ViewToUV(viewPosition);
-	float screenNoise = Random::InterleavedGradientNoise(input.Position.xy, SharedData::FrameCount);
-
-	float dirShadow = 1;
+#			if defined(TREE_WIND)
+	float dirShadow = ShadowSampling::GetWorldShadow(input.RestWorldPosition, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, eyeIndex, true, sampleDistantShadow);
+#			else
+	float dirShadow = ShadowSampling::GetWorldShadow(input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, eyeIndex, true, sampleDistantShadow);
+#			endif
 
 #			if defined(SCREEN_SPACE_SHADOWS)
-	dirShadow = lerp(1.0, ScreenSpaceShadows::GetScreenSpaceShadow(input.Position.xyz, screenUV, screenNoise), 0.8);
+	[branch] if (!ShadowSampling::HasDistantShadows())
+		dirShadow *= lerp(1.0, ScreenSpaceShadows::GetScreenSpaceShadow(input.Position.xyz, 0.0.xx, 0.0, eyeIndex), ScreenSpaceShadowStrength);
 #			endif
 
-#			if defined(TREE_WIND)
-	if (dirShadow != 0.0)
-		dirShadow *= ShadowSampling::GetWorldShadow(input.RestWorldPosition, FrameBuffer::CameraPosAdjust.xyz);
-#			else
-	if (dirShadow != 0.0)
-		dirShadow *= ShadowSampling::GetWorldShadow(input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz);
-#			endif
-
-	float3 diffuseColor = Color::DirectionalLight(SharedData::DirLightColor.xyz) * dirShadow * 0.5 * Color::BRDFScale;
+	float llDirLightMult = (SharedData::linearLightingSettings.enableLinearLighting && !SharedData::linearLightingSettings.isDirLightLinear) ? SharedData::linearLightingSettings.dirLightMult : 1.0f;
+	float3 diffuseColor = Color::DirectionalLight(SharedData::DirLightColor.xyz / max(llDirLightMult, 1e-5), SharedData::linearLightingSettings.isDirLightLinear) * dirShadow * 0.5 * llDirLightMult * Color::VanillaNormalization();
 
 #			if defined(EXP_HEIGHT_FOG)
 	if (SharedData::exponentialHeightFogSettings.enabled) {
-		diffuseColor *= ExponentialHeightFog::GetSunlightFogAttenuation(input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz);
+		diffuseColor *= ExponentialHeightFog::GetSunlightFogAttenuation(input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust[eyeIndex].xyz);
 	}
 #			endif
 
 #			if defined(PHYSICAL_SKY)
 	if (SharedData::physSkyData.enabled) {
 		diffuseColor *= PhysSky::SampleDirLightTr(SampShadowMaskSampler);
-		diffuseColor *= PhysSky::GetDirlightTransmittance(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz, SampShadowMaskSampler, true);
+		diffuseColor *= PhysSky::GetDirlightTransmittance(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust[eyeIndex].xyz, SampShadowMaskSampler, true);
 	}
+#			endif
+
+#			if defined(SNOW_COVER)
+	SnowCover::ApplyDistantTreeSnow(baseColor.xyz, normal, input.WorldPosition.xyz, input.TexCoord.xy, eyeIndex, TexDiffuse);
 #			endif
 
 	diffuseColor += directionalAmbientColor;
@@ -287,25 +339,25 @@ PS_OUTPUT main(PS_INPUT input)
 
 #			if !defined(DEFERRED) && defined(PHYSICAL_SKY)
 	if (SharedData::physSkyData.enabled) {
-		float3 physSkyViewPosition = mul(FrameBuffer::CameraView, float4(input.WorldPosition.xyz, 1)).xyz;
-		float2 physSkyScreenUV = FrameBuffer::ViewToUV(physSkyViewPosition, true);
+		float3 physSkyViewPosition = mul(FrameBuffer::CameraView[eyeIndex], float4(input.WorldPosition.xyz, 1)).xyz;
+		float2 physSkyScreenUV = FrameBuffer::ViewToUV(physSkyViewPosition, true, eyeIndex);
 		const float3 physSkyViewDir = normalize(input.WorldPosition.xyz);
 		if (inReflection)
 			psout.Diffuse.xyz = PhysSky::CompositeAerialPerspectiveReflection(psout.Diffuse.xyz, physSkyViewDir, length(input.WorldPosition.xyz), SampColorSampler);
 		else
-			psout.Diffuse.xyz = PhysSky::CompositeAerialPerspective(psout.Diffuse.xyz, physSkyViewDir, input.Position.xy, physSkyScreenUV, length(input.WorldPosition.xyz), SampColorSampler);
+			psout.Diffuse.xyz = PhysSky::CompositeAerialPerspective(psout.Diffuse.xyz, physSkyViewDir, input.Position.xy, Stereo::ConvertToStereoUV(physSkyScreenUV, eyeIndex), length(input.WorldPosition.xyz), SampColorSampler);
 	}
 #			endif
 
 #			if defined(EXP_HEIGHT_FOG)
 	if (inReflection && SharedData::exponentialHeightFogSettings.enabled) {
-		ApplyReflectionExponentialHeightFog(psout.Diffuse.xyz, input.WorldPosition.xyz, input.Position);
+		ApplyReflectionExponentialHeightFog(psout.Diffuse.xyz, input.WorldPosition.xyz, input.Position, eyeIndex);
 	}
 #			endif
 
-	psout.MotionVector = MotionBlur::GetSSMotionVector(input.WorldPosition, input.PreviousWorldPosition);
+	psout.MotionVector = MotionBlur::GetSSMotionVector(input.WorldPosition, input.PreviousWorldPosition, eyeIndex);
 
-	psout.Normal.xy = GBuffer::EncodeNormal(FrameBuffer::WorldToView(normal, false));
+	psout.Normal.xy = GBuffer::EncodeNormal(FrameBuffer::WorldToView(normal, false, eyeIndex));
 	psout.Normal.zw = 0;
 
 	psout.Albedo = float4(baseColor.xyz, 1);
@@ -313,24 +365,29 @@ PS_OUTPUT main(PS_INPUT input)
 	psout.Masks2 = float4(0, 0, 0, 1);
 #		else
 #			if defined(TREE_WIND)
-	float dirShadow = ShadowSampling::GetWorldShadow(input.RestWorldPosition, FrameBuffer::CameraPosAdjust.xyz);
+	float dirShadow = ShadowSampling::GetWorldShadow(input.RestWorldPosition, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, eyeIndex, true, sampleDistantShadow);
 #			else
-	float dirShadow = ShadowSampling::GetWorldShadow(input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz);
+	float dirShadow = ShadowSampling::GetWorldShadow(input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, eyeIndex, true, sampleDistantShadow);
 #			endif
 
-	float3 diffuseColor = Color::DirectionalLight(SharedData::DirLightColor.xyz) * dirShadow * 0.5 * Color::BRDFScale;
+	float llDirLightMult = (SharedData::linearLightingSettings.enableLinearLighting && !SharedData::linearLightingSettings.isDirLightLinear) ? SharedData::linearLightingSettings.dirLightMult : 1.0f;
+	float3 diffuseColor = Color::DirectionalLight(SharedData::DirLightColor.xyz / max(llDirLightMult, 1e-5), SharedData::linearLightingSettings.isDirLightLinear) * dirShadow * 0.5 * llDirLightMult * Color::VanillaNormalization();
 
 #			if defined(EXP_HEIGHT_FOG)
 	if (SharedData::exponentialHeightFogSettings.enabled) {
-		diffuseColor *= ExponentialHeightFog::GetSunlightFogAttenuation(input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust.xyz);
+		diffuseColor *= ExponentialHeightFog::GetSunlightFogAttenuation(input.WorldPosition.xyz, FrameBuffer::CameraPosAdjust[eyeIndex].xyz);
 	}
 #			endif
 
 #			if defined(PHYSICAL_SKY)
 	if (SharedData::physSkyData.enabled) {
 		diffuseColor *= PhysSky::SampleDirLightTr(SampShadowMaskSampler);
-		diffuseColor *= PhysSky::GetDirlightTransmittance(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz, SampShadowMaskSampler, true);
+		diffuseColor *= PhysSky::GetDirlightTransmittance(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust[eyeIndex].xyz, SampShadowMaskSampler, true);
 	}
+#			endif
+
+#			if defined(SNOW_COVER)
+	SnowCover::ApplyDistantTreeSnow(baseColor.xyz, normal, input.WorldPosition.xyz, input.TexCoord.xy, eyeIndex, TexDiffuse);
 #			endif
 
 	diffuseColor += directionalAmbientColor;
@@ -338,7 +395,7 @@ PS_OUTPUT main(PS_INPUT input)
 	float3 color = diffuseColor * baseColor.xyz;
 #			if defined(EXP_HEIGHT_FOG)
 	if (inReflection && SharedData::exponentialHeightFogSettings.enabled) {
-		ApplyReflectionExponentialHeightFog(color, input.WorldPosition.xyz, input.Position);
+		ApplyReflectionExponentialHeightFog(color, input.WorldPosition.xyz, input.Position, eyeIndex);
 	}
 #			endif
 	psout.Diffuse = float4(color, 1.0);
@@ -346,8 +403,22 @@ PS_OUTPUT main(PS_INPUT input)
 #	endif      // RENDER_DEPTH
 
 #	if !defined(RENDER_DEPTH)
+	if (ENABLE_LL && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::GammaRenderTarget))
+		psout.Diffuse.xyz = Color::SceneLinearToGamma(psout.Diffuse.xyz);
 	psout.Diffuse.rgb = PreExposure::EncodeScene(psout.Diffuse.rgb);
 #	endif
+
 	return psout;
 }
+PS_OUTPUT main(PS_INPUT input)
+{
+	PS_OUTPUT output = ShadeDistantTree(input, true);
+#	if defined(IBL) && !defined(DEFERRED) && !defined(RENDER_DEPTH)
+	output.ReflectionRadiance = output.Diffuse;
+	[branch] if (Permutation::IsReflectionRadianceCapture() && ShadowSampling::HasDistantShadows())
+		output.ReflectionRadiance = ShadeDistantTree(input, false).Diffuse;
+#	endif
+	return output;
+}
+
 #endif  // PSHADER

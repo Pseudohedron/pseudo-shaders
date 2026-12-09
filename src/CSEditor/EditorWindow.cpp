@@ -3,12 +3,13 @@
 #include "../I18n/I18n.h"
 #include "Browser/BrowserWidgets.h"
 #include "Browser/FormListPage.h"
-#include "FeatureSettingsWindow.h"
 #include "Features/CSEditor.h"
-#include "Features/Effects11.h"
-#include "Features/Effects11/Editor/Effects11Editor.h"
+#ifdef ENABLE_EFFECTS11
+#	include "Features/Effects11/Editor/Effects11Editor.h"
+#endif
 #include "Features/HDRDisplay.h"
 #include "Features/PhysicalSky.h"
+#include "Features/SceneSelector.h"
 #include "Features/Skin.h"
 #include "Features/Upscaling.h"
 #include "Globals.h"
@@ -17,12 +18,14 @@
 #include "Menu/BackgroundBlur.h"
 #include "Menu/Icons/helpers/IconFonts.h"
 #include "Menu/Icons/helpers/SceneActionIcons.h"
+#include "Menu/Icons/helpers/SettingsActionIcons.h"
 #include "Menu/Icons/helpers/WeatherTypeIcons.h"
+#include "Menu/MenuHeaderRenderer.h"
 #include "Menu/MenuIcons.h"
+#include "Menu/Presets/PresetExportPanel.h"
 #include "Menu/PresetsPageRenderer.h"
 #include "PaletteWindow.h"
 #include "SaveManager.h"
-#include "SceneManager/ScenePresetExport.h"
 #include "SceneManager/SceneSettingsManager.h"
 #include "SceneManager/SceneSettingsUI.h"
 #include "State.h"
@@ -30,6 +33,7 @@
 #include "Utils/FileSystem.h"
 #include "Utils/Game.h"
 #include "Utils/Notifications.h"
+#include "Utils/Subrect.h"
 #include "Utils/UI.h"
 #include "Utils/UIAnim.h"
 #include "Utils/UISurface.h"
@@ -56,8 +60,6 @@ namespace
 	constexpr float kHelpNoteWrapFontScale = 30.0f;
 	/// Slack when matching dock node edges, which are sums of split sizes and drift by float error.
 	constexpr float kDockEdgeTolerance = 1.0f;
-
-	Util::ConfirmationPopup deleteSceneChangesConfirmation;
 
 	/** @brief Bottom corner flags of the action bar that a docked node hangs off, so they can be drawn square. */
 	ImDrawFlags GetDockedBarCorners(const ImGuiDockNode* node, const ImRect& dockRect)
@@ -101,7 +103,7 @@ namespace
 
 		if (!enabled)
 			ImGui::BeginDisabled();
-		const bool pressed = Util::Selectable(label, false, ImGuiSelectableFlags_SpanAvailWidth);
+		const bool pressed = Util::RoundedSelectable(label, false, ImGuiSelectableFlags_SpanAvailWidth);
 		if (!enabled)
 			ImGui::EndDisabled();
 
@@ -156,9 +158,8 @@ namespace
 }  // namespace
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(EditorWindow::Settings::PaletteColorEntry, r, g, b, useCount, lastUsedTime, isFavorite)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(EditorWindow::Settings::PaletteValueEntry, name, value, useCount, lastUsedTime, isFavorite)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(EditorWindow::Settings::PaletteFavoriteColor, hasValue, r, g, b)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(EditorWindow::Settings, recordMarkers, markedRecords, autoApplyChanges, useTextButtons, enableInheritFromParent, showFeatureDebug, editorUIScale, favoriteWidgets, recentWidgets, maxRecentWidgets, showViewport, showFeaturesWindow, selectedCategory, browserShowInspector, browserSidebarCompact, skipToolDiscardPrompt, widgetTypeSizes, paletteColors, paletteValues, paletteFavorites)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(EditorWindow::Settings, recordMarkers, markedRecords, autoApplyChanges, useTextButtons, enableInheritFromParent, showFeatureDebug, editorUIScale, favoriteWidgets, recentWidgets, maxRecentWidgets, showViewport, selectedCategory, browserShowInspector, browserInspectorIndependent, browserSidebarCompact, skipToolDiscardPrompt, widgetTypeSizes, paletteColors, paletteFavorites)
 
 namespace
 {
@@ -168,39 +169,70 @@ namespace
 		return globals::game::ui ? globals::game::ui : RE::UI::GetSingleton();
 	}
 
-	/// Shared chrome for every editor surface: one corner radius, and denser vertical rhythm than
+	/// Shared editor chrome, with denser vertical rhythm than
 	/// the main CS menu's theme (themes often ship ItemSpacing.y of 8-12, which reads as "airy"
 	/// once every slider/header already has FramePadding of its own).
 	class EditorChromeScope
 	{
 	public:
-		EditorChromeScope()
+		explicit EditorChromeScope(float scale) :
+			fontScaleMain(ImGui::GetStyle().FontScaleMain)
 		{
-			const auto& style = ImGui::GetStyle();
-			const float radius = style.FrameRounding;
-			for (const auto var : kRoundingVars)
-				ImGui::PushStyleVar(var, radius);
-
-			// Keep horizontal spacing; only compress the vertical gap between consecutive rows.
-			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
-				ImVec2(style.ItemSpacing.x, style.ItemSpacing.y * kItemSpacingYScale));
-			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
-				ImVec2(style.WindowPadding.x, style.WindowPadding.y * kWindowPaddingYScale));
+			auto& style = ImGui::GetStyle();
+			style.FontScaleMain *= scale;
+			ImGui::PushFont(nullptr, style.FontSizeBase);
+			for (const auto& [variable, member] : kScaledFloatVariables)
+				ImGui::PushStyleVar(variable, style.*member * scale);
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(style.WindowMinSize.x * scale, style.WindowMinSize.y * scale));
+			ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(style.ItemSpacing.x * scale, style.ItemSpacing.y * scale * kVerticalSpacingRatio));
+			ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(style.ItemInnerSpacing.x * scale, style.ItemInnerSpacing.y * scale));
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(style.WindowPadding.x * scale, style.WindowPadding.y * scale * kVerticalPaddingRatio));
+			ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x * scale, style.FramePadding.y * scale));
+			ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(style.CellPadding.x * scale, style.CellPadding.y * scale));
+			ImGui::PushStyleVar(ImGuiStyleVar_SeparatorTextPadding, ImVec2(style.SeparatorTextPadding.x * scale, style.SeparatorTextPadding.y * scale));
 		}
-
-		~EditorChromeScope() { ImGui::PopStyleVar(static_cast<int>(kRoundingVars.size() + kDensityVars)); }
-
+		~EditorChromeScope()
+		{
+			ImGui::GetStyle().FontScaleMain = fontScaleMain;
+			ImGui::PopFont();
+			ImGui::PopStyleVar(static_cast<int>(kScaledFloatVariables.size()) + kGeometryVariables);
+		}
 		EditorChromeScope(const EditorChromeScope&) = delete;
 		EditorChromeScope& operator=(const EditorChromeScope&) = delete;
 
 	private:
-		static constexpr float kItemSpacingYScale = 0.75f;
-		static constexpr float kWindowPaddingYScale = 0.75f;
-		static constexpr int kDensityVars = 2;
-		static constexpr std::array<ImGuiStyleVar, 5> kRoundingVars{
-			ImGuiStyleVar_WindowRounding, ImGuiStyleVar_ChildRounding, ImGuiStyleVar_PopupRounding,
-			ImGuiStyleVar_GrabRounding, ImGuiStyleVar_TabRounding
+		static constexpr float kVerticalSpacingRatio = 0.75f;
+		static constexpr float kVerticalPaddingRatio = 0.75f;
+		static constexpr int kGeometryVariables = 7;
+		static constexpr std::array<std::pair<ImGuiStyleVar, float ImGuiStyle::*>, 26> kScaledFloatVariables{
+			std::pair{ ImGuiStyleVar_WindowRounding, &ImGuiStyle::WindowRounding },
+			{ ImGuiStyleVar_ChildRounding, &ImGuiStyle::ChildRounding },
+			{ ImGuiStyleVar_PopupRounding, &ImGuiStyle::PopupRounding },
+			{ ImGuiStyleVar_FrameRounding, &ImGuiStyle::FrameRounding },
+			{ ImGuiStyleVar_GrabRounding, &ImGuiStyle::GrabRounding },
+			{ ImGuiStyleVar_TabRounding, &ImGuiStyle::TabRounding },
+			{ ImGuiStyleVar_ScrollbarRounding, &ImGuiStyle::ScrollbarRounding },
+			{ ImGuiStyleVar_ImageRounding, &ImGuiStyle::ImageRounding },
+			{ ImGuiStyleVar_WindowBorderSize, &ImGuiStyle::WindowBorderSize },
+			{ ImGuiStyleVar_ChildBorderSize, &ImGuiStyle::ChildBorderSize },
+			{ ImGuiStyleVar_PopupBorderSize, &ImGuiStyle::PopupBorderSize },
+			{ ImGuiStyleVar_FrameBorderSize, &ImGuiStyle::FrameBorderSize },
+			{ ImGuiStyleVar_TabBorderSize, &ImGuiStyle::TabBorderSize },
+			{ ImGuiStyleVar_TabBarBorderSize, &ImGuiStyle::TabBarBorderSize },
+			{ ImGuiStyleVar_SeparatorTextBorderSize, &ImGuiStyle::SeparatorTextBorderSize },
+			{ ImGuiStyleVar_ImageBorderSize, &ImGuiStyle::ImageBorderSize },
+			{ ImGuiStyleVar_IndentSpacing, &ImGuiStyle::IndentSpacing },
+			{ ImGuiStyleVar_ScrollbarSize, &ImGuiStyle::ScrollbarSize },
+			{ ImGuiStyleVar_ScrollbarPadding, &ImGuiStyle::ScrollbarPadding },
+			{ ImGuiStyleVar_GrabMinSize, &ImGuiStyle::GrabMinSize },
+			{ ImGuiStyleVar_TabMinWidthBase, &ImGuiStyle::TabMinWidthBase },
+			{ ImGuiStyleVar_TabMinWidthShrink, &ImGuiStyle::TabMinWidthShrink },
+			{ ImGuiStyleVar_TabBarOverlineSize, &ImGuiStyle::TabBarOverlineSize },
+			{ ImGuiStyleVar_TreeLinesSize, &ImGuiStyle::TreeLinesSize },
+			{ ImGuiStyleVar_TreeLinesRounding, &ImGuiStyle::TreeLinesRounding },
+			{ ImGuiStyleVar_DockingSeparatorSize, &ImGuiStyle::DockingSeparatorSize }
 		};
+		float fontScaleMain;
 	};
 }  // namespace
 
@@ -261,7 +293,6 @@ namespace
 	enum BrowserGroup
 	{
 		kGroupForms,
-		kGroupScene,
 		kGroupTools
 	};
 
@@ -273,7 +304,7 @@ namespace
 		BrowserGroup group;
 	};
 
-	std::array<BrowserCategory, 12> GetBrowserCategories()
+	std::array<BrowserCategory, 10> GetBrowserCategories()
 	{
 		return { {
 			{ "Weather", T(TKEY("category_weather"), "Weather"), Icons::TI(ICON_TI_CLOUD), kGroupForms },
@@ -284,38 +315,35 @@ namespace
 			{ "Shader Particle Geometry", T(TKEY("category_shader_particle"), "Shader Particle Geometry"), Icons::TI(ICON_TI_CHART_BUBBLE), kGroupForms },
 			{ "Lens Flare", T(TKEY("category_lens_flare"), "Lens Flare"), Icons::TI(ICON_TI_NORTH_STAR), kGroupForms },
 			{ "Visual Effect", T(TKEY("category_visual_effect"), "Visual Effect"), Icons::TI(ICON_TI_SPARKLES), kGroupForms },
-			{ "Locations", T(TKEY("category_locations"), "Locations"), Icons::TI(MenuIcons::kLocations), kGroupScene },
-			{ "Scene Manager", T(TKEY("category_scene_manager"), "Scene Manager"), Icons::TI(ICON_TI_STACK_2), kGroupScene },
 			{ "Light Editor", T(TKEY("category_lighting_editor"), "Light Editor"), Icons::TI(ICON_TI_BULB), kGroupTools },
 			{ "Skin Editor", T(TKEY("category_skin_editor"), "Skin Editor"), Icons::TI(ICON_TI_MOOD_SPARK), kGroupTools },
 		} };
 	}
 
-	const BrowserCategory* FindBrowserCategory(const std::array<BrowserCategory, 12>& categories, const std::string& id)
+	const BrowserCategory* FindBrowserCategory(const std::array<BrowserCategory, 10>& categories, const std::string& id)
 	{
 		const auto it = std::ranges::find_if(categories, [&id](const BrowserCategory& category) { return id == category.id; });
 		return it != categories.end() ? &*it : nullptr;
 	}
 }
 
-void EditorWindow::DrawBrowserSidebar(bool compact)
+void EditorWindow::DrawBrowserSidebar(bool compact, float addedWidth)
 {
 	const auto& style = ImGui::GetStyle();
+	const float scale = Util::GetUIScale();
 	const float rowHeight = ImGui::GetFrameHeight();
+	const float expansion = Util::Anim::EaseInOut(m_sidebarExpansion);
+	const bool sliding = m_sidebarExpansion > 0.0f && m_sidebarExpansion < 1.0f;
 	const auto categories = GetBrowserCategories();
 	const char* groupNames[] = {
 		T(TKEY("browser_group_forms"), "Forms"),
-		T(TKEY("browser_group_scene"), "Scene"),
 		T(TKEY("browser_group_tools"), "Tools"),
 	};
 
 	auto countFor = [this](const std::string& id) -> std::string {
 		if (const auto* widgets = FormListPage::GetCollection(*this, id))
 			return std::to_string(widgets->size());
-		if (id == "Locations") {
-			if (auto* manager = SceneSettingsManager::GetSingleton())
-				return std::to_string(manager->GetAuthoredLocationTargets().size());
-		} else if (id == "Light Editor") {
+		if (id == "Light Editor") {
 			if (const size_t lights = lightEditor.GetLightCount())
 				return std::to_string(lights);
 		}
@@ -323,6 +351,8 @@ void EditorWindow::DrawBrowserSidebar(bool compact)
 	};
 
 	if (ImGui::BeginChild("##CategoriesList", ImVec2(0.0f, -ImGui::GetFrameHeightWithSpacing()))) {
+		if (sliding)
+			Util::Anim::SuppressListHoverForFrame();
 		int group = -1;
 		for (const auto& category : categories) {
 			if (category.group != group) {
@@ -339,63 +369,61 @@ void EditorWindow::DrawBrowserSidebar(bool compact)
 
 			ImGui::PushID(category.id);
 			const bool selected = m_selectedCategory == category.id;
-			if (Util::Selectable("##category", selected, ImGuiSelectableFlags_None, ImVec2(0.0f, rowHeight)))
-				m_selectedCategory = category.id;
+			if (Util::RoundedSelectable("##category", selected, ImGuiSelectableFlags_NoPadWithHalfSpacing, ImVec2(0.0f, rowHeight)))
+				SelectCategory(category.id, false);
 
-			const bool hovered = ImGui::IsItemHovered();
-			ImVec2 min, max;
-			BrowserUI::InsetRowRect(min, max);
+			const bool hovered = Util::Anim::IsListItemHovered();
+			const ImVec2 min = ImGui::GetItemRectMin();
+			const ImVec2 max = ImGui::GetItemRectMax();
 			const float itemHeight = max.y - min.y;
 			ImDrawList* drawList = ImGui::GetWindowDrawList();
+			if (selected) {
+				drawList->PushClipRect(min, ImVec2(min.x + ThemeManager::Constants::ANIM_SELECTED_BAR_WIDTH * scale, max.y), true);
+				drawList->AddRectFilled(min, max, ImGui::GetColorU32(Util::Colors::GetAccent()), style.FrameRounding);
+				drawList->PopClipRect();
+			}
 
 			// The row's highlight and accent bar come from the shared list highlight; the icon takes the text colour
 			// on a selected row so it reads on the accent fill in every theme.
 			const ImU32 iconColor = selected ? ImGui::GetColorU32(ImGuiCol_Text) : ImGui::GetColorU32(Util::Colors::GetSecondary());
 			const float iconBox = ImGui::GetFontSize();
 			const float iconY = min.y + (itemHeight - iconBox) * 0.5f;
+			const float edgeInset = Util::Surface::ListHighlightTextInset();
+			const float compactInset = std::max(0.0f, (max.x - min.x - addedWidth - iconBox) * 0.5f);
+			const float iconInset = std::lerp(compactInset, edgeInset, expansion);
+			const float iconX = min.x + iconInset;
+			Icons::DrawCenteredGlyph(drawList, ImVec2(iconX, iconY), ImVec2(iconBox, iconBox), category.icon, iconColor);
 			if (compact) {
-				Icons::DrawCenteredGlyph(drawList, ImVec2(min.x + (max.x - min.x - iconBox) * 0.5f, iconY), ImVec2(iconBox, iconBox), category.icon, iconColor);
 				if (hovered)
 					ImGui::SetTooltip("%s", category.label);
 			} else {
-				const float edgeInset = Util::Surface::ListHighlightTextInset();
-				const float iconX = min.x + edgeInset;
-				Icons::DrawCenteredGlyph(drawList, ImVec2(iconX, iconY), ImVec2(iconBox, iconBox), category.icon, iconColor);
-
 				const std::string count = countFor(category.id);
 				const float countWidth = count.empty() ? 0.0f : ImGui::CalcTextSize(count.c_str()).x;
 				const float textY = min.y + (itemHeight - ImGui::GetTextLineHeight()) * 0.5f;
 				const float labelX = iconX + iconBox + style.ItemSpacing.x * 1.5f;
 				const float labelMax = max.x - edgeInset - (countWidth > 0.0f ? countWidth + style.ItemSpacing.x : 0.0f);
 				const ImVec2 labelSize = ImGui::CalcTextSize(category.label);
-				ImGui::RenderTextEllipsis(drawList, ImVec2(labelX, textY), ImVec2(labelMax, textY + labelSize.y), labelMax,
-					category.label, nullptr, &labelSize);
+				if (labelX < labelMax)
+					ImGui::RenderTextEllipsis(drawList, ImVec2(labelX, textY), ImVec2(labelMax, textY + labelSize.y), labelMax,
+						category.label, nullptr, &labelSize);
 				if (labelX + labelSize.x > labelMax && hovered)
 					ImGui::SetTooltip("%s", category.label);
-				if (!count.empty())
+				if (!count.empty() && labelX < labelMax)
 					drawList->AddText(ImVec2(max.x - edgeInset - countWidth, textY), ImGui::GetColorU32(ImGuiCol_TextDisabled), count.c_str());
 			}
 			ImGui::PopID();
-
-			// The Scene Manager panel has no room for a feature column, so it owns one here.
-			if (selected && !compact && std::string_view(category.id) == "Scene Manager")
-				SceneSettingsUI::DrawSceneManagerCategoryFeatures();
 		}
 	}
 	ImGui::EndChild();
 
 	// Collapse / expand, kept at the bottom of the column.
-	const bool sceneManager = m_selectedCategory == "Scene Manager";
 	const float button = Util::IconButtonSize();
-	ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - button) * (compact ? 0.5f : 1.0f));
-	ImGui::BeginDisabled(sceneManager);
+	ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - button) * std::lerp(0.5f, 1.0f, expansion));
 	if (Util::IconButton("##SidebarCompact", Icons::TI(compact ? ICON_TI_CHEVRON_RIGHT : ICON_TI_CHEVRON_LEFT),
-			sceneManager ? T(TKEY("sidebar_compact_scene_manager"), "Scene Manager keeps the full sidebar for its feature list.") :
-						   (compact ? T(TKEY("sidebar_expand"), "Expand the sidebar") : T(TKEY("sidebar_collapse"), "Collapse the sidebar to icons")))) {
-		settings.browserSidebarCompact = !settings.browserSidebarCompact;
+			sliding ? nullptr : (compact ? T(TKEY("sidebar_expand"), "Expand the sidebar") : T(TKEY("sidebar_collapse"), "Collapse the sidebar to icons")))) {
+		settings.browserSidebarCompact = !compact;
 		Save();
 	}
-	ImGui::EndDisabled();
 }
 
 void EditorWindow::DrawBrowserPage()
@@ -409,34 +437,9 @@ void EditorWindow::DrawBrowserPage()
 	}
 
 	const std::string id = category->id;
-	// The Time slider's period strip shows the scene periods on the scene pages and the sky's four times everywhere else
-	ClaimTimePeriodSet(id == "Locations" || id == "Scene Manager" ? TimePeriodSet::Scene : TimePeriodSet::Weather);
+	ClaimTimePeriodSet(id == "Weather" ? TimePeriodSet::Weather : TimePeriodSet::None);
 	if (id == "Light Editor") {
 		lightEditor.DrawSettings();
-		return;
-	}
-
-	if (id == "Locations" || id == "Scene Manager") {
-		const bool locations = id == "Locations";
-		std::string subtitle;
-		if (locations) {
-			if (auto* manager = SceneSettingsManager::GetSingleton())
-				subtitle = I18n::GetSingleton()->Format(TKEY("locations_count"),
-					{ { "count", std::to_string(manager->GetAuthoredLocationTargets().size()) } }, "{count} on your list");
-		}
-		BrowserUI::PageHeader(category->icon, category->label, subtitle.c_str());
-		if (!locations) {
-			BrowserUI::RightAlign(Util::IconButtonSize());
-			if (Util::IconButton("##PopOutSceneManager", Icons::TI(ICON_TI_PICTURE_IN_PICTURE_ON),
-					T(TKEY("scene_panel_pop_out_tooltip"), "Open this panel in its own window, to keep it beside other editors.")))
-				SceneSettingsUI::OpenSceneManagerWindow();
-		}
-		BeginScrollableContent(locations ? "##LocationsScroll" : "##SceneManagerScroll");
-		if (locations)
-			SceneSettingsUI::DrawLocationBrowser();
-		else
-			SceneSettingsUI::DrawSceneManagerPanel();
-		EndScrollableContent();
 		return;
 	}
 
@@ -466,20 +469,48 @@ void EditorWindow::DrawBrowserPage()
 	FormListPage::Draw(m_formList, context);
 }
 
-void EditorWindow::OpenBaseSettings(const std::string& featureShortName)
+void EditorWindow::DrawBrowserHeader()
 {
-	FeatureSettingsWindow::Select(featureShortName);
-	if (!settings.showFeaturesWindow) {
-		settings.showFeaturesWindow = true;
-		Save();
-	}
+	const auto drawModes = [this] {
+		const auto modeButton = [this](const char* label, BrowserMode mode) {
+			if (BrowserUI::FilterChip(label, { label }, browserMode == mode))
+				browserMode = mode;
+		};
+		modeButton(T(TKEY("weather_lighting_browser"), "OS Editor Browser"), BrowserMode::Editor);
+		ImGui::SameLine();
+		modeButton(T(TKEY("os_menu"), "OS Menu"), BrowserMode::Menu);
+	};
+	if (browserMode == BrowserMode::Menu)
+		globals::menu->DrawEditorMenuHeader(drawModes);
+	else
+		drawModes();
+}
+
+void EditorWindow::ShowMenuBrowser()
+{
+	widgetsHidden = false;
+	RequestBrowserMode(BrowserMode::Menu);
+	m_focusBrowser = true;
+	BackgroundBlur::SetCSEditorActive(IsViewportActive());
 }
 
 void EditorWindow::ShowObjectsWindow()
 {
-	if (std::exchange(m_focusBrowser, false))
+	if (std::exchange(m_focusBrowser, false) && !ImGui::GetTopMostPopupModal())
 		ImGui::SetNextWindowFocus();
-	Util::BeginWithCustomHeader(T(TKEY("weather_lighting_browser"), "CS Editor Browser"), nullptr);
+	const int requestedMode = pendingBrowserMode.exchange(-1, std::memory_order_relaxed);
+	if (requestedMode != -1)
+		browserMode = static_cast<BrowserMode>(requestedMode);
+	Util::BeginWithCustomHeader("###OS Editor Browser", nullptr, [this] { DrawBrowserHeader(); });
+	if (ImGui::IsWindowDocked())
+		DrawBrowserHeader();
+	if (browserMode == BrowserMode::Menu) {
+		globals::menu->DrawEditorSettings(resetLayout);
+		ImGui::End();
+		return;
+	}
+
+	SceneSettingsUI::UpdateFeaturePage(nullptr);
 
 	// Reset filter state when the user switches categories so stale column
 	// selections (e.g. Status) don't hide all items in the new category.
@@ -489,36 +520,34 @@ void EditorWindow::ShowObjectsWindow()
 	}
 
 	const float scale = Util::GetUIScale();
-	// Scene Manager lists its features under its sidebar entry, so it always gets the full sidebar.
-	const bool compact = settings.browserSidebarCompact && m_selectedCategory != "Scene Manager";
+	const bool compact = settings.browserSidebarCompact;
 	const float expandedWidth = kBrowserSidebarWidth * scale;
 	const float compactWidth = ImGui::GetFrameHeight() + ImGui::GetStyle().FramePadding.x * 4.0f;
 
 	if (ImGui::BeginTable("ObjectTable", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
+		const auto* table = ImGui::GetCurrentTable();
+		const float currentWidth = table->Columns[0].WidthRequest;
+		if (resetLayout || m_sidebarExpandedWidth <= 0.0f)
+			m_sidebarExpandedWidth = !resetLayout && currentWidth > 0.0f ? currentWidth : expandedWidth;
+		else if (m_sidebarExpansion == 1.0f && currentWidth > 0.0f)
+			m_sidebarExpandedWidth = std::max(table->MinColumnWidth, currentWidth);
+
+		const float previousExpansion = m_sidebarExpansion;
+		m_sidebarExpansion = Util::Anim::AdvanceSidebarSlide(previousExpansion, !compact);
+		const float width = std::lerp(compactWidth, m_sidebarExpandedWidth, Util::Anim::EaseInOut(m_sidebarExpansion));
 		// A NoResize fixed column is pinned to its init width each frame, overriding drags and imgui.ini.
 		ImGui::TableSetupColumn(T(TKEY("categories"), "Categories"),
-			ImGuiTableColumnFlags_WidthFixed | (compact ? ImGuiTableColumnFlags_NoResize : ImGuiTableColumnFlags_None),
-			compact ? compactWidth : expandedWidth);
+			ImGuiTableColumnFlags_WidthFixed | (m_sidebarExpansion < 1.0f ? ImGuiTableColumnFlags_NoResize : ImGuiTableColumnFlags_None),
+			width);
 		ImGui::TableSetupColumn(T(TKEY("objects"), "Objects"), ImGuiTableColumnFlags_WidthStretch);
 
 		// Widths must be set before TableNextRow: the first row locks the layout, after which they are ignored.
-		const float currentWidth = ImGui::GetCurrentTable()->Columns[0].WidthRequest;
-		if (compact) {
-			// Remember the dragged width so expanding restores it rather than the default.
-			if (m_sidebarWasCompact != true && currentWidth > compactWidth)
-				m_sidebarExpandedWidth = currentWidth;
-		} else if (resetLayout || m_sidebarWasCompact != false) {
-			// On expand, and on the first frame, where imgui.ini may still hold the skinny compact width.
-			const bool restoreDragged = !resetLayout && m_sidebarExpandedWidth > compactWidth;
-			const bool keepSaved = !m_sidebarWasCompact.has_value() && !resetLayout && currentWidth > compactWidth * 1.5f;
-			if (!keepSaved)
-				ImGui::TableSetColumnWidth(0, restoreDragged ? m_sidebarExpandedWidth : expandedWidth);
-		}
-		m_sidebarWasCompact = compact;
+		if (m_sidebarExpansion == 1.0f && (resetLayout || previousExpansion != 1.0f))
+			ImGui::TableSetColumnWidth(0, width);
 
 		ImGui::TableNextRow();
 		ImGui::TableSetColumnIndex(0);
-		DrawBrowserSidebar(compact);
+		DrawBrowserSidebar(compact, width - compactWidth);
 
 		ImGui::TableSetColumnIndex(1);
 		if (ImGui::BeginChild("##ObjectsContent", { 0, 0 }, ImGuiChildFlags_None, kStickyHeaderFlags)) {
@@ -528,6 +557,8 @@ void EditorWindow::ShowObjectsWindow()
 		}
 		ImGui::EndChild();
 
+		if (m_sidebarExpansion < 1.0f)
+			ImGui::GetCurrentTable()->Columns[0].WidthRequest = m_sidebarExpandedWidth;
 		ImGui::EndTable();
 	}
 
@@ -546,15 +577,43 @@ void EditorWindow::ShowObjectsWindow()
 	ImGui::End();
 }
 
+CellLightingWidget* EditorWindow::EnsureCellLightingWidget(RE::TESObjectCELL* cell)
+{
+	if (!cell || !cell->IsInteriorCell())
+		return nullptr;
+	auto& widget = cellLightingWidgets[cell->GetFormID()];
+	if (!widget) {
+		widget = std::make_unique<CellLightingWidget>(cell);
+		widget->CacheFormData();
+	}
+	return widget.get();
+}
+
+void EditorWindow::TrackWidgetEdits(Widget* widget)
+{
+	if (widget && widget->HasUnsavedChanges())
+		dirtyFormWidgets.insert(widget);
+	else
+		dirtyFormWidgets.erase(widget);
+	if (widget && widget->CanRevertChanges())
+		revertibleFormWidgets.insert(widget);
+	else
+		revertibleFormWidgets.erase(widget);
+}
+
+bool EditorWindow::HasUnsavedFormEdits()
+{
+	return !dirtyFormWidgets.empty();
+}
+
 void EditorWindow::OpenCellLighting(RE::TESObjectCELL* cell, bool notify)
 {
-	if (!cell)
+	const bool existed = cell && cellLightingWidgets.contains(cell->GetFormID());
+	currentCellLightingWidget = EnsureCellLightingWidget(cell);
+	if (!currentCellLightingWidget)
 		return;
-	if (!currentCellLightingWidget || currentCellLightingWidget->cell != cell) {
-		currentCellLightingWidget = std::make_unique<CellLightingWidget>(cell);
-		currentCellLightingWidget->CacheFormData();
+	if (!existed)
 		currentCellLightingWidget->Load(notify);
-	}
 	currentCellLightingWidget->SetOpen(true);
 	currentCellLightingWidget->RequestFocus();
 }
@@ -572,8 +631,6 @@ void EditorWindow::ShowViewportWindow()
 {
 	const ImU32 borderHoveredColor = ImGui::GetColorU32(ImGuiCol_SeparatorHovered);
 	const ImU32 borderActiveColor = ImGui::GetColorU32(ImGuiCol_SeparatorActive);
-	const ImU32 gripHoveredColor = ImGui::GetColorU32(ImGuiCol_ResizeGripHovered);
-	const ImU32 gripActiveColor = ImGui::GetColorU32(ImGuiCol_ResizeGripActive);
 	// The preview fills the window, so the stock grips and borders are drawn by hand below instead.
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
 	ImGui::PushStyleVar(ImGuiStyleVar_ImageBorderSize, 0.0f);
@@ -587,16 +644,17 @@ void EditorWindow::ShowViewportWindow()
 		ImGui::PopStyleVar(2);
 	};
 
-	const char* windowName = T(TKEY("viewport"), "Viewport");
+	const std::string windowName = std::format("{}###Viewport", T(TKEY("viewport"), "Viewport"));
 	const ImVec2 borderInsets = GetViewportBorderInsets();
+	const float headerHeight = ImGui::GetFrameHeight();
 	struct ViewportSizeConstraint
 	{
 		ImGuiWindow* window;
 		ImVec2 frameSize;
 	};
 	ViewportSizeConstraint constraint{
-		ImGui::FindWindowByName(windowName),
-		ImVec2(borderInsets.x * 2.0f, ImGui::GetFrameHeight() + borderInsets.x + borderInsets.y)
+		ImGui::FindWindowByName(windowName.c_str()),
+		ImVec2(borderInsets.x * 2.0f, headerHeight + borderInsets.x + borderInsets.y)
 	};
 	// Resizing drives width from height on the vertical borders and splits the difference on the
 	// corners, so the window keeps the game aspect ratio whichever edge is dragged.
@@ -610,7 +668,8 @@ void EditorWindow::ShowViewportWindow()
 			const ImGuiID activeID = ImGui::GetActiveID();
 			if (activeID == ImGui::GetWindowResizeBorderID(window, ImGuiDir_Up) || activeID == ImGui::GetWindowResizeBorderID(window, ImGuiDir_Down)) {
 				imageWidth = imageHeight * aspectRatio;
-			} else if (activeID == ImGui::GetWindowResizeCornerID(window, 0) || activeID == ImGui::GetWindowResizeCornerID(window, 1)) {
+			} else if (activeID == ImGui::GetWindowResizeCornerID(window, 0) || activeID == ImGui::GetWindowResizeCornerID(window, 1) ||
+					   activeID == ImGui::GetWindowResizeCornerID(window, 2) || activeID == ImGui::GetWindowResizeCornerID(window, 3)) {
 				const float aspectRatioSquared = aspectRatio * aspectRatio;
 				imageWidth = (imageWidth * aspectRatioSquared + imageHeight * aspectRatio) / (aspectRatioSquared + 1.0f);
 			}
@@ -621,8 +680,8 @@ void EditorWindow::ShowViewportWindow()
 		data->DesiredSize.x = std::max(std::round(imageWidth + constraint.frameSize.x), minWidth);
 		data->DesiredSize.y = std::round((data->DesiredSize.x - constraint.frameSize.x) / aspectRatio + constraint.frameSize.y); }, &constraint);
 
-	// Begin() returns false while collapsed; Draw() reads this to skip next frame's framebuffer copy.
-	viewportCollapsed = !Util::BeginWithRoundedClose(windowName, nullptr,
+	// Collapsed windows and inactive dock tabs skip the next framebuffer copy.
+	viewportCollapsed = !Util::BeginWithRoundedClose(windowName.c_str(), nullptr,
 		ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 	if (viewportCollapsed) {
 		ImGui::End();
@@ -652,15 +711,22 @@ void EditorWindow::ShowViewportWindow()
 	}
 	ImGui::SetCursorScreenPos(imageRect.Min);
 	const ImVec2 imageSize = imageRect.GetSize();
+	bool sceneVisible = true;
 
 	if (tempTexture && tempTexture->srv) {
 		// tempTexture is a raw copy of the framebuffer RT; its alpha is not guaranteed to be 1,
 		// so a plain ImGui::Image can show the dimmed backdrop through as a transparency cutout.
-		drawList->AddRectFilled(imageRect.Min, imageRect.Max, ImGui::GetColorU32(IM_COL32_BLACK));
-		ImGui::Image((void*)tempTexture->srv.get(), imageSize);
-	} else {
+		Util::Subrect::ImageOpaque(tempTexture->srv.get(), imageSize);
+	} else if (!BackgroundBlur::ImageHDRScene(imageSize)) {
+		sceneVisible = false;
 		drawList->AddRectFilled(imageRect.Min, imageRect.Max, ImGui::GetColorU32(ImGuiCol_WindowBg));
 		ImGui::TextDisabled("%s", T(TKEY("viewport_unavailable"), "Viewport unavailable"));
+	}
+
+	if (sceneVisible && ImGui::IsWindowHovered() && ImGui::IsMouseHoveringRect(imageRect.Min, imageRect.Max)) {
+		sceneImageOrigin = imageRect.Min;
+		sceneImageSize = imageSize;
+		hoveredSceneImageFrame = ImGui::GetFrameCount();
 	}
 
 	if (!window->DockIsActive) {
@@ -695,18 +761,28 @@ void EditorWindow::ShowViewportWindow()
 				drawList->PathLineTo(borderMax);
 				break;
 			}
-			drawList->PathStroke(borderHeld ? borderActiveColor : borderHoveredColor, ImDrawFlags_None, std::max(minResizeBorderThickness, window->WindowBorderSize));
+			drawList->PathStroke(borderHeld ? borderActiveColor : borderHoveredColor, ImDrawFlags_None, std::max(minResizeBorderThickness * Util::GetUIScale(), window->WindowBorderSize));
 		}
-		for (int cornerIndex = 0; cornerIndex < 2; ++cornerIndex) {
+		for (int cornerIndex = 0; cornerIndex < 4; ++cornerIndex) {
 			const ImGuiID cornerID = ImGui::GetWindowResizeCornerID(window, cornerIndex);
 			const bool held = ImGui::GetActiveID() == cornerID;
 			if (!held && ImGui::GetHoveredID() != cornerID)
 				continue;
-			const ImU32 color = held ? gripActiveColor : gripHoveredColor;
+			const ImU32 color = held ? borderActiveColor : borderHoveredColor;
 			const float gripSize = ImGui::GetFontSize();
-			const ImVec2 corner(cornerIndex == 0 ? window->Rect().Max.x : window->Pos.x, window->Rect().Max.y);
-			const float direction = cornerIndex == 0 ? -1.0f : 1.0f;
-			drawList->AddTriangleFilled(corner, ImVec2(corner.x + direction * gripSize, corner.y), ImVec2(corner.x, corner.y - gripSize), color);
+			const bool right = cornerIndex == 0 || cornerIndex == 3;
+			const bool bottom = cornerIndex < 2;
+			const ImVec2 corner(right ? window->Rect().Max.x : window->Pos.x, bottom ? window->Rect().Max.y : window->Pos.y);
+			const ImVec2 direction(right ? -1.0f : 1.0f, bottom ? -1.0f : 1.0f);
+			const float rounding = bottom ? 0.0f : window->WindowRounding;
+			const float thickness = std::max(Util::GetUIScale(), std::max(window->WindowBorderSize, ImGui::GetStyle().SeparatorTextBorderSize));
+			const float inset = 0.5f;
+			const ImVec2 edgeA = (cornerIndex & 1) ? ImVec2(gripSize, inset) : ImVec2(inset, gripSize);
+			const ImVec2 edgeB = (cornerIndex & 1) ? ImVec2(inset, gripSize) : ImVec2(gripSize, inset);
+			drawList->PathLineTo(ImVec2(corner.x + direction.x * edgeA.x, corner.y + direction.y * edgeA.y));
+			drawList->PathArcToFast(ImVec2(corner.x + direction.x * (rounding + inset), corner.y + direction.y * (rounding + inset)), rounding, cornerIndex * 3, cornerIndex * 3 + 3);
+			drawList->PathLineTo(ImVec2(corner.x + direction.x * edgeB.x, corner.y + direction.y * edgeB.y));
+			drawList->PathStroke(color, ImDrawFlags_None, thickness);
 		}
 		drawList->PopClipRect();
 	}
@@ -716,30 +792,52 @@ void EditorWindow::ShowViewportWindow()
 	popStyle();
 }
 
+bool EditorWindow::CanUseEditorShortcuts() const
+{
+	return !ImGui::GetIO().WantTextInput && !toolPrompt.IsOpen() &&
+	       !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+}
+
+Widget* EditorWindow::GetFocusedRecordWidget()
+{
+	if (widgetsHidden)
+		return nullptr;
+	for (auto* collection : GetWidgetCollections())
+		for (auto& widget : *collection)
+			if (WidgetFactory::IsWidgetFocused(*widget))
+				return widget.get();
+	for (auto& [_, widget] : cellLightingWidgets)
+		if (WidgetFactory::IsWidgetFocused(*widget))
+			return widget.get();
+	return nullptr;
+}
+
 void EditorWindow::ShowWidgetWindow()
 {
 	const auto& io = ImGui::GetIO();
-	auto* focusedWidget = io.KeyCtrl && !io.WantTextInput && lastFocusedWidgetKey ? FindWidget(*lastFocusedWidgetKey) : nullptr;
-	if (focusedWidget && focusedWidget->IsOpen()) {
-		// Ctrl+W closes the focused widget window; Ctrl+R discards its unsaved changes.
-		if (ImGui::IsKeyPressed(ImGuiKey_W, false)) {
-			focusedWidget->CloseFocusedView();
-			lastFocusedWidgetKey.reset();
-		} else if (ImGui::IsKeyPressed(ImGuiKey_R, false)) {
-			DiscardWidgetChanges(*focusedWidget);
+	if (io.KeyCtrl && CanUseEditorShortcuts()) {
+		if (auto* focused = GetFocusedRecordWidget()) {
+			if (ImGui::IsKeyPressed(ImGuiKey_W, false))
+				focused->CloseFocusedView();
+			else if (ImGui::IsKeyPressed(ImGuiKey_R, false))
+				DiscardWidgetChanges(*focused);
 		}
 	}
 
 	ForEachWidget([this](Widget& widget) {
 		if (widget.IsOpen())
-			undoHistory.Watch(MakeUndoTarget(widget));
+			undoHistory.Watch(MakeUndoTarget(widget), ImGui::GetFrameCount());
 	});
 
 	for (auto* collection : GetWidgetCollections())
 		WidgetFactory::DrawOpenWidgets(*collection);
 
-	if (currentCellLightingWidget && currentCellLightingWidget->IsOpen()) {
-		currentCellLightingWidget->DrawViews();
+	// Draw retained cell windows alongside the other form windows.
+	for (auto& [_, widget] : cellLightingWidgets) {
+		if (widget->IsOpen()) {
+			widget->DrawViews();
+			widget->TrackEdits();
+		}
 	}
 }
 
@@ -785,9 +883,6 @@ void EditorWindow::DrawEditorWindows(float scale, float actionBarBottom)
 	const float maxBrowserWidth = ThemeManager::Constants::CSE_BROWSER_MAX_WIDTH * scale;
 	const float browserWidth = std::min(availableWidth * 0.5f, maxBrowserWidth);
 	const float viewportWidth = availableWidth - browserWidth;
-	ImGui::SetNextWindowSize(ImVec2(browserWidth, availableHeight), layoutCond);
-	ImGui::SetNextWindowPos(ImVec2(pad, actionBarBottom + pad), layoutCond);
-	ShowObjectsWindow();
 
 	if (IsViewportActive()) {
 		// Size viewport height to match game aspect ratio so the preview fits snugly
@@ -804,6 +899,10 @@ void EditorWindow::DrawEditorWindows(float scale, float actionBarBottom)
 		viewportBottomY = actionBarBottom + pad;
 	}
 
+	ImGui::SetNextWindowSize(ImVec2(browserWidth, availableHeight), layoutCond);
+	ImGui::SetNextWindowPos(ImVec2(pad, actionBarBottom + pad), layoutCond);
+	ShowObjectsWindow();
+
 	auto settingsWindowHeight = height * ThemeManager::Constants::CSE_SETTINGS_WINDOW_RATIO;
 	auto settingsWindowWidth = width * ThemeManager::Constants::CSE_SETTINGS_WINDOW_RATIO;
 	if (showSettingsWindow) {
@@ -815,10 +914,6 @@ void EditorWindow::DrawEditorWindows(float scale, float actionBarBottom)
 	ShowWidgetWindow();
 	ShowCloudWeatherWindow();
 
-	// Locations are not form widgets, so their windows are drawn alongside the widget pass.
-	SceneSettingsUI::DrawLocationWindows();
-	SceneSettingsUI::DrawSceneManagerWindow();
-
 	// Show palette window
 	PaletteWindow::GetSingleton()->Draw();
 
@@ -827,25 +922,13 @@ void EditorWindow::DrawEditorWindows(float scale, float actionBarBottom)
 
 	// Optional weather debug window
 	CSEditor::DrawWeatherDebugWindow(&showWeatherDebug);
-
-	// OverlayRenderer draws Effects11Editor only while the CS Editor is closed, so the editor hosts it.
-	Effects11Editor::GetSingleton().Draw();
-
-	const bool featuresWasOpen = settings.showFeaturesWindow;
-	FeatureSettingsWindow::Draw(settings.showFeaturesWindow);
-	if (featuresWasOpen != settings.showFeaturesWindow)
-		Save();
 }
 
 void EditorWindow::RenderUI()
 {
 	// Apply editor UI scale
 	ImGuiIO& io = ImGui::GetIO();
-	float previousScale = ImGui::GetStyle().FontScaleMain;
-	ImGui::GetStyle().FontScaleMain = settings.editorUIScale;
-	// FontScaleMain only applies on a font-size refresh; without one the action bar measures at the old scale.
-	ImGui::UpdateCurrentFontSize(0.0f);
-	const EditorChromeScope chrome;
+	const EditorChromeScope chrome(settings.editorUIScale);
 
 	Util::StepFade(widgetsFade, !widgetsHidden, io.DeltaTime);
 
@@ -860,17 +943,17 @@ void EditorWindow::RenderUI()
 	}
 
 	// Global shortcuts yield to a focused text field so typing isn't hijacked.
-	if (!io.WantTextInput) {
-		// Ctrl+Z undoes; Ctrl+Y and Ctrl+Shift+Z redo.
-		if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z, false))
-			io.KeyShift ? PerformRedo() : PerformUndo();
-		else if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y, false))
-			PerformRedo();
-
+	if (CanUseEditorShortcuts()) {
+		auto* browser = ImGui::FindWindowByName("###OS Editor Browser");
+		auto* focused = ImGui::GetCurrentContext()->NavWindow;
+		const bool menuFocused = browserMode == BrowserMode::Menu && browser && focused && ImGui::IsWindowChildOf(focused, browser, false, false);
+		HandleHistoryShortcuts(menuFocused);
 		if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false)) {
 			if (io.KeyShift) {
-				if (ScenePresetExport::CanExport())
-					ScenePresetExport::Open();
+				if (PresetExportPanel::CanExport())
+					PresetExportPanel::Open();
+			} else if (menuFocused) {
+				SaveManager::SaveAll(SaveManager::Trigger::User);
 			} else {
 				SaveManager::SaveEditor(SaveManager::Trigger::User);
 			}
@@ -878,10 +961,9 @@ void EditorWindow::RenderUI()
 	}
 
 	// Floating action bar: BeginMainMenuBar forces WindowRounding=0, so we own the window instead.
-	// Edge inset stays in fixed screen pixels so a taller bar (from editor UI scale) sits closer to
-	// the top instead of being pushed away by a scale-multiplied margin.
+	// The edge inset follows the same UI scale as the editor controls.
 	const float scale = Util::GetUIScale();
-	const float actionBarPad = ThemeManager::Constants::OVERLAY_WINDOW_POSITION * 0.5f;
+	const float actionBarPad = ThemeManager::Constants::OVERLAY_WINDOW_POSITION * scale * 0.5f;
 	// Same chrome height as widget title bars so File/icons/text share equal top/bottom air.
 	const float actionBarHeight = Util::GetEditorChromeHeaderHeight();
 	const float actionBarBottom = actionBarPad + actionBarHeight;
@@ -889,11 +971,13 @@ void EditorWindow::RenderUI()
 		ImGuiViewport* viewport = ImGui::GetMainViewport();
 		const auto& style = ImGui::GetStyle();
 		const float rounding = style.FrameRounding;
+		const float borderSize = style.WindowBorderSize;
 		const float frameH = ImGui::GetFrameHeight();
 		const float yPad = std::max(0.0f, (actionBarHeight - frameH) * 0.5f);
-		// Theme WindowBg RGB, a little more transparent than overlapping CS windows.
+		// The action bar uses the theme background opacity.
 		const ImU32 bgRGB = ImGui::GetColorU32(ImGuiCol_WindowBg) & ~IM_COL32_A_MASK;
 		ImVec4 barBg = ImGui::ColorConvertU32ToFloat4(bgRGB);
+		barBg.w = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg).w;
 
 		ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + actionBarPad, viewport->Pos.y + actionBarPad));
 		ImGui::SetNextWindowSize(ImVec2(viewport->Size.x - actionBarPad * 2.0f, actionBarHeight));
@@ -910,8 +994,9 @@ void EditorWindow::RenderUI()
 
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, rounding);
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(style.FramePadding.x, yPad));
-		barBg.w = ThemeManager::Constants::OVERLAP_MIN_ALPHA * ThemeManager::Constants::CSE_ACTION_BAR_BG_ALPHA_RATIO;
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(style.WindowPadding.x, yPad));
+		// Preserve the selected theme background opacity.
+		barBg.w = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg).w;
 		// Background is drawn by hand below: window rounding can't square individual corners.
 		ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32_BLACK_TRANS);
 
@@ -929,7 +1014,11 @@ void EditorWindow::RenderUI()
 			// dropdown as a side-child menu and parks it over this bar instead of below it.
 			ImGuiWindow* barWindow = ImGui::GetCurrentWindow();
 			const ImRect barRect = barWindow->Rect();
+			barWindow->DrawList->PushClipRect(viewport->Pos, ImVec2(viewport->Pos.x + viewport->Size.x, viewport->Pos.y + viewport->Size.y), false);
 			barWindow->DrawList->AddRectFilled(barRect.Min, barRect.Max, ImGui::GetColorU32(barBg), rounding, barCorners);
+			if (borderSize > 0.0f)
+				barWindow->DrawList->AddRect(barRect.Min, barRect.Max, ImGui::GetColorU32(ImGuiCol_Border), rounding, barCorners, borderSize);
+			barWindow->DrawList->PopClipRect();
 			const ImGuiLayoutType barLayoutBackup = barWindow->DC.LayoutType;
 			const bool menuBarAppendingBackup = barWindow->DC.MenuBarAppending;
 			barWindow->DC.LayoutType = ImGuiLayoutType_Horizontal;
@@ -938,12 +1027,12 @@ void EditorWindow::RenderUI()
 			// BeginMenu's highlight overhangs its label by ItemSpacing.x per side and it indents by half that; keep ItemInnerSpacing.x between highlights.
 			const float menuGap = style.ItemSpacing.x * 1.5f + style.ItemInnerSpacing.x;
 
-			if (ImGui::BeginMenu(T(TKEY("file"), "File"))) {
+			if (Util::BeginRoundedMenu(T(TKEY("file"), "File"))) {
 				if (MenuItemWithShortcutSubtext(T(TKEY("save"), "Save"), "Ctrl+S"))
 					SaveManager::SaveEditor(SaveManager::Trigger::User);
 				Util::AddTooltip(T(TKEY("save_tooltip"),
 					"Saves your edited widgets and scene settings on this PC. To share them, use Export Preset."));
-				if (ImGui::MenuItem(T(TKEY("discard_unsaved"), "Discard Unsaved Widget Changes"), nullptr, false, HasUnsavedChanges()))
+				if (Util::RoundedMenuItem(T(TKEY("discard_unsaved"), "Discard Unsaved Widget Changes"), nullptr, false, HasUnsavedChanges()))
 					DiscardAllWidgetChanges();
 				Util::AddTooltip(T(TKEY("discard_unsaved_tooltip"),
 									 "Puts every widget with unsaved changes back to its saved file. Undo (Ctrl+Z) brings the changes back."),
@@ -951,10 +1040,9 @@ void EditorWindow::RenderUI()
 
 				ImGui::Separator();
 
-				const bool canExport = ScenePresetExport::CanExport();
+				const bool canExport = PresetExportPanel::CanExport();
 				if (MenuItemWithShortcutSubtext(T(TKEY("export_preset"), "Export Preset..."), "Ctrl+Shift+S", canExport))
-					ScenePresetExport::Open();
-				Util::AddTooltip(ScenePresetExport::GetSummary(), Util::kTooltipWhenDisabled);
+					PresetExportPanel::Open();
 
 				ImGui::Separator();
 				for (auto* collection : GetWidgetCollections())
@@ -962,28 +1050,26 @@ void EditorWindow::RenderUI()
 				ImGui::EndMenu();
 			}
 			ImGui::SameLine(0.0f, menuGap);
-			if (ImGui::BeginMenu(T(TKEY("settings"), "Settings"))) {
-				if (ImGui::MenuItem(T(TKEY("general_settings"), "General Settings"))) {
+			if (Util::BeginRoundedMenu(T(TKEY("settings"), "Settings"))) {
+				if (Util::RoundedMenuItem(T(TKEY("general_settings"), "General Settings"))) {
 					showSettingsWindow = true;
 					settingsSelectedCategory = "General";
 				}
-				if (ImGui::MenuItem(T(TKEY("editor_flags"), "Editor Flags"))) {
+				if (Util::RoundedMenuItem(T(TKEY("editor_flags"), "Editor Flags"))) {
 					showSettingsWindow = true;
 					settingsSelectedCategory = "Flags";
 				}
 				ImGui::Separator();
 
 				// Current cell lighting
-				auto player = RE::PlayerCharacter::GetSingleton();
-				if (player && player->parentCell && player->parentCell->IsInteriorCell()) {
-					if (ImGui::MenuItem(T(TKEY("edit_current_cell_lighting"), "Edit Current Cell Lighting")))
-						OpenCellLighting(player->parentCell, true);
-				} else {
-					ImGui::BeginDisabled();
-					ImGui::MenuItem(T(TKEY("edit_current_cell_lighting"), "Edit Current Cell Lighting"));
-					ImGui::EndDisabled();
+				auto* player = globals::game::player;
+				const bool interior = player && player->parentCell && player->parentCell->IsInteriorCell();
+				ImGui::BeginDisabled(!interior);
+				if (Util::RoundedMenuItem(T(TKEY("edit_current_cell_lighting"), "Edit Current Cell Lighting")))
+					OpenCellLighting(player->parentCell, true);
+				ImGui::EndDisabled();
+				if (!interior)
 					Util::AddTooltip(T(TKEY("interior_only_available"), "Only available in interior cells"), Util::kTooltipWhenDisabled);
-				}
 
 				ImGui::Separator();
 
@@ -999,43 +1085,30 @@ void EditorWindow::RenderUI()
 				ImGui::EndMenu();
 			}
 			ImGui::SameLine(0.0f, menuGap);
-			if (ImGui::BeginMenu(T(TKEY("window"), "Window"))) {
-				const bool hdrActive = globals::features::hdrDisplay.loaded && globals::features::hdrDisplay.settings.enableHDR;
-				if (hdrActive)
-					ImGui::BeginDisabled();
+			if (Util::BeginRoundedMenu(T(TKEY("window"), "Window"))) {
 				if (ImGui::Checkbox(T(TKEY("viewport"), "Viewport"), &settings.showViewport)) {
-					BackgroundBlur::SetCSEditorActive(settings.showViewport);
+					BackgroundBlur::SetCSEditorActive(IsViewportActive() && !widgetsHidden);
 					Save();
 				}
-				if (hdrActive) {
-					ImGui::EndDisabled();
-					Util::AddTooltip(T(TKEY("viewport_unavailable_hdr"), "Viewport is unavailable when HDR Display is enabled"), Util::kTooltipWhenDisabled);
+
+				if (ImGui::Checkbox(T(TKEY("palette"), "Palette"), &PaletteWindow::GetSingleton()->open)) {
 				}
-				ImGui::Checkbox(T(TKEY("palette"), "Palette"), &PaletteWindow::GetSingleton()->open);
 				ImGui::Checkbox(T(TKEY("weather_picker"), "Weather Picker"), &WeatherPickerWindow::GetSingleton()->open);
 				ImGui::Checkbox(T(TKEY("cloud_weather_maps"), "Cloud Weather Maps"), &showCloudWeatherMaps);
 				ImGui::Checkbox(T(TKEY("weather_debug"), "Weather Debug"), &showWeatherDebug);
 				Util::AddTooltip(T(TKEY("weather_debug_tooltip"), "Current and last weather details, plus rain & wetness analysis from other features"));
-				if (ImGui::Checkbox(T(TKEY("base_settings_window"), "Base Settings"), &settings.showFeaturesWindow))
-					Save();
-				Util::AddTooltip(T(TKEY("base_settings_window_tooltip"),
-					"Every feature's own settings, including Post Processing. They apply everywhere a scene layer does not "
-					"override them."));
 
-				// The editor, not Effects11Editor, owns restoring the main menu, hence Open/Close(false).
-				auto& effects11Editor = Effects11Editor::GetSingleton();
-				const bool effects11Loaded = globals::features::effects11.loaded;
-				bool effects11Open = effects11Editor.IsOpen();
-				ImGui::BeginDisabled(!effects11Loaded);
-				if (ImGui::Checkbox(T(TKEY("effects11_window"), "Effects 11"), &effects11Open))
-					effects11Open ? effects11Editor.Open(false) : effects11Editor.Close(false);
-				ImGui::EndDisabled();
-				if (!effects11Loaded)
-					Util::AddTooltip(T(TKEY("effects11_window_unavailable"), "Effects 11 is not loaded"), Util::kTooltipWhenDisabled);
-
-				if (ImGui::MenuItem(T(TKEY("reset_window_layout"), "Reset Window Layout"))) {
+				if (Util::RoundedMenuItem(T(TKEY("reset_window_layout"), "Reset Window Layout"))) {
 					resetLayout = true;
+					m_sidebarExpandedWidth = 0.0f;
+					settings.browserSidebarCompact = true;
+					settings.browserInspectorIndependent = false;
+					settings.browserShowInspector = true;
+					Save();
+					globals::features::sceneSelector.ResetWindowLayout();
+#ifdef ENABLE_EFFECTS11
 					Effects11Editor::GetSingleton().RequestLayoutReset();
+#endif
 				}
 
 				ImGui::Separator();
@@ -1045,10 +1118,14 @@ void EditorWindow::RenderUI()
 				for (auto* collection : GetWidgetCollections())
 					openCount = WidgetFactory::DrawOpenWidgetMenuItems(*collection, openCount);
 
-				if (currentCellLightingWidget && currentCellLightingWidget->IsOpen()) {
+				for (auto& [_, widget] : cellLightingWidgets) {
+					if (!widget->IsOpen())
+						continue;
 					++openCount;
-					if (ImGui::MenuItem(std::format("{}: {}", WidgetFactory::TranslateWidgetTypeName(currentCellLightingWidget->GetWidgetTypeName()), currentCellLightingWidget->GetEditorID()).c_str()))
-						ImGui::SetWindowFocus(currentCellLightingWidget->GetWindowTitle().c_str());
+					if (Util::RoundedMenuItem(std::format("{}: {}", WidgetFactory::TranslateWidgetTypeName(widget->GetWidgetTypeName()), widget->GetEditorID()).c_str())) {
+						widget->SetOpen(true);
+						widget->RequestFocus();
+					}
 				}
 
 				if (openCount == 0)
@@ -1057,10 +1134,10 @@ void EditorWindow::RenderUI()
 				ImGui::EndMenu();
 			}
 			ImGui::SameLine(0.0f, menuGap);
-			if (ImGui::BeginMenu(T(TKEY("help"), "Help"))) {
+			if (Util::BeginRoundedMenu(T(TKEY("help"), "Help"))) {
 				ImGui::TextColored(Menu::GetSingleton()->GetTheme().StatusPalette.InfoColor, "%s", T(TKEY("keyboard_shortcuts"), "Keyboard Shortcuts:"));
 				ImGui::BulletText("%s", T(TKEY("shortcut_ctrl_f"), "Ctrl+F: Focus search"));
-				ImGui::BulletText("%s", T(TKEY("shortcut_ctrl_s"), "Ctrl+S: Save every CS editor change"));
+				ImGui::BulletText("%s", T(TKEY("shortcut_ctrl_s"), "Ctrl+S: Save every OS Editor change"));
 				ImGui::BulletText("%s", T(TKEY("shortcut_ctrl_shift_s"), "Ctrl+Shift+S: Export preset"));
 				ImGui::BulletText("%s", T(TKEY("shortcut_ctrl_w"), "Ctrl+W: Close focused widget"));
 				ImGui::BulletText("%s", T(TKEY("shortcut_ctrl_r"), "Ctrl+R: Discard the focused widget's unsaved changes"));
@@ -1098,138 +1175,56 @@ void EditorWindow::RenderUI()
 			const ImVec4 disabledColor = statusPalette.Error;
 			// Soft red for paused time lives in DrawTimePauseToggle / DrawPausedAwareGameHourSlider.
 
-			ImGui::SameLine();
+			const auto leftAction = [&](const char* id, Icons::GlyphRef glyph, bool enabled, const char* tooltip, auto&& run) {
+				ImGui::SameLine(0.0f, style.ItemSpacing.x);
+				ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, iconY));
+				if (DrawBarIconButton(id, glyph, enabled, textColor, statusPalette.Disable, iconButtonSize))
+					run();
+				Util::AddTooltip(tooltip, Util::kTooltipWhenDisabled);
+			};
+			leftAction("##RestoreAllGameValues", SettingsActionIcons::kRestoreDefaults, !revertibleFormWidgets.empty(),
+				T(TKEY("restore_all_game_values"), "Revert All to Record Values"), [this] {
+					restoreGameValuesPopup.title = T(TKEY("restore_all_game_values"), "Revert All to Record Values");
+					restoreGameValuesPopup.message = T(TKEY("restore_all_game_values_confirm"), "Revert all edited records? Your saved files stay unchanged until you save.");
+					restoreGameValuesPopup.confirmLabel = T(TKEY("restore_all_game_values"), "Revert All to Record Values");
+					restoreGameValuesPopup.cancelLabel = T("ui.cancel", "Cancel");
+					restoreGameValuesPopup.Request();
+				});
+			leftAction("##RestoreAllPresetValues", SettingsActionIcons::kReapplyOverride, FormEditSources::HasPackFormEdits(),
+				T(TKEY("restore_all_preset_values"), "Restore All Preset Record Values"), [this] { RestoreWidgetSettings(Widget::SettingsSource::Preset); });
+			leftAction("##RestoreAllSavedValues", SettingsActionIcons::kRestoreSaved, FormEditSources::HasPersonalEdits(),
+				T(TKEY("restore_all_saved_values"), "Restore All Saved Record Values"), [this] { RestoreWidgetSettings(Widget::SettingsSource::Saved); });
+
+			// Save: the editor's own save, red while any widget has unsaved changes.
+			ImGui::SameLine(0.0f, style.ItemSpacing.x);
+			{
+				const bool unsaved = HasUnsavedChanges();
+				ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, iconY));
+				const ImVec4 saveColor = unsaved ? Util::Colors::GetUnsaved() : textColor;
+				auto tint = Util::StateHoverButtonStyle(saveColor, unsaved);
+				if (DrawBarIconButton("##ActionBarSave", Icons::TI(MenuIcons::kSave), true, saveColor, saveColor, iconButtonSize))
+					SaveManager::SaveEditor(SaveManager::Trigger::User);
+				Util::AddTooltip(SaveManager::GetEditorSaveTooltip(unsaved));
+			}
 
 			// Undo and redo: Tabler glyphs (not theme PNGs)
-			const auto drawHistoryButton = [&](const char* id, const char* glyph, bool enabled, const std::string& tooltip, auto&& action) {
-				ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, iconY));
-				if (DrawBarIconButton(id, Icons::TI(glyph), enabled, textColor, statusPalette.Disable, iconButtonSize))
-					action();
-				Util::AddTooltip(tooltip.c_str());
-			};
+			const bool canUndo = undoHistory.CanUndo();
+			const std::string undoTooltip = canUndo ?
+			                                    I18n::GetSingleton()->Format(TKEY("undo_states"), { { "count", std::to_string(undoHistory.GetUndoCount()) } }, "Undo (Ctrl+Z) - {count} states") :
+			                                    T(TKEY("undo_no_changes"), "Undo (Ctrl+Z) - No changes to undo");
+			leftAction("##GlobalUndo", Icons::TI(ICON_TI_ARROW_BACK_UP), canUndo, undoTooltip.c_str(), [this] { PerformUndo(); });
+			const bool canRedo = undoHistory.CanRedo();
+			const std::string redoTooltip = canRedo ?
+			                                    I18n::GetSingleton()->Format(TKEY("redo_states"), { { "count", std::to_string(undoHistory.GetRedoCount()) } }, "Redo (Ctrl+Y) - {count} states") :
+			                                    T(TKEY("redo_no_changes"), "Redo (Ctrl+Y) - Nothing to redo");
+			leftAction("##GlobalRedo", Icons::TI(ICON_TI_ARROW_FORWARD_UP), canRedo, redoTooltip.c_str(), [this] { PerformRedo(); });
 			{
-				const bool canUndo = undoHistory.CanUndo();
-				drawHistoryButton("##GlobalUndo", ICON_TI_ARROW_BACK_UP, canUndo,
-					canUndo ? I18n::GetSingleton()->Format(TKEY("undo_states"), { { "count", std::to_string(undoHistory.GetUndoCount()) } }, "Undo (Ctrl+Z) - {count} states") :
-							  T(TKEY("undo_no_changes"), "Undo (Ctrl+Z) - No changes to undo"),
-					[this] { PerformUndo(); });
-				ImGui::SameLine(0.0f, style.ItemSpacing.x);
-				const bool canRedo = undoHistory.CanRedo();
-				drawHistoryButton("##GlobalRedo", ICON_TI_ARROW_FORWARD_UP, canRedo,
-					canRedo ? I18n::GetSingleton()->Format(TKEY("redo_states"), { { "count", std::to_string(undoHistory.GetRedoCount()) } }, "Redo (Ctrl+Y) - {count} states") :
-							  T(TKEY("redo_no_changes"), "Redo (Ctrl+Y) - Nothing to redo"),
-					[this] { PerformRedo(); });
-			}
-
-			// Export preset: the one on-screen entry to the universal export dialog. It covers every
-			// context, so it sits with the other editor-wide actions instead of on each scene page.
-			ImGui::SameLine(0.0f, style.ItemSpacing.x);
-			{
-				const bool canExport = ScenePresetExport::CanExport();
-				ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, iconY));
-				if (DrawBarIconButton("##GlobalExportPreset", SceneActionIcons::kExport, canExport, textColor, statusPalette.Disable, iconButtonSize))
-					ScenePresetExport::Open();
-				const std::string exportTooltip = std::format("{} (Ctrl+Shift+S)\n{}", T(TKEY("export_preset"), "Export Preset..."),
-					canExport ?
-						ScenePresetExport::GetSummary() :
-						T(TKEY("export_preset_empty_tooltip"), "Nothing to export yet: author scene settings, save form edits, or load Post Processing or an Effects 11 preset first."));
-				Util::AddTooltip(exportTooltip.c_str(), Util::kTooltipWhenDisabled);
-			}
-
-			// Duplicate the active preset pack, the same action as the Presets page copy button.
-			ImGui::SameLine(0.0f, style.ItemSpacing.x);
-			{
-				PresetsPageRenderer::EnsureDiscovered();
 				const auto& catalog = UnifiedPresetCatalog::GetSingleton();
 				const auto* activePack = catalog.FindPack(catalog.GetActivePackId());
 				const bool canDuplicate = activePack && activePack->source == UnifiedPresetCatalog::SourceKind::UnifiedPack && activePack->valid;
-				ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, iconY));
-				if (DrawBarIconButton("##GlobalDuplicatePreset", SceneActionIcons::kCopy, canDuplicate, textColor, statusPalette.Disable, iconButtonSize))
-					PresetsPageRenderer::RequestDuplicate(*activePack);
-				Util::AddTooltip(canDuplicate ?
-									 T("menu.presets.duplicate", "Duplicate Preset") :
-									 T(TKEY("duplicate_preset_empty_tooltip"), "No active preset to duplicate."),
-					Util::kTooltipWhenDisabled);
-			}
-
-			// Delete authored scene changes: global action, same row as Undo.
-			ImGui::SameLine(0.0f, style.ItemSpacing.x);
-			{
-				auto* sceneManager = globals::sceneSettingsManager;
-				const bool canDelete = sceneManager && sceneManager->HasAnyUserEntries();
-				ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, iconY));
-				if (DrawBarIconButton("##DeleteSceneChanges", SceneActionIcons::kDelete, canDelete, statusPalette.Error, statusPalette.Disable, iconButtonSize)) {
-					deleteSceneChangesConfirmation.title = T(TKEY("scene_page_delete_changes_title"), "Delete changes");
-					deleteSceneChangesConfirmation.message = T(TKEY("scene_page_delete_changes_message"),
-						"Remove every setting you have authored, in every context, and let the installed preset drive the "
-						"scene?\n\nSettings you removed from the preset come back too. This cannot be undone.");
-					deleteSceneChangesConfirmation.confirmLabel = T(TKEY("scene_page_delete_changes"), "Delete Changes");
-					deleteSceneChangesConfirmation.cancelLabel = T(TKEY("cancel"), "Cancel");
-					deleteSceneChangesConfirmation.Request();
-				}
-				Util::AddTooltip(canDelete ?
-									 T(TKEY("scene_page_delete_changes_tooltip"),
-										 "Deletes your authored scene changes everywhere so the installed preset applies again.") :
-									 T(TKEY("scene_page_delete_changes_empty_tooltip"),
-										 "No authored scene changes to delete."),
-					Util::kTooltipWhenDisabled);
-			}
-
-			// Right-aligned items: X from the trailing edge; Y shares iconY / textY with the left cluster.
-			const float clipRight = barPos.x + ImGui::GetWindowSize().x - style.FramePadding.x;
-			const float barMinX = barPos.x;
-			const float barWidth = ImGui::GetWindowSize().x;
-			const float& itemSpacing = ImGui::GetStyle().ItemSpacing.x;
-			const float sliderWidth = ThemeManager::Constants::CSE_ACTION_BAR_SLIDER_WIDTH * scale;
-			const float halfSliderWidth = sliderWidth * 0.5f;
-
-			float rightCursor = clipRight;
-
-			rightCursor -= iconSize;
-			const float xButtonX = rightCursor;
-
-			rightCursor -= itemSpacing + iconSize;
-			const float saveButtonX = rightCursor;
-
-			constexpr float kDividerThickness = 1.0f;
-			std::array<float, 2> dividerX{};
-			int dividerCount = 0;
-			rightCursor -= itemSpacing + kDividerThickness;
-			dividerX[dividerCount++] = rightCursor;
-
-			// Time scrubber split in half - game time and time speed
-			rightCursor -= itemSpacing + halfSliderWidth;
-			const float timeSpeedSliderX = rightCursor;
-
-			const float gameTimeSliderWidth = halfSliderWidth * kMenuBarGameTimeWidthScale;
-			rightCursor -= itemSpacing + gameTimeSliderWidth;
-			const float gameTimeSliderX = rightCursor;
-
-			rightCursor -= itemSpacing + iconSize;
-			const float pauseButtonX = rightCursor;
-
-			float freeCameraX = 0, playModeX = 0;
-			rightCursor -= itemSpacing + kDividerThickness;
-			dividerX[dividerCount++] = rightCursor;
-			rightCursor -= itemSpacing + iconSize;
-			playModeX = rightCursor;
-			rightCursor -= itemSpacing + iconSize;
-			freeCameraX = rightCursor;
-
-			// Preview mode status text
-			float previewStatusX = 0;
-			char previewStatusBuf[128] = {};
-			bool showPreviewStatus = previewMode != PreviewMode::None;
-			if (showPreviewStatus) {
-				std::string hotkey = Util::Input::KeyIdToString(menu->GetSettings().CSEditorToggleKey);
-				if (previewMode == PreviewMode::FreeCamera)
-					std::snprintf(previewStatusBuf, sizeof(previewStatusBuf), T(TKEY("preview_free_camera"), " [ %s ] FREE CAMERA (Speed: %.0f)"), hotkey.c_str(), flySpeed);
-				else if (previewMode == PreviewMode::FreeCameraLocked)
-					std::snprintf(previewStatusBuf, sizeof(previewStatusBuf), T(TKEY("preview_free_camera_locked"), " [ %s ] FREE CAMERA LOCKED"), hotkey.c_str());
-				else
-					std::snprintf(previewStatusBuf, sizeof(previewStatusBuf), T(TKEY("preview_play_mode"), " [ %s ] PLAY MODE"), hotkey.c_str());
-				rightCursor -= itemSpacing + ImGui::CalcTextSize(previewStatusBuf).x;
-				previewStatusX = rightCursor;
+				leftAction("##GlobalDuplicatePreset", SceneActionIcons::kCopy, canDuplicate,
+					canDuplicate ? T("menu.presets.duplicate", "Duplicate Preset") : T(TKEY("duplicate_preset_empty_tooltip"), "No active preset to duplicate."),
+					[activePack] { PresetsPageRenderer::RequestDuplicate(*activePack); });
 			}
 
 			// Weather lock + name, and period title, centered in the header
@@ -1248,17 +1243,89 @@ void EditorWindow::RenderUI()
 			char periodBuf[64];
 			std::snprintf(periodBuf, sizeof(periodBuf), "(%s)", TOD::GetPeriodName(TOD::GetActivePeriod()));
 			const float periodWidth = ImGui::CalcTextSize(periodBuf).x;
-
 			const float lockBadgeSize = Util::GetLockStatusBadgeSize();
-			const float weatherNameW = weatherName ? ImGui::CalcTextSize(weatherName).x : 0.0f;
-			const float weatherStatusGap = itemSpacing * 2.0f;
+			const float weatherNameWidth = weatherName ? ImGui::CalcTextSize(weatherName).x : 0.0f;
+			const float weatherStatusGap = style.ItemInnerSpacing.x;
+
+			// Right-aligned items: X from the trailing edge; Y shares iconY / textY with the left cluster.
+			const float clipRight = barPos.x + ImGui::GetWindowSize().x - style.FramePadding.x;
+			const float barMinX = barPos.x;
+			const float barWidth = ImGui::GetWindowSize().x;
+			const float& itemSpacing = ImGui::GetStyle().ItemSpacing.x;
+			const float leftClusterEnd = ImGui::GetItemRectMax().x + itemSpacing;
+			const float dividerThickness = ThemeManager::Constants::CONTROL_OUTLINE_WIDTH * scale;
+			constexpr int kRightActionCount = 5;
+			constexpr int kRightDividerCount = 2;
+			constexpr int kRightGapCount = 8;
+			const float rightFixedWidth = iconSize * kRightActionCount + dividerThickness * kRightDividerCount + itemSpacing * kRightGapCount;
+			const float minimumWeatherWidth = weatherName ? lockBadgeSize + weatherStatusGap + std::min(weatherNameWidth, ImGui::CalcTextSize("...").x) + itemSpacing : 0.0f;
+			const float minimumCenterWidth = minimumWeatherWidth + periodWidth + itemSpacing + iconSize;
+			const float sliderWidth = ThemeManager::Constants::CSE_TIME_SLIDER_WIDTH * scale * 0.75f;
+			const float availableSliderWidth = clipRight - leftClusterEnd - rightFixedWidth - minimumCenterWidth - itemSpacing * 2.0f;
+			const float halfSliderWidth = std::min(sliderWidth * 0.5f, std::max(frameH, availableSliderWidth / (1.0f + kMenuBarGameTimeWidthScale)));
+
+			float rightCursor = clipRight;
+
+			rightCursor -= iconSize;
+			const float xButtonX = rightCursor;
+			rightCursor -= itemSpacing + iconSize;
+			const float exportButtonX = rightCursor;
+
+			std::array<float, kRightDividerCount> dividerX{};
+			int dividerCount = 0;
+			rightCursor -= itemSpacing + dividerThickness;
+			dividerX[dividerCount++] = rightCursor;
+
+			// Time scrubber split in half - game time and time speed
+			rightCursor -= itemSpacing + halfSliderWidth;
+			const float timeSpeedSliderX = rightCursor;
+
+			const float gameTimeSliderWidth = halfSliderWidth * kMenuBarGameTimeWidthScale;
+			rightCursor -= itemSpacing + gameTimeSliderWidth;
+			const float gameTimeSliderX = rightCursor;
+
+			rightCursor -= itemSpacing + iconSize;
+			const float pauseButtonX = rightCursor;
+
+			float freeCameraX = 0, playModeX = 0;
+			rightCursor -= itemSpacing + dividerThickness;
+			dividerX[dividerCount++] = rightCursor;
+			rightCursor -= itemSpacing + iconSize;
+			playModeX = rightCursor;
+			rightCursor -= itemSpacing + iconSize;
+			freeCameraX = rightCursor;
+
+			// Preview mode status text
+			float previewStatusX = 0;
+			float previewStatusWidth = 0.0f;
+			char previewStatusBuf[128] = {};
+			bool showPreviewStatus = previewMode != PreviewMode::None;
+			const auto previewHotkey = showPreviewStatus ? Util::Input::KeyIdToString(menu->GetSettings().ToggleKey) : std::string{};
+			if (showPreviewStatus) {
+				if (previewMode == PreviewMode::FreeCamera)
+					std::snprintf(previewStatusBuf, sizeof(previewStatusBuf), T(TKEY("preview_free_camera"), "[ %s ] FREE CAMERA (Speed: %.0f)"), previewHotkey.c_str(), flySpeed);
+				else if (previewMode == PreviewMode::FreeCameraLocked)
+					std::snprintf(previewStatusBuf, sizeof(previewStatusBuf), T(TKEY("preview_free_camera_locked"), "[ %s ] FREE CAMERA LOCKED"), previewHotkey.c_str());
+				else
+					std::snprintf(previewStatusBuf, sizeof(previewStatusBuf), T(TKEY("preview_play_mode"), "[ %s ] PLAY MODE"), previewHotkey.c_str());
+				const float availableWidth = std::max(0.0f, rightCursor - leftClusterEnd - minimumCenterWidth - itemSpacing * 2.0f);
+				previewStatusWidth = std::min(ImGui::CalcTextSize(previewStatusBuf).x, availableWidth);
+				previewStatusX = rightCursor - itemSpacing - previewStatusWidth;
+				if (previewStatusWidth > 0.0f)
+					rightCursor = previewStatusX - itemSpacing;
+			}
+
+			const float centerAvailable = std::max(0.0f, rightCursor - leftClusterEnd - itemSpacing * 2.0f - iconSize);
+			const float weatherNameW = weatherName ? std::min(weatherNameWidth, std::max(0.0f, centerAvailable - lockBadgeSize - weatherStatusGap - itemSpacing - periodWidth)) : 0.0f;
 			const float weatherBlockW = weatherName ? (lockBadgeSize + weatherStatusGap + weatherNameW) : 0.0f;
 			const float centerClusterW = weatherBlockW + (weatherBlockW > 0.0f ? itemSpacing : 0.0f) + periodWidth;
-			const float centerClusterX = barMinX + (barWidth - centerClusterW) * 0.5f;
+			const float centerMaxX = std::max(leftClusterEnd, rightCursor - itemSpacing * 2.0f - iconSize - centerClusterW);
+			const float centerClusterX = std::clamp(barMinX + (barWidth - centerClusterW) * 0.5f, leftClusterEnd, centerMaxX);
 
-			if (showPreviewStatus) {
+			if (showPreviewStatus && previewStatusWidth > 0.0f) {
+				barWindow->DC.CurrLineTextBaseOffset = 0.0f;
 				ImGui::SetCursorScreenPos(ImVec2(previewStatusX, textY));
-				ImGui::TextColored(Util::GetPulsingColor(enabledColor), "%s", previewStatusBuf);
+				BrowserUI::EllipsizedText(previewStatusBuf, previewStatusWidth, Util::GetPulsingColor(enabledColor));
 			}
 
 			{
@@ -1266,7 +1333,7 @@ void EditorWindow::RenderUI()
 				const ImU32 dividerColor = ImGui::GetColorU32(ImGuiCol_Separator);
 				const float inset = actionBarHeight * ThemeManager::Constants::CSE_ACTION_BAR_DIVIDER_INSET_RATIO;
 				for (int i = 0; i < dividerCount; ++i)
-					drawList->AddLine({ dividerX[i], barMinY + inset }, { dividerX[i], barMinY + actionBarHeight - inset }, dividerColor, kDividerThickness);
+					drawList->AddLine({ dividerX[i], barMinY + inset }, { dividerX[i], barMinY + actionBarHeight - inset }, dividerColor, dividerThickness);
 			}
 
 			float centerX = centerClusterX;
@@ -1283,7 +1350,8 @@ void EditorWindow::RenderUI()
 				if (ImGuiWindow* window = ImGui::GetCurrentWindow())
 					window->DC.CurrLineTextBaseOffset = 0.0f;
 				ImGui::SetCursorScreenPos(ImVec2(centerX, textY));
-				ImGui::TextColored(weatherLocked ? enabledColor : disabledColor, "%s", weatherName);
+				if (weatherNameW > 0.0f)
+					BrowserUI::EllipsizedText(weatherName, weatherNameW, weatherLocked ? enabledColor : disabledColor);
 				centerX += weatherNameW + itemSpacing;
 				ImGui::SetCursorScreenPos(ImVec2(centerX, textY));
 				ImGui::TextUnformatted(periodBuf);
@@ -1300,20 +1368,18 @@ void EditorWindow::RenderUI()
 
 			// Sits right of the centered cluster so toggling never shifts the status text.
 			if (PlaceToggleIconButton("##ToggleWidgets", Icons::TI(widgetsHidden ? ICON_TI_CHEVRON_DOWN : ICON_TI_CHEVRON_UP), false,
-					centerClusterX + centerClusterW + itemSpacing, enabledColor))
+					centerClusterX + centerClusterW + itemSpacing, enabledColor)) {
 				widgetsHidden = !widgetsHidden;
+				BackgroundBlur::SetCSEditorActive(IsViewportActive() && !widgetsHidden);
+			}
 			Util::AddTooltip(widgetsHidden ? T(TKEY("show_widgets"), "Show Widgets") : T(TKEY("hide_widgets"), "Hide Widgets"));
 
 			{
 				bool isActive = previewMode == PreviewMode::FreeCamera || previewMode == PreviewMode::FreeCameraLocked;
-				if (PlaceToggleIconButton("##FreeCamera", Icons::TI(ICON_TI_SCAN_EYE), isActive, freeCameraX, enabledColor)) {
-					if (isActive)
-						ExitPreviewMode();
-					else
-						EnterPreviewMode(PreviewMode::FreeCamera);
-				}
-				Util::AddTooltip(isActive ?
-									 T(TKEY("exit_free_camera"), "Exit Free Camera (right-click or Shift+End)") :
+				if (PlaceToggleIconButton("##FreeCamera", Icons::TI(ICON_TI_SCAN_EYE), isActive, freeCameraX, enabledColor))
+					EnterPreviewMode(PreviewMode::FreeCamera);
+				Util::AddTooltip(previewMode == PreviewMode::FreeCameraLocked ?
+									 I18n::GetSingleton()->Format(TKEY("exit_free_camera"), { { "key", previewHotkey } }, "Resume Free Camera ({key} to exit)").c_str() :
 									 T(TKEY("free_camera_scroll"), "Free Camera (scroll to adjust speed)"));
 			}
 			{
@@ -1325,7 +1391,7 @@ void EditorWindow::RenderUI()
 						EnterPreviewMode(PreviewMode::PlayMode);
 				}
 				Util::AddTooltip(isActive ?
-									 T(TKEY("exit_play_mode"), "Exit Play Mode (right-click or Shift+End)") :
+									 I18n::GetSingleton()->Format(TKEY("exit_play_mode"), { { "key", previewHotkey } }, "Exit Play Mode (right-click or {key})").c_str() :
 									 T(TKEY("play_mode_walk"), "Play Mode - Walk around normally"));
 			}
 
@@ -1337,31 +1403,41 @@ void EditorWindow::RenderUI()
 
 			auto calendar = Util::Climate::GetCalendar();
 			if (calendar && calendar->gameHour && calendar->timeScale) {
-				ImGui::SetCursorScreenPos(ImVec2(gameTimeSliderX, iconY));
+				ImGui::SetCursorScreenPos(ImVec2(gameTimeSliderX, barMinY + (actionBarHeight - ImGui::GetFrameHeight()) * 0.5f));
 				ImGui::SetNextItemWidth(gameTimeSliderWidth);
 				DrawPausedAwareGameHourSlider("##MenuBarGameTimeSlider");
 
-				ImGui::SetCursorScreenPos(ImVec2(timeSpeedSliderX, iconY));
+				ImGui::SetCursorScreenPos(ImVec2(timeSpeedSliderX, barMinY + (actionBarHeight - ImGui::GetFrameHeight()) * 0.5f));
 				ImGui::SetNextItemWidth(halfSliderWidth);
 				DrawTimeScaleSlider("##MenuBarTimeScaleSlider", calendar);
 			}
 
-			// Save: the editor's own save, red while any widget has unsaved changes.
+			// The shared export dialog opens over the current editor view.
 			{
-				const bool unsaved = HasUnsavedChanges();
-				ImGui::SetCursorScreenPos(ImVec2(saveButtonX, iconY));
-				const ImVec4 saveColor = unsaved ? Util::Colors::GetUnsaved() : textColor;
-				auto tint = Util::StateHoverButtonStyle(saveColor, unsaved);
-				if (DrawBarIconButton("##ActionBarSave", Icons::TI(MenuIcons::kSave), true, saveColor, saveColor, iconButtonSize))
-					SaveManager::SaveEditor(SaveManager::Trigger::User);
-				Util::AddTooltip(SaveManager::GetEditorSaveTooltip(unsaved));
+				const bool canExport = PresetExportPanel::CanExport();
+				ImGui::SetCursorScreenPos(ImVec2(exportButtonX, iconY));
+				if (DrawBarIconButton("##GlobalExportPreset", SceneActionIcons::kExport, canExport, textColor, statusPalette.Disable, iconButtonSize))
+					PresetExportPanel::Open();
+				const std::string exportTooltip = std::format("{} (Ctrl+Shift+S)", T(TKEY("export_preset"), "Export Preset..."));
+				Util::AddTooltip(exportTooltip.c_str(), Util::kTooltipWhenDisabled);
 			}
 
 			// Close: white cross, no red fill
 			ImGui::SetCursorScreenPos(ImVec2(xButtonX, iconY));
-			if (DrawBarIconButton("##ActionBarClose", Icons::TI(ICON_TI_X), true, textColor, textColor, iconButtonSize))
-				open = false;
-			Util::AddTooltip(T(TKEY("close_cs_editor"), "Close CS Editor (Esc)"));
+			ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, 0.0f));
+			{
+				auto _style = Util::TransparentIconButtonStyle();
+				const bool closeClicked = ImGui::InvisibleButton("##ActionBarClose", iconButtonSize);
+				const ImRect closeBb(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+				if (ImGui::IsItemHovered())
+					Util::DrawRoundedButtonHighlight(closeBb, true, ImGui::IsItemActive(), ImGui::GetWindowDrawList());
+				Icons::DrawCenteredGlyph(ImGui::GetWindowDrawList(), closeBb.Min, closeBb.GetSize(),
+					Icons::TI(ICON_TI_X), ImGui::GetColorU32(textColor));
+				if (closeClicked)
+					open = false;
+			}
+			ImGui::PopStyleVar();
+			Util::AddTooltip(T(TKEY("close_cs_editor"), "Close OS Editor (Esc)"));
 
 			barWindow->DC.LayoutType = barLayoutBackup;
 			barWindow->DC.MenuBarAppending = menuBarAppendingBackup;
@@ -1379,33 +1455,20 @@ void EditorWindow::RenderUI()
 		DrawEditorWindows(scale, actionBarBottom);
 	}
 
-	ScenePresetExport::Draw();
-
 	PresetsPageRenderer::DrawDuplicateModal();
 
 	DrawToolPrompt();
-
-	if (deleteSceneChangesConfirmation.Draw()) {
-		if (auto* sceneManager = globals::sceneSettingsManager) {
-			// An export earlier this session left the mod layer holding what was on disk before it.
-			sceneManager->ReloadOverwrites();
-			undoHistory.Change(SceneSettingsUI::MakeUndoTarget(), [sceneManager] { sceneManager->ClearAllUserEntries(); });
-		}
-	}
+	Util::DrawClearShaderCacheConfirmation();
+	if (restoreGameValuesPopup.Draw())
+		RestoreWidgetSettings(Widget::SettingsSource::Game);
 
 	if (resetLayout)
 		ResetWidgetTypeSizes();
-	resetLayout = false;
 
-	// Every target is drawn by now, so an interaction that ended this frame can be judged.
-	undoHistory.EndFrame();
+	resetLayout = false;
 
 	// Render notifications on top of everything
 	Util::Notifications::Draw();
-
-	// Restore previous font scale
-	ImGui::GetStyle().FontScaleMain = previousScale;
-	ImGui::UpdateCurrentFontSize(0.0f);
 }
 
 EditorWindow::~EditorWindow()
@@ -1416,49 +1479,148 @@ EditorWindow::~EditorWindow()
 		collection->clear();
 	artObjectWidgets.clear();
 	effectShaderWidgets.clear();
-	currentCellLightingWidget.reset();
+	currentCellLightingWidget = nullptr;
+	cellLightingWidgets.clear();
 }
 
-void EditorWindow::SetupResources()
+bool EditorWindow::SetupResources()
 {
+	if (widgetResourcesInitialized)
+		return true;
 	Load();
 	PaletteWindow::GetSingleton()->Load();
-	WeatherPickerWindow::GetSingleton()->Load();
 	InvalidateJsonAttachmentCache();
 
-	// Widgets load their saves as they are made, and saved form references resolve through the
-	// collections of the forms they name, so those are populated first.
+	// Populate all widget collections using WidgetFactory templates
+	// Cache simple form widgets for form picker performance
 	WidgetFactory::PopulateSimpleWidgets<RE::BGSArtObject>(artObjectWidgets);
 	WidgetFactory::PopulateSimpleWidgets<RE::TESEffectShader>(effectShaderWidgets);
-	WidgetFactory::PopulateWidgets<ImageSpaceWidget, RE::TESImageSpace>(imageSpaceWidgets);
-	WidgetFactory::PopulateWidgets<VolumetricLightingWidget, RE::BGSVolumetricLighting>(volumetricLightingWidgets);
-	WidgetFactory::PopulateWidgets<PrecipitationWidget, RE::BGSShaderParticleGeometryData>(precipitationWidgets);
-	WidgetFactory::PopulateWidgets<LensFlareWidget, RE::BGSLensFlare>(lensFlareWidgets);
-	WidgetFactory::PopulateWidgets<ReferenceEffectWidget, RE::BGSReferenceEffect>(referenceEffectWidgets);
-	WidgetFactory::PopulateWidgets<LightingTemplateWidget, RE::BGSLightingTemplate>(lightingTemplateWidgets);
-	WidgetFactory::PopulateWidgets<WeatherWidget, RE::TESWeather>(weatherWidgets);
+	WidgetFactory::PopulateWidgets<ImageSpaceWidget, RE::TESImageSpace>(imageSpaceWidgets, false);
+	WidgetFactory::PopulateWidgets<VolumetricLightingWidget, RE::BGSVolumetricLighting>(volumetricLightingWidgets, false);
+	WidgetFactory::PopulateWidgets<PrecipitationWidget, RE::BGSShaderParticleGeometryData>(precipitationWidgets, false);
+	WidgetFactory::PopulateWidgets<LensFlareWidget, RE::BGSLensFlare>(lensFlareWidgets, false);
+	WidgetFactory::PopulateWidgets<ReferenceEffectWidget, RE::BGSReferenceEffect>(referenceEffectWidgets, false);
+	WidgetFactory::PopulateWidgets<LightingTemplateWidget, RE::BGSLightingTemplate>(lightingTemplateWidgets, false);
+	WidgetFactory::PopulateWidgets<WeatherWidget, RE::TESWeather>(weatherWidgets, false);
+	widgetResourcesInitialized = true;
+	auto keys = FormEditSources::ScanKeys(Util::PathHelpers::GetCommunityShaderPath());
+	const auto& pack = FormEditSources::GetPackFormKeys();
+	keys.insert(pack.begin(), pack.end());
+	const bool loaded = ReloadFormEdits(keys, false);
+	if (!loaded)
+		logger::error("Some saved editor form documents could not be applied");
+	return true;
 }
 
-void EditorWindow::ReloadFormEdits(const FormEditSources::FormKeySet& keys)
-{
-	ForEachWidget([&](Widget& widget) {
-		if (keys.contains(widget.GetFormKey()))
-			widget.Load(false);
+bool EditorWindow::ReloadFormEdits(const FormEditSources::FormKeySet& keys, bool atomic)
+try {
+	if (HasUnsavedFormEdits())
+		return false;
+	bool allLoaded = true;
+	std::map<FormEditSources::FormKey, json> documents;
+	for (const auto& key : keys) {
+		json document;
+		const auto path = FormEditSources::ResolveFile(key);
+		if (!path.empty() && !FormEditSources::ReadDocument(path, document)) {
+			logger::error("Could not read preset form document '{}'", path.string());
+			if (atomic)
+				return false;
+			allLoaded = false;
+			continue;
+		}
+		documents.emplace(key, std::move(document));
+	}
+	for (const auto& key : keys) {
+		if (key.first != Widget::kCellLightingFolderName)
+			continue;
+		const auto identity = Util::ParseSpid(key.second);
+		const auto id = identity.pluginName.empty() ? identity.localFormId : Util::SpidToFormId(key.second);
+		EnsureCellLightingWidget(RE::TESForm::LookupByID<RE::TESObjectCELL>(id));
+	}
+	struct FormReload
+	{
+		Widget* widget;
+		json saved;
+		json before;
+		json after;
+	};
+	std::vector<FormReload> reloads;
+	const auto collect = [&](Widget& widget) {
+		if (const auto found = documents.find(widget.GetFormKey()); found != documents.end()) {
+			const auto saved = widget.js;
+			const SKSE::stl::scope_exit restoreDocument([&] { widget.js = saved; });
+			widget.SaveSettings();
+			reloads.push_back({ &widget, saved, widget.js, found->second });
+		}
+	};
+	for (auto* collection : GetWidgetCollections())
+		for (auto& widget : *collection)
+			collect(*widget);
+	for (auto& [_, widget] : cellLightingWidgets)
+		collect(*widget);
+	std::stable_partition(reloads.begin(), reloads.end(), [](const FormReload& reload) {
+		return reload.widget->form->GetFormType() != RE::FormType::Weather;
 	});
+	for (auto& reload : reloads) {
+		if (!reload.widget->ApplySavedDocument(reload.after)) {
+			if (!atomic) {
+				if (!reload.widget->ApplySavedDocument(reload.before))
+					logger::error("Could not restore form {} after rejecting its saved document", reload.widget->GetSaveKey());
+				reload.widget->js = reload.saved;
+				allLoaded = false;
+				continue;
+			}
+			for (auto& rollback : reloads) {
+				if (!rollback.widget->ApplySavedDocument(rollback.before))
+					logger::error("Could not restore form {} after a rejected preset", rollback.widget->GetSaveKey());
+				rollback.widget->js = rollback.saved;
+			}
+			return false;
+		}
+	}
 	InvalidateJsonAttachmentCache();
+	undoHistory.Forget("widget:");
+	return allLoaded;
+} catch (const std::exception& e) {
+	logger::error("Could not reload editor form documents: {}", e.what());
+	return false;
+}
+
+bool EditorWindow::GetHoveredSceneImage(ImVec2& origin, ImVec2& size) const
+{
+	if (hoveredSceneImageFrame != ImGui::GetFrameCount())
+		return false;
+	origin = sceneImageOrigin;
+	size = sceneImageSize;
+	return true;
 }
 
 bool EditorWindow::IsViewportActive() const
 {
-	return settings.showViewport && !(globals::features::hdrDisplay.loaded && globals::features::hdrDisplay.settings.enableHDR);
+	return settings.showViewport;
+}
+
+void EditorWindow::RequestClose(std::function<void()> proceed)
+{
+	const auto close = [this, proceed = std::move(proceed)] {
+		skipToolPrompt = open;
+		open = false;
+		if (proceed)
+			proceed();
+	};
+	for (auto* tool : GetExternalTools())
+		if (open && tool->HasUnwrittenChanges()) {
+			RequestToolPrompt(*tool, ToolPromptReason::Close, close);
+			return;
+		}
+	close();
 }
 
 void EditorWindow::UpdateOpenState()
 {
 	static bool wasOpen = false;
-
-	// Runs even while closed so a Scene Manager panel's pause is always released.
-	SceneSettingsUI::SyncTimePause();
+	if (!open)
+		lightEditor.UpdateRefRefresh();
 
 	// The user can release the lock from the weather controls; it stops being ours the moment they do.
 	if (weatherLockedByOverlay && !IsWeatherLocked())
@@ -1477,6 +1639,7 @@ void EditorWindow::UpdateOpenState()
 				});
 			} else {
 				const auto what = (*found)->DescribeChanges();
+				(*found)->DiscardChanges();
 				const std::string target = (*found)->GetTargetName();
 				ShowNotification(std::vformat(T(TKEY("tool_changes_discarded"), "{}: changes discarded, not written to {}"), std::make_format_args(what, target)),
 					Util::Colors::GetWarning(), kLongNotificationDuration);
@@ -1490,15 +1653,26 @@ void EditorWindow::UpdateOpenState()
 		HideGameMenus();
 		BackgroundBlur::SetCSEditorActive(IsViewportActive());
 		overlayWeatherLockPending = true;
+#ifdef ENABLE_EFFECTS11
 		Effects11Editor::GetSingleton().Close();  // Restores the menu first so returnToMenu below records it.
+#endif
 		returnToMenu = globals::menu->IsOpen();
 		globals::menu->Close();
 
 	} else if (!open && wasOpen) {
+		globals::state->SaveCoreSettings(State::SELF_SAVING_SETTINGS);
+		toolPrompt = Util::ConfirmationPopup{};
+		promptedTool = nullptr;
+		toolPromptProceed = nullptr;
+		if (!CanBeOpen() && ImGui::GetCurrentContext() &&
+			ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
+			ImGui::ClosePopupToLevel(0, true);
 		lightEditor.ResetOverrides();
 		ShowGameMenus();
 		BackgroundBlur::SetCSEditorActive(false);
+#ifdef ENABLE_EFFECTS11
 		Effects11Editor::GetSingleton().Close(false);
+#endif
 		if (std::exchange(returnToMenu, false))
 			globals::menu->Open();
 		overlayWeatherLockPending = false;
@@ -1512,8 +1686,8 @@ void EditorWindow::UpdateOpenState()
 				std::vformat(T(TKEY("weather_still_locked"), "Weather is still locked: {}"), std::make_format_args(weatherName)),
 				Util::Colors::GetWarning(), kLongNotificationDuration);
 		}
-		// A pause owned by a panel releases itself right after the close, so only the user's is worth a warning.
-		if (timePaused && !SceneSettingsUI::IsTimePausedByPanel())
+		// A preview's pause ends with the preview, so only the user's is worth a warning.
+		if (IsTimePaused() && !Util::EnvironmentControls::IsTimePausedByPreview())
 			ShowNotification(T(TKEY("time_still_paused"), "Time is still paused"), Util::Colors::GetWarning(), kLongNotificationDuration);
 		delete tempTexture;
 		tempTexture = nullptr;
@@ -1533,27 +1707,31 @@ void EditorWindow::Draw()
 	if (open)
 		lightEditor.GatherLights();
 
-	// Keep background blur in sync when HDR toggles while the editor stays open
+	// Keep background blur in sync with the visible viewport.
 	{
-		static bool prevViewportActive = false;
-		const bool viewportActive = IsViewportActive();
-		if (viewportActive != prevViewportActive) {
-			BackgroundBlur::SetCSEditorActive(viewportActive);
-			prevViewportActive = viewportActive;
+		static bool prevBlurActive = false;
+		const bool blurActive = IsViewportActive() && !widgetsHidden;
+		if (blurActive != prevBlurActive) {
+			BackgroundBlur::SetCSEditorActive(blurActive);
+			prevBlurActive = blurActive;
 		}
 	}
 
-	if (!IsViewportActive()) {
+	auto& hdr = globals::features::hdrDisplay;
+	const bool hdrActive = hdr.loaded && hdr.settings.enableHDR;
+	if (!IsViewportActive() || hdrActive) {
+		if (IsViewportActive() && (!widgetsHidden || widgetsFade > 0.0f) && !viewportCollapsed && hdrActive)
+			hdr.SnapshotCleanScene();
 		delete tempTexture;
 		tempTexture = nullptr;
-	} else if (!viewportCollapsed) {
+	} else if (!widgetsHidden && !viewportCollapsed) {
 		// Kept allocated while collapsed so expanding costs one stale frame rather than a reupload.
 		auto renderer = globals::game::renderer;
 		if (renderer) {
 			auto& framebuffer = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kFRAMEBUFFER];
 			if (framebuffer.SRV) {
 				ID3D11Resource* resource = nullptr;
-				REX::W32::AsReal(framebuffer.SRV)->GetResource(&resource);
+				framebuffer.SRV->GetResource(Util::AsW32(&resource));
 
 				if (resource) {
 					auto texture = static_cast<ID3D11Texture2D*>(resource);
@@ -1572,7 +1750,7 @@ void EditorWindow::Draw()
 						tempTexture = nullptr;
 
 						D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-						REX::W32::AsReal(framebuffer.SRV)->GetDesc(&srvDesc);
+						framebuffer.SRV->GetDesc(Util::AsW32(&srvDesc));
 
 						tempTexture = new Texture2D(texDesc, "CSEditor::ViewportCopy");
 						tempTexture->CreateSRV(srvDesc);
@@ -1603,7 +1781,7 @@ void EditorWindow::SaveUnsavedWidgets()
 
 bool EditorWindow::HasUnsavedChanges()
 {
-	// Scene Manager saves itself as it goes; it is unsaved only while an edit waits on that save.
+	// Include scene previews that still need an explicit Save.
 	if (auto* sceneManager = SceneSettingsManager::GetSingleton(); sceneManager && sceneManager->HasUnsavedChanges())
 		return true;
 
@@ -1634,6 +1812,8 @@ void EditorWindow::LoadSettings()
 	if (!j.empty()) {
 		try {
 			settings = j;
+			if (!j.contains("browserInspectorIndependent") && !settings.browserShowInspector)
+				settings.browserInspectorIndependent = true;
 		} catch (const nlohmann::json::exception& e) {
 			logger::warn("Failed to deserialize editor settings, using defaults: {}", e.what());
 		}
@@ -1648,10 +1828,22 @@ void EditorWindow::LoadSettings()
 
 void EditorWindow::ShowSettingsWindow()
 {
+	const auto& style = ImGui::GetStyle();
+	const auto* viewport = ImGui::GetMainViewport();
+	const float categoryWidth = std::max(ImGui::CalcTextSize(T(TKEY("general"), "General")).x, ImGui::CalcTextSize(T(TKEY("flags"), "Flags")).x) + style.WindowPadding.x * 2.0f;
+	const float labelWidth = std::max({ ImGui::CalcTextSize(T(TKEY("auto_apply_changes"), "Auto-Apply Changes")).x,
+		ImGui::CalcTextSize(T(TKEY("use_text_buttons"), "Use text buttons instead of icons")).x,
+		ImGui::CalcTextSize(T(TKEY("enable_inherit_feature"), "Enable 'Inherit From Parent' feature")).x });
+	const float minimumWidth = categoryWidth + labelWidth + ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + style.WindowPadding.x * 4.0f + style.ScrollbarSize;
+	constexpr float kSettingsVisibleRows = 12.0f;
+	const float minimumHeight = ImGui::GetFrameHeightWithSpacing() * kSettingsVisibleRows + style.WindowPadding.y * 2.0f;
+	const float pad = ThemeManager::Constants::OVERLAY_WINDOW_POSITION * Util::GetUIScale();
+	ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(minimumWidth, viewport->WorkSize.x - pad * 2.0f), std::min(minimumHeight, viewport->WorkSize.y - pad * 2.0f)), ImVec2(FLT_MAX, FLT_MAX));
+
 	Util::BeginWithRoundedClose(T(TKEY("settings"), "Settings"), &showSettingsWindow);
 
 	if (ImGui::BeginTable("SettingsTable", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInner | ImGuiTableFlags_NoHostExtendX)) {
-		ImGui::TableSetupColumn(T(TKEY("options"), "Options"), ImGuiTableColumnFlags_WidthStretch, 0.3f);
+		ImGui::TableSetupColumn(T(TKEY("options"), "Options"), ImGuiTableColumnFlags_WidthFixed, categoryWidth);
 		ImGui::TableSetupColumn("##Settings", ImGuiTableColumnFlags_WidthStretch, 0.7f);
 
 		ImGui::TableNextRow();
@@ -1668,12 +1860,13 @@ void EditorWindow::ShowSettingsWindow()
 			{ "Flags", T(TKEY("flags"), "Flags") }
 		};
 		for (const auto& option : options) {
-			if (Util::Selectable(option.label, settingsSelectedCategory == option.id)) {
+			if (Util::RoundedSelectable(option.label, settingsSelectedCategory == option.id)) {
 				settingsSelectedCategory = option.id;
 			}
 		}
 
 		ImGui::TableSetColumnIndex(1);
+		ImGui::BeginChild("##SettingsBody", ImVec2(0.0f, 0.0f));
 
 		if (settingsSelectedCategory == "General") {
 			ImGui::Checkbox(T(TKEY("auto_apply_changes"), "Auto-Apply Changes"), &settings.autoApplyChanges);
@@ -1728,7 +1921,7 @@ void EditorWindow::ShowSettingsWindow()
 			}
 			Util::AddTooltip(T(TKEY("show_feature_debug_tooltip"),
 				"Show Debug dropdowns in the Features and Post Processing editors.\n"
-				"Hidden by default because they are rarely useful when authoring feature preset baselines."));
+				"Hidden by default because they are rarely useful when authoring Base Settings presets."));
 
 		} else if (settingsSelectedCategory == "Flags") {
 			if (ImGui::BeginTable("FlagsTable", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
@@ -1824,7 +2017,7 @@ void EditorWindow::ShowSettingsWindow()
 					ImGui::AlignTextToFramePadding();
 					ImGui::TextUnformatted(T(TKEY("add_new_marker"), "Add new marker"));
 					if (addMarker) {
-						recordMarkers.insert({ std::format("New marker {}", recordMarkers.size()), { 0.5f, 0.5f, 0.5f, 1.0f } });
+						recordMarkers.insert({ I18n::GetSingleton()->Format(TKEY("new_marker_number"), { { "number", std::to_string(recordMarkers.size()) } }, "New marker {number}"), { 0.5f, 0.5f, 0.5f, 1.0f } });
 						Save();
 					}
 				}
@@ -1832,6 +2025,7 @@ void EditorWindow::ShowSettingsWindow()
 				ImGui::EndTable();
 			}
 		}
+		ImGui::EndChild();
 		ImGui::EndTable();
 	}
 
@@ -1842,6 +2036,28 @@ void EditorWindow::ShowSettingsWindow()
 static std::filesystem::path GetEditorSettingsPath(const std::string& settingsFilename)
 {
 	return Util::PathHelpers::GetCommunityShaderPath() / (settingsFilename + ".json");
+}
+
+void EditorWindow::SelectCategory(std::string_view category, bool focusBrowser)
+{
+	m_focusBrowser |= focusBrowser;
+	m_selectedCategory = category;
+	if (settings.selectedCategory == category)
+		return;
+
+	const auto path = GetEditorSettingsPath(settingsFilename);
+	std::error_code error;
+	const bool exists = std::filesystem::exists(path, error);
+	if (error) {
+		logger::warn("Could not read editor category preference from {}: {}", path.string(), error.message());
+		return;
+	}
+	auto document = exists ? Util::FileHelpers::ReadJsonObject(path, "editor settings") : std::optional{ json::object() };
+	if (!document)
+		return;
+	(*document)["selectedCategory"] = m_selectedCategory;
+	if (Util::FileHelpers::WriteJsonAtomically(path, *document, 1, "editor category preference"))
+		settings.selectedCategory = m_selectedCategory;
 }
 
 void EditorWindow::Save()
@@ -1881,20 +2097,12 @@ void EditorWindow::Load()
 // Credits: Isoprovophlex
 namespace
 {
-	// Toggled from the render thread, read by the hooked engine calls.
-	std::atomic<RE::TESWeather*> g_lockedWeather{ nullptr };
-	std::atomic_bool g_weatherLockActive{ false };
-
-	// Set once InstallWeatherLockHooks has actually redirected both call sets; gates the
-	// Lock Weather UI so a failed install can't be engaged as a silent no-op.
-	std::atomic_bool g_weatherLockHooksInstalled{ false };
-
 	constexpr std::uint8_t kCallOpcode = 0xE8;           // CALL rel32
 	constexpr std::uint8_t kJumpOpcode = 0xE9;           // JMP rel32 (tail call)
 	constexpr std::size_t kRelativeInstructionSize = 5;  // opcode + int32 displacement
 
-	// A real SetWeather/ForceWeather call count is low single digits; far more than this means a
-	// stale relocation ID matched unrelated bytes, not real sites.
+	// A real SetWeather/ForceWeather call count is low single digits; a scan returning far
+	// more than this indicates a stale relocation ID matching unrelated bytes, not real sites.
 	constexpr std::size_t kMaxPlausibleCallSites = 32;
 
 	/** @brief A direct E8/E9 reference to a game function. */
@@ -1906,22 +2114,13 @@ namespace
 
 	RE::TESWeather* GetActiveLock()
 	{
-		return g_weatherLockActive.load(std::memory_order_acquire) ? g_lockedWeather.load(std::memory_order_acquire) : nullptr;
+		return Util::EnvironmentControls::GetLockedWeather();
 	}
 
 	/** @brief Forces the sky onto the locked weather, claiming the override slot so nothing lerps away from it. */
 	void ReapplyLock(RE::Sky* sky, RE::TESWeather* weather)
 	{
-		if (!sky || !weather)
-			return;
-
-		// ForceWeather resets the sky (sounds, region, flags); when the weather is already showing, only the override slot is missing.
-		if (sky->currentWeather == weather && !sky->lastWeather) {
-			sky->overrideWeather = weather;
-			sky->lastWeatherUpdate = sky->currentGameHour;  // Renews the override's expiry, as ForceWeather does.
-			return;
-		}
-		Util::ForceWeather(sky, weather, true);
+		Util::ReapplyWeatherLock(sky, weather);
 	}
 
 	void SetWeatherThunk(RE::Sky* sky, RE::TESWeather* weather, bool isOverride, bool accelerate)
@@ -1994,7 +2193,9 @@ void EditorWindow::InstallWeatherLockHooks()
 	}
 
 	// Not exported by CommonLib, which keeps them in function-local statics (RE/S/Sky.cpp).
-	// A relocation ID miss hard-terminates via stl::report_and_fail; that is unavoidable here.
+	// A relocation ID miss here hard-terminates via stl::report_and_fail, not an exception --
+	// this and the trampoline-exhaustion path below are the two failures this function cannot
+	// convert into a graceful disable; both are accepted, unavoidable residual risk.
 	const REL::Relocation<std::uintptr_t> setWeather{ REL::RelocationID(25694, 26241) };
 	const REL::Relocation<std::uintptr_t> forceWeather{ REL::RelocationID(25696, 26243) };
 
@@ -2004,20 +2205,21 @@ void EditorWindow::InstallWeatherLockHooks()
 	if (setWeatherSites.empty() || forceWeatherSites.empty()) {
 		logger::warn(
 			"[CSEditor] Weather lock found {} SetWeather and {} ForceWeather call sites -- "
-			"relocation IDs may be stale for this game version, hooks disabled",
+			"relocation IDs may be stale for this game version, feature disabled",
 			setWeatherSites.size(), forceWeatherSites.size());
 		return;
 	}
 	if (setWeatherSites.size() > kMaxPlausibleCallSites || forceWeatherSites.size() > kMaxPlausibleCallSites) {
 		logger::error(
 			"[CSEditor] Weather lock found {} SetWeather and {} ForceWeather call sites, "
-			"exceeding the plausible bound of {} -- likely a false-positive byte match, hooks disabled",
+			"exceeding the plausible bound of {} -- likely a false-positive byte match, feature disabled",
 			setWeatherSites.size(), forceWeatherSites.size(), kMaxPlausibleCallSites);
 		return;
 	}
 
 	// No AllocTrampoline: it would free the block other hooks branch through. write_call/write_branch
-	// memoize their stub per destination, so this needs 2 stubs total regardless of call-site count.
+	// memoize their stub per unique destination, so this needs only 2 stubs total (one per thunk)
+	// regardless of call-site count -- not one stub per site.
 	constexpr std::size_t kWorstCaseStubBytes = 2 * 14;
 	if (SKSE::GetTrampoline().free_size() < kWorstCaseStubBytes) {
 		logger::error("[CSEditor] Weather lock skipped: trampoline has {} bytes free, needs {}",
@@ -2029,59 +2231,45 @@ void EditorWindow::InstallWeatherLockHooks()
 		InstallCallSiteHooks(setWeatherSites, SetWeatherThunk);
 		InstallCallSiteHooks(forceWeatherSites, ForceWeatherThunk);
 	} catch (const std::exception& e) {
-		logger::error("[CSEditor] Weather lock hook installation failed, hooks disabled: {}", e.what());
+		// Only catches std::exception-class failures (e.g. bad_alloc); trampoline exhaustion is
+		// avoided by the free_size() check above, but a genuine SEH access violation is not caught.
+		logger::error("[CSEditor] Weather lock hook installation failed, feature disabled: {}", e.what());
 		return;
 	}
 
-	g_weatherLockHooksInstalled.store(true, std::memory_order_release);
+	Util::EnvironmentControls::SetWeatherLockAvailable();
 	logger::info("[CSEditor] Weather lock hooked {} SetWeather and {} ForceWeather call sites", setWeatherSites.size(), forceWeatherSites.size());
 }
 
 bool EditorWindow::AreWeatherLockHooksInstalled()
 {
-	return g_weatherLockHooksInstalled.load(std::memory_order_acquire);
+	return Util::EnvironmentControls::IsWeatherLockAvailable();
 }
 
 void EditorWindow::MaintainWeatherLock()
 {
-	auto* locked = GetActiveLock();
-	auto* sky = globals::game::sky;
-	if (!locked || !sky)
-		return;
-
-	// The engine applies the release on its next sky update, so clear the flag before it lands.
-	const bool releasePending = sky->flags.any(RE::Sky::Flags::kReleaseWeatherOverride);
-	if (!releasePending && sky->currentWeather == locked && sky->overrideWeather == locked)
-		return;
-
-	sky->flags.reset(RE::Sky::Flags::kReleaseWeatherOverride);
-	ReapplyLock(sky, locked);
+	Util::EnvironmentControls::MaintainLocks();
 }
 
 bool EditorWindow::IsWeatherLocked() const
 {
-	return g_weatherLockActive.load(std::memory_order_acquire);
+	return Util::EnvironmentControls::GetLockedWeather() != nullptr;
 }
 
 RE::TESWeather* EditorWindow::GetLockedWeather() const
 {
-	return g_lockedWeather.load(std::memory_order_acquire);
+	return Util::EnvironmentControls::GetLockedWeather();
 }
 
 void EditorWindow::LockWeather(RE::TESWeather* weather)
 {
-	if (!weather)
-		return;
+	if (weather)
+		Util::EnvironmentControls::SetLockedWeather(weather);
+}
 
-	// ForceWeather clears the sky's region; UnlockWeather restores it so the engine doesn't reroll.
-	if (auto* sky = globals::game::sky; sky && !IsWeatherLocked())
-		regionBeforeLock = sky->region;
-
-	g_lockedWeather.store(weather, std::memory_order_release);
-	g_weatherLockActive.store(true, std::memory_order_release);
-	MaintainWeatherLock();
-
-	logger::info("Weather locked: {}", weather->GetFormEditorID() ? weather->GetFormEditorID() : "Unknown");
+void EditorWindow::UnlockWeather()
+{
+	Util::EnvironmentControls::SetLockedWeather(nullptr);
 }
 
 bool EditorWindow::IsWeatherLockedByUser() const
@@ -2145,64 +2333,24 @@ void EditorWindow::LockWeatherForOverlay()
 	overlayWeatherLockPending = !weatherLockedByOverlay;
 }
 
-void EditorWindow::UnlockWeather()
+bool EditorWindow::IsTimePaused() const
 {
-	auto* locked = GetActiveLock();
-	if (!locked)
-		return;
-
-	g_weatherLockActive.store(false, std::memory_order_release);
-	g_lockedWeather.store(nullptr, std::memory_order_release);
-
-	// ReleaseWeatherOverride makes the next sky update pick a random region weather; hand the
-	// current weather back as the natural one instead so progression resumes from it.
-	if (auto* sky = globals::game::sky) {
-		sky->overrideWeather = nullptr;
-		sky->defaultWeather = sky->currentWeather;
-		sky->region = regionBeforeLock;
-	}
-	regionBeforeLock = nullptr;
-
-	logger::info("Weather unlocked: {}", locked->GetFormEditorID() ? locked->GetFormEditorID() : "Unknown");
+	return Util::EnvironmentControls::IsTimePaused();
 }
 
 void EditorWindow::PauseTime()
 {
-	auto calendar = Util::Climate::GetCalendar();
-	if (!calendar || !calendar->timeScale)
-		return;
-	// A nonzero timescale set elsewhere (a save load, the console) means our pause flag is stale
-	if (timePaused && calendar->timeScale->value > 0.0f)
-		timePaused = false;
-	if (timePaused)
-		return;
-	savedTimeScale = calendar->timeScale->value;
-	calendar->timeScale->value = 0.0f;
-	timePaused = true;
-	logger::info("Time paused (saved timescale: {})", savedTimeScale);
+	Util::EnvironmentControls::PauseTime();
 }
 
 void EditorWindow::ResumeTime()
 {
-	if (!timePaused)
-		return;
-	auto calendar = Util::Climate::GetCalendar();
-	if (calendar && calendar->timeScale) {
-		calendar->timeScale->value = savedTimeScale;
-		timePaused = false;
-		logger::info("Time resumed (timescale: {})", savedTimeScale);
-	}
+	Util::EnvironmentControls::ResumeTime();
 }
 
 void EditorWindow::ResetTimeScale()
 {
-	auto calendar = Util::Climate::GetCalendar();
-	if (!calendar || !calendar->timeScale)
-		return;
-	if (timePaused)
-		savedTimeScale = kVanillaTimeScale;
-	else
-		calendar->timeScale->value = kVanillaTimeScale;
+	Util::EnvironmentControls::ResetTimeScale();
 	timeScaleSlider = kVanillaTimeScale;
 }
 
@@ -2228,30 +2376,7 @@ namespace
 
 void EditorWindow::SetTimeRunningForMenu(bool a_needsRunningTime)
 {
-	auto calendar = Util::Climate::GetCalendar();
-	if (!calendar || !calendar->timeScale)
-		return;
-
-	if (a_needsRunningTime) {
-		if (timeRestoredForMenu || calendar->timeScale->value != 0.0f)
-			return;
-		// Only re-pause afterwards if the pause is ours; a zero timescale we did not set (stale
-		// save, console, other mod) stays restored so it cannot freeze the game again.
-		wasPausedBeforeMenu = timePaused;
-		// A non-positive snapshot would restore straight back to frozen time.
-		if (savedTimeScale <= 0.0f)
-			savedTimeScale = kVanillaTimeScale;
-		if (timePaused)
-			ResumeTime();
-		else
-			calendar->timeScale->value = std::max(savedTimeScale, kVanillaTimeScale);
-		timeRestoredForMenu = true;
-	} else if (timeRestoredForMenu) {
-		if (wasPausedBeforeMenu)
-			PauseTime();
-		timeRestoredForMenu = false;
-		wasPausedBeforeMenu = false;
-	}
+	Util::EnvironmentControls::SetTimeRunningForMenu(a_needsRunningTime);
 }
 
 RE::BSEventNotifyControl EditorWindow::MenuOpenCloseEventHandler::ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*)
@@ -2284,7 +2409,6 @@ namespace
 {
 	constexpr float kHoursPerDay = 24.0f;
 	constexpr float kPeriodStripHeight = 3.0f;
-	constexpr float kPeriodDividerAlpha = 0.35f;
 	/// ImGui's slider inset of the grab travel from the frame edge (hardcoded in imgui_widgets.cpp).
 	constexpr float kSliderGrabPadding = 2.0f;
 
@@ -2316,9 +2440,8 @@ namespace
 		PeriodSegments segments;
 		if (periodSet == EditorWindow::TimePeriodSet::Weather) {
 			const auto sky = globals::game::sky;
-			if (!sky || !sky->currentClimate)
-				return segments;
-			const auto day = Util::Climate::GetDayHours(*sky->currentClimate);
+			constexpr Util::Climate::DayHours kFallbackDay{ 5.0f, 7.0f, 9.0f, 17.0f, 19.0f, 21.0f };
+			const auto day = sky && sky->currentClimate ? Util::Climate::GetDayHours(*sky->currentClimate) : kFallbackDay;
 			segments.items = { { { day.nightEnd, day.dayStart, kSunriseColor },
 				{ day.dayStart, day.dayEnd, kDayColor },
 				{ day.dayEnd, day.nightStart, kSunsetColor },
@@ -2337,24 +2460,24 @@ namespace
 		return segments;
 	}
 
-	/** @brief Colour strip along the bottom of the slider frame, with a divider at each period start. */
+	/** @brief Draws the period colours along the slider frame. */
 	void DrawPeriodStrip(const PeriodSegments& segments, float hourMax)
 	{
 		const ImVec2 frameMin = ImGui::GetItemRectMin();
 		const ImVec2 frameMax = ImGui::GetItemRectMax();
+		const float stripHeight = kPeriodStripHeight * Util::GetUIScale();
 		const float grabHalf = ImGui::GetStyle().GrabMinSize * 0.5f;
 		const float trackMin = frameMin.x + kSliderGrabPadding + grabHalf;
 		const float trackWidth = frameMax.x - frameMin.x - 2.0f * (kSliderGrabPadding + grabHalf);
 		auto hourToX = [&](float hour) { return trackMin + std::clamp(hour / hourMax, 0.0f, 1.0f) * trackWidth; };
 
 		auto* drawList = ImGui::GetWindowDrawList();
-		const ImU32 dividerColor = ImGui::GetColorU32(ImGuiCol_Text, kPeriodDividerAlpha);
 		// The first and last spans run to the frame edges rather than the grab travel limits.
 		auto stripX = [&](float hour) { return hour <= 0.0f ? frameMin.x : hour >= hourMax ? frameMax.x :
 			                                                                                 hourToX(hour); };
 		// Clip the full rounded frame to the strip so the bottom corners match the frame rounding.
 		auto fillSpan = [&](float startHour, float endHour, ImU32 color) {
-			drawList->PushClipRect(ImVec2(stripX(startHour), frameMax.y - kPeriodStripHeight), ImVec2(stripX(endHour), frameMax.y), true);
+			drawList->PushClipRect(ImVec2(stripX(startHour), frameMax.y - stripHeight), ImVec2(stripX(endHour), frameMax.y), true);
 			drawList->AddRectFilled(frameMin, frameMax, ImGui::GetColorU32(color), ImGui::GetStyle().FrameRounding);
 			drawList->PopClipRect();
 		};
@@ -2364,8 +2487,6 @@ namespace
 			fillSpan(segment.startHour, std::min(segment.endHour, kHoursPerDay), segment.color);
 			if (segment.endHour > kHoursPerDay)
 				fillSpan(0.0f, segment.endHour - kHoursPerDay, segment.color);
-			const float dividerX = hourToX(segment.startHour);
-			drawList->AddLine(ImVec2(dividerX, frameMin.y), ImVec2(dividerX, frameMax.y - kPeriodStripHeight), dividerColor);
 		}
 	}
 }
@@ -2381,14 +2502,18 @@ bool EditorWindow::DrawGameHourSlider(const char* label, const char* format)
 	auto calendar = Util::Climate::GetCalendar();
 	if (!calendar || !calendar->gameHour)
 		return false;
-	const bool changed = ImGui::SliderFloat(label, &calendar->gameHour->value, 0.0f, kGameHourMax, format);
-	if (const auto segments = GetPeriodSegments(timePeriodSet); segments.count > 0)
+	float gameHour = calendar->gameHour->value;
+	const bool changed = ImGui::SliderFloat(label, &gameHour, 0.0f, kGameHourMax, format);
+	const auto periodSet = timePeriodSet == TimePeriodSet::None ? TimePeriodSet::Weather : timePeriodSet;
+	if (const auto segments = GetPeriodSegments(periodSet); segments.count > 0)
 		DrawPeriodStrip(segments, kGameHourMax);
-	// Backward clock edits otherwise look like a midnight wrap and expire the weather override.
-	if (auto* sky = globals::game::sky; changed && sky && GetActiveLock())
-		sky->lastWeatherUpdate = calendar->gameHour->value;
-	if (ImGui::IsItemActivated())
+	if (ImGui::IsItemActivated()) {
+		Util::EnvironmentControls::BeginGameHourScrub();
+		gameHourScrubId = ImGui::GetItemID();
 		gameHourScrubRefreshIssued = false;
+	}
+	if (changed)
+		Util::EnvironmentControls::SetGameHour(gameHour, false);
 
 	if (changed && ImGui::IsItemActive()) {
 		const double currentTime = ImGui::GetTime();
@@ -2400,9 +2525,22 @@ bool EditorWindow::DrawGameHourSlider(const char* label, const char* format)
 	}
 
 	// Always refresh on release so the final value is reflected even if the throttle swallowed it.
-	if (ImGui::IsItemDeactivatedAfterEdit())
+	if (ImGui::IsItemDeactivatedAfterEdit()) {
 		Util::RequestTimeJumpTransition();
+		gameHourScrubRefreshIssued = false;
+	}
 	return true;
+}
+
+void EditorWindow::FinishGameHourSliderFrame(bool widgetsDrawn)
+{
+	if (gameHourScrubId && (!widgetsDrawn || ImGui::GetActiveID() != gameHourScrubId ||
+							   GImGui->ActiveIdIsAlive != gameHourScrubId)) {
+		Util::EnvironmentControls::EndGameHourScrub();
+		gameHourScrubId = 0;
+		if (std::exchange(gameHourScrubRefreshIssued, false))
+			Util::RequestTimeJumpTransition();
+	}
 }
 
 bool EditorWindow::DrawPausedAwareGameHourSlider(const char* id)
@@ -2431,27 +2569,23 @@ bool EditorWindow::DrawTimePauseToggle(const char* id, const ImVec2& size)
 	const ImU32 glyphColor = ImGui::GetColorU32(ImGuiCol_Text);
 	const bool isPaused = IsTimePaused();
 	const bool clicked = DrawToggleIconButton(id, Icons::TI(ICON_TI_CLOCK_PAUSE), isPaused, pausedColor, buttonSize, glyphColor);
-	if (clicked) {
+	if (clicked)
 		TogglePause();
-		// Only a pause the user just started becomes theirs; a failed pause or resume leaves ownership alone.
-		if (!isPaused && IsTimePaused())
-			SceneSettingsUI::ClaimTimePause();
-	}
 	return clicked;
 }
 
 void EditorWindow::DrawTimeScaleSlider(const char* id, RE::Calendar* calendar)
 {
 	assert(calendar && calendar->timeScale);
-	if (timePaused)
-		timeScaleSlider = std::max(savedTimeScale, kTimeScaleMin);
-	else if (std::abs(calendar->timeScale->value - timeScaleSlider) > ThemeManager::Constants::CSE_TIME_SCALE_SYNC_EPSILON)
+	if (IsTimePaused())
+		timeScaleSlider = std::max(Util::EnvironmentControls::GetSavedTimeScale(), kTimeScaleMin);
+	else if (std::abs(calendar->timeScale->value - timeScaleSlider) > 0.01f)
 		timeScaleSlider = calendar->timeScale->value;
 
-	ImGui::BeginDisabled(timePaused);
+	ImGui::BeginDisabled(IsTimePaused());
 	if (ImGui::SliderFloat(id, &timeScaleSlider, kTimeScaleMin, kTimeScaleMax,
 			timeScaleSlider == kVanillaTimeScale ? T(TKEY("vanilla_speed"), "Vanilla Speed") : "%.1fx", ImGuiSliderFlags_Logarithmic))
-		calendar->timeScale->value = timeScaleSlider;
+		Util::EnvironmentControls::SetTimeScale(timeScaleSlider);
 	if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
 		ResetTimeScale();
 	ImGui::EndDisabled();
@@ -2459,20 +2593,17 @@ void EditorWindow::DrawTimeScaleSlider(const char* id, RE::Calendar* calendar)
 		ImGui::Text(T(TKEY("time_scale_tooltip"), "Adjust how fast time passes (vanilla: %.1fx). Right-click to reset."), kVanillaTimeScale);
 }
 
-void EditorWindow::DrawTimeControls()
+void EditorWindow::DrawTimeControls(bool stacked)
 {
 	auto calendar = Util::Climate::GetCalendar();
 	if (!calendar || !calendar->gameHour || !calendar->timeScale)
 		return;
 
-	// An external timescale change (console, other mods, the menu guard) overrides our pause
-	if (timePaused && calendar->timeScale->value > 0.0f)
-		timePaused = false;
-
 	const float gap = ImGui::GetStyle().ItemSpacing.x;
 	const float iconSize = ImGui::GetFrameHeight();
 	const float avail = ImGui::GetContentRegionAvail().x;
-	const float sliderWidth = std::max(ThemeManager::Constants::CSE_TIME_SLIDER_MIN_WIDTH * Util::GetUIScale(), (avail - iconSize * 2.0f - gap * 3.0f) * 0.5f);
+	const float sliderWidth = std::max(ThemeManager::Constants::CSE_TIME_SLIDER_MIN_WIDTH * Util::GetUIScale(),
+		stacked ? avail - iconSize - gap : (avail - iconSize * 2.0f - gap * 3.0f) * 0.5f);
 
 	ImGui::SetNextItemWidth(sliderWidth);
 	DrawPausedAwareGameHourSlider("##FeatureGameTime");
@@ -2482,7 +2613,10 @@ void EditorWindow::DrawTimeControls()
 	DrawTimePauseToggle("##FeaturePauseTime", ImVec2(iconSize, iconSize));
 	Util::HoverTip(T(TKEY("pause_time_tooltip"), "Pause or resume game time progression"));
 
-	ImGui::SameLine();
+	if (stacked)
+		ImGui::Spacing();
+	else
+		ImGui::SameLine();
 	ImGui::SetNextItemWidth(sliderWidth);
 	DrawTimeScaleSlider("##TimeScale", calendar);
 
@@ -2499,13 +2633,13 @@ bool EditorWindow::CanBeOpen()
 	auto* player = globals::game::player;
 	auto* state = globals::state;
 	// The live UI check catches a loading screen the cached menu flags have not caught up with yet.
-	return player && player->parentCell && state && !state->IsMainOrLoadingMenuOpen(GetUI());
+	return player && player->parentCell && state && !state->IsMainOrLoadingMenuOpen();
 }
 
 bool EditorWindow::IsOpeningBlocked()
 {
 	auto* ui = GetUI();
-	if (globals::state && globals::state->IsMainOrLoadingMenuOpen(ui))
+	if (globals::state && globals::state->IsMainOrLoadingMenuOpen())
 		return true;
 	if (!ui)
 		return false;
@@ -2539,7 +2673,7 @@ void EditorWindow::HideGameMenus()
 	if (!globals::features::upscaling.d3d12SwapChainActive)
 		return;
 
-	if (auto ui = RE::UI::GetSingleton()) {
+	if (auto ui = GetUI()) {
 		ui->ShowMenus(false);
 		gameMenusHidden = true;
 		logger::info("Game menus hidden for CS editor");
@@ -2551,7 +2685,7 @@ void EditorWindow::ShowGameMenus()
 	if (!gameMenusHidden)
 		return;
 
-	if (auto ui = RE::UI::GetSingleton()) {
+	if (auto ui = GetUI()) {
 		ui->ShowMenus(true);
 		gameMenusHidden = false;
 		logger::info("Game menus restored after CS editor");
@@ -2569,8 +2703,7 @@ void EditorWindow::EnterPreviewMode(PreviewMode mode)
 
 	// Re-enter flying from locked state via button click
 	if (mode == PreviewMode::FreeCamera && previewMode == PreviewMode::FreeCameraLocked) {
-		previewMode = PreviewMode::FreeCamera;
-		logger::info("Free camera unlocked (re-entered flying)");
+		ToggleFreeCameraLock();
 		return;
 	}
 
@@ -2643,7 +2776,7 @@ bool EditorWindow::ShouldHandleEscapeKey()
 
 bool EditorWindow::ClosePopupOnEscape()
 {
-	if (!ImGui::IsKeyPressed(ImGuiKey_Escape))
+	if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) || !ImGui::IsKeyPressed(ImGuiKey_Escape))
 		return false;
 	// The menu or editor ignores Escape only while a popup is open, which this close is about to end.
 	Menu::GetSingleton()->ConsumeEscape();
@@ -2683,6 +2816,21 @@ void EditorWindow::PerformUndo()
 			Util::Colors::GetInfo(), ThemeManager::Constants::UNDO_TOAST_SECONDS);
 }
 
+void EditorWindow::HandleHistoryShortcuts(bool menuFocused)
+{
+	const auto& io = ImGui::GetIO();
+	if (!io.KeyCtrl)
+		return;
+	const bool z = ImGui::IsKeyPressed(ImGuiKey_Z, false);
+	if (!z && !ImGui::IsKeyPressed(ImGuiKey_Y, false))
+		return;
+	const bool undo = z && !io.KeyShift;
+	if (menuFocused)
+		undo ? globals::menu->RequestUndo() : globals::menu->RequestRedo();
+	else
+		undo ? PerformUndo() : PerformRedo();
+}
+
 void EditorWindow::PerformRedo()
 {
 	if (const auto label = undoHistory.Redo())
@@ -2702,6 +2850,11 @@ void EditorWindow::DiscardAllWidgetChanges()
 	ForEachWidget([this](Widget& widget) { DiscardWidgetChanges(widget); });
 	anyWidgetUnsaved = false;
 	lastUnsavedScan = -kUnsavedScanInterval;
+}
+
+void EditorWindow::RestoreWidgetSettings(Widget::SettingsSource source)
+{
+	ForEachWidget([source](Widget& widget) { widget.RestoreSettings(source); });
 }
 
 void EditorWindow::ShowNotification(const std::string& message, const ImVec4& color, float duration)
@@ -2751,19 +2904,26 @@ void EditorWindow::DrawToolPrompt()
 	switch (choice) {
 	case Choice::Confirm:
 		// A failed write leaves things as they were; the tool has already said why.
-		if (!promptedTool || !promptedTool->WriteChanges())
+		if (!promptedTool || !promptedTool->WriteChanges()) {
+			toolPromptProceed = nullptr;
+			promptedTool = nullptr;
 			return;
+		}
 		break;
 	case Choice::Alternate:
 		if (promptedTool)
 			promptedTool->DiscardChanges();
 		break;
 	case Choice::Cancel:
+		if (ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+			Menu::GetSingleton()->ConsumeEscape();
+		promptedTool = nullptr;
 		toolPromptProceed = nullptr;
 		return;
 	default:
 		return;
 	}
+	promptedTool = nullptr;
 	if (auto proceed = std::exchange(toolPromptProceed, nullptr))
 		proceed();
 }
@@ -2803,6 +2963,7 @@ void EditorWindow::InvalidateJsonAttachmentCache(Widget* widget)
 
 void EditorWindow::OnWidgetJsonAttachmentChanged(Widget* widget)
 {
+	FormEditSources::InvalidatePersonalEdits();
 	InvalidateJsonAttachmentCache(widget);
 }
 

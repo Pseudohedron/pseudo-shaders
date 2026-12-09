@@ -38,14 +38,17 @@ struct PhysicalSky final : public Feature
 	// Functionality
 	inline std::string_view GetShaderDefineName() override { return "PHYSICAL_SKY"; }
 	inline bool HasShaderDefine(RE::BSShader::Type) override { return true; };
+	bool SupportsVR() override { return true; }
+	const char* GetSettingsLockReason(std::string_view featureShortName) const override;
 
 	// Settings & UI
 	void DataLoaded() override;
 	void RestoreDefaultSettings() override;
 	void LoadSettings(json& o_json) override;
 	void SaveSettings(json& o_json) override;
+	json GetSettingMapEntrySchemas() const override;
 
-	/** @brief Whether Physical Sky is loaded, enabled, and not owned by Effects 11 (unless handed back through the Scene Manager). */
+	/** @brief Whether Physical Sky can run with the current lighting mode and cell settings. */
 	bool IsActive() const;
 	/** @brief Whether Physical Sky rendered this frame. */
 	bool IsRendering() const { return loaded && cbData.enabled; }
@@ -79,9 +82,9 @@ struct PhysicalSky final : public Feature
 	// Resources
 	void SetupResources() override;
 	void ClearShaderCache() override;
-	/** @brief Queues the sky LUT and aerial perspective shaders. */
+	/** @brief Queues the sky, aerial perspective, and volumetric cloud shaders. */
 	void CompileShaders();
-	/** @brief Render thread: publishes finished shaders and queues each group the first frame it is needed. */
+	/** @brief Render thread: publishes finished shaders and queues the full set on setup or cache invalidation. */
 	void UpdateShaders();
 	bool ShadersOK();
 
@@ -95,7 +98,6 @@ struct PhysicalSky final : public Feature
 	inline void PostPostLoad() override { Hooks::Install(); }
 
 	////////////////////////////////////////////////// Feature Specific Data
-	constexpr static std::wstring_view kShaderDir = L"Data\\Shaders\\PhysicalSky";
 	constexpr static float kClearTransmittance[4] = { 1.f, 1.f, 1.f, 1.f };
 	constexpr static float kClearLuminance[4] = {};
 	constexpr static float kClearShadowVolume[4] = { 1.f, 0.f, 0.f, 0.f };
@@ -132,7 +134,7 @@ struct PhysicalSky final : public Feature
 
 	struct Settings
 	{
-		bool enabled = true;
+		bool enabled = false;
 		bool enableAllExteriorCells = false;
 		bool forceEnableAllInteriorCells = false;
 		bool overrideDirLight = true;
@@ -261,7 +263,7 @@ struct PhysicalSky final : public Feature
 
 		// GENERAL
 		uint enabled;  //
-		float pad;
+		uint directionalLightEnabled;
 		float vanillaMix;
 
 		// WORLD
@@ -382,7 +384,8 @@ struct PhysicalSky final : public Feature
 		float4 localRect;
 		float4 localAltitude;
 		uint32_t traceScale;
-		uint32_t padding[3] = {};
+		uint32_t eyeIndex;
+		uint32_t padding[2] = {};
 	};
 	static_assert(sizeof(CloudBoundaryCB) == 144);
 	eastl::unique_ptr<ConstantBuffer> cloudBoundaryCB = nullptr;
@@ -480,7 +483,7 @@ struct PhysicalSky final : public Feature
 
 		float3 dirlightDir;
 		float bottomZ;
-		float3 previousCamera;
+		float4 previousCamera[2];
 		float planetRadius;
 
 		float lowestCloudAltitude;
@@ -499,6 +502,7 @@ struct PhysicalSky final : public Feature
 		uint cirrusEnabled;
 
 		float2 lowNdfFrequency;
+		float lowNdfFrequencyPadding;  // matches the hlsl register packing of noiseWindOffset
 		float2 noiseWindOffset;
 		float2 cloudWindDelta;
 		float2 cloudShapeShear;
@@ -533,9 +537,10 @@ struct PhysicalSky final : public Feature
 		float msStrength;
 		float msBoundaryWidth;
 		float msTransportExtinction;
+		float cloudEvolutionPadding[2];  // matches the hlsl 16-byte alignment of cloudEvolution
 
 		float4 cloudEvolution;
-		float4x4 previousViewProj;
+		float4x4 previousViewProj[2];
 
 		float4 ndfBoundaryRect;
 		float4 localNdfRect;
@@ -559,23 +564,23 @@ struct PhysicalSky final : public Feature
 		uint32_t cloudCascadeShadows;
 		uint32_t qualityPadding = 0;
 	};
-	static_assert(sizeof(VolumetricCloudCB) == 1344);
+	static_assert(sizeof(VolumetricCloudCB) == 1440);
 	static_assert(offsetof(VolumetricCloudCB, dirlightDir) == 48);
 	static_assert(offsetof(VolumetricCloudCB, previousCamera) == 64);
-	static_assert(offsetof(VolumetricCloudCB, lowNdfFrequency) == 128);
-	static_assert(offsetof(VolumetricCloudCB, cirrusWindDelta) == 176);
-	static_assert(offsetof(VolumetricCloudCB, cloudLightingScale) == 240);
-	static_assert(offsetof(VolumetricCloudCB, cloudEvolution) == 272);
-	static_assert(offsetof(VolumetricCloudCB, previousViewProj) == 288);
-	static_assert(offsetof(VolumetricCloudCB, localNdfRect) == 368);
-	static_assert(offsetof(VolumetricCloudCB, lowCloudPhase) == 416);
-	static_assert(offsetof(VolumetricCloudCB, stormCount) == 432);
-	static_assert(offsetof(VolumetricCloudCB, middleLayer) == 464);
-	static_assert(offsetof(VolumetricCloudCB, msCalibration) == 496);
-	static_assert(offsetof(VolumetricCloudCB, middleCells) == 1280);
-	static_assert(offsetof(VolumetricCloudCB, middleBands) == 1296);
-	static_assert(offsetof(VolumetricCloudCB, middleBandShape) == 1312);
-	static_assert(offsetof(VolumetricCloudCB, cloudTraceScale) == 1328);
+	static_assert(offsetof(VolumetricCloudCB, lowNdfFrequency) == 148);
+	static_assert(offsetof(VolumetricCloudCB, cirrusWindDelta) == 200);
+	static_assert(offsetof(VolumetricCloudCB, cloudLightingScale) == 264);
+	static_assert(offsetof(VolumetricCloudCB, cloudEvolution) == 304);
+	static_assert(offsetof(VolumetricCloudCB, previousViewProj) == 320);
+	static_assert(offsetof(VolumetricCloudCB, localNdfRect) == 464);
+	static_assert(offsetof(VolumetricCloudCB, lowCloudPhase) == 512);
+	static_assert(offsetof(VolumetricCloudCB, stormCount) == 528);
+	static_assert(offsetof(VolumetricCloudCB, middleLayer) == 560);
+	static_assert(offsetof(VolumetricCloudCB, msCalibration) == 592);
+	static_assert(offsetof(VolumetricCloudCB, middleCells) == 1376);
+	static_assert(offsetof(VolumetricCloudCB, middleBands) == 1392);
+	static_assert(offsetof(VolumetricCloudCB, middleBandShape) == 1408);
+	static_assert(offsetof(VolumetricCloudCB, cloudTraceScale) == 1424);
 	eastl::unique_ptr<ConstantBuffer> volCloudCb = nullptr;
 	eastl::unique_ptr<ConstantBuffer> cloudDispatchCb;
 	eastl::unique_ptr<Texture2D> texVolStormMotion, texVolCubeStormMotion;
@@ -637,8 +642,8 @@ struct PhysicalSky final : public Feature
 	};
 	CloudWindState volWind;
 	CloudWindState volHistoryWind;
-	float4x4 volHistoryViewProj = {};
-	float3 volHistoryCamera = {};
+	std::array<float4x4, 2> volHistoryViewProj = {};
+	std::array<float4, 2> volHistoryCamera = {};
 	std::string volCloudSettingsKey;
 	std::string volCloudHistoryKey;
 
@@ -719,8 +724,7 @@ struct PhysicalSky final : public Feature
 	/** @brief Queues every volumetric cloud shader, including the cloud managers'. */
 	void CompileVolumetricShaders();
 	Util::AsyncShaderSet shaders;  ///< Every Physical Sky shader; compiled off the render thread.
-	bool baseShadersQueued = false;
-	bool volumetricShadersQueued = false;
+	bool shadersQueued = false;
 	std::atomic_bool recompileRequested{ false };  ///< Set by ClearShaderCache, which the file watcher calls off the render thread.
 	void RenderCloudBoundary(const CloudBoundaryCB& a_data, NdfTextureSet a_textures);
 	void LoadCloudTextures();

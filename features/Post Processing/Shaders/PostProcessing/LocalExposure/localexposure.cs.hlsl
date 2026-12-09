@@ -4,6 +4,7 @@
 /// base layer and evaluates tonal remapping using the final global exposure.
 
 #include "Common/Color.hlsli"
+#include "Common/VR.hlsli"
 
 #define GRID_DEPTH 32
 #define GRID_TILE_SIZE 64
@@ -74,11 +75,12 @@ float SceneLogLuminance(float3 color)
 
 	float2 uv = (float2(tid) + 0.5) / float2(outputSize);
 	float2 radius = 0.5 / float2(inputSize);
+	uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(uv);
 	float result = 0.0;
-	result += TexLogLuminance.SampleLevel(LinearSampler, uv + float2(-radius.x, -radius.y), 0);
-	result += TexLogLuminance.SampleLevel(LinearSampler, uv + float2(radius.x, -radius.y), 0);
-	result += TexLogLuminance.SampleLevel(LinearSampler, uv + float2(-radius.x, radius.y), 0);
-	result += TexLogLuminance.SampleLevel(LinearSampler, uv + float2(radius.x, radius.y), 0);
+	result += TexLogLuminance.SampleLevel(LinearSampler, Stereo::ClampToEyeUV(uv + float2(-radius.x, -radius.y), eyeIndex, inputSize), 0);
+	result += TexLogLuminance.SampleLevel(LinearSampler, Stereo::ClampToEyeUV(uv + float2(radius.x, -radius.y), eyeIndex, inputSize), 0);
+	result += TexLogLuminance.SampleLevel(LinearSampler, Stereo::ClampToEyeUV(uv + float2(-radius.x, radius.y), eyeIndex, inputSize), 0);
+	result += TexLogLuminance.SampleLevel(LinearSampler, Stereo::ClampToEyeUV(uv + float2(radius.x, radius.y), eyeIndex, inputSize), 0);
 	RWTexOutput[tid] = result * 0.25;
 }
 
@@ -87,6 +89,7 @@ float BlurLogLuminance(uint2 tid, float2 direction)
 	uint2 outputSize;
 	RWTexOutput.GetDimensions(outputSize.x, outputSize.y);
 	float2 uv = (float2(tid) + 0.5) / float2(outputSize);
+	uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(uv);
 	float2 texelSize = rcp(float2(outputSize));
 	float sigma = max(BlurRadius * 0.173, 0.5);
 	float result = 0.0;
@@ -96,7 +99,8 @@ float BlurLogLuminance(uint2 tid, float2 direction)
 	[loop] for (int offset = -kernelRadius; offset <= kernelRadius; offset++)
 	{
 		float weight = exp2(-0.72134752 * offset * offset / (sigma * sigma));
-		result += TexLogLuminance.SampleLevel(MirrorSampler, uv + direction * texelSize * offset, 0) * weight;
+		float2 sampleUV = Stereo::ClampToEyeUV(uv + direction * texelSize * offset, eyeIndex, outputSize);
+		result += TexLogLuminance.SampleLevel(MirrorSampler, sampleUV, 0) * weight;
 		weightSum += weight;
 	}
 
@@ -134,14 +138,26 @@ groupshared uint ThreadGridLogSums[GRID_THREAD_SIZE * GRID_THREAD_SIZE][GRID_DEP
 	}
 
 	const float inverseLogRange = rcp(LogLuminanceMax - LogLuminanceMin);
-	const uint2 tileOrigin = groupID.xy * GRID_TILE_SIZE;
+	uint2 tileOrigin = groupID.xy * GRID_TILE_SIZE;
+	uint tileEndX = InputWidth;
+#if defined(VR)
+	uint gridWidth;
+	uint gridHeight;
+	uint gridDepth;
+	RWTexLuminanceGrid.GetDimensions(gridWidth, gridHeight, gridDepth);
+	const uint gridEyeWidth = gridWidth / 2;
+	const uint eyeWidth = InputWidth / 2;
+	const uint eyeIndex = groupID.x >= gridEyeWidth ? 1 : 0;
+	tileOrigin.x = eyeIndex * eyeWidth + (groupID.x - eyeIndex * gridEyeWidth) * GRID_TILE_SIZE;
+	tileEndX = (eyeIndex + 1) * eyeWidth;
+#endif
 
 	[unroll] for (uint y = 0; y < GRID_SAMPLE_STRIDE; y++)
 	{
 		[unroll] for (uint x = 0; x < GRID_SAMPLE_STRIDE; x++)
 		{
 			uint2 pixel = tileOrigin + groupThreadID.xy + uint2(x, y) * GRID_THREAD_SIZE;
-			if (pixel.x < InputWidth && pixel.y < InputHeight) {
+			if (pixel.x < tileEndX && pixel.y < InputHeight) {
 				float normalizedLog = saturate((TexLogLuminance[pixel] - LogLuminanceMin) * inverseLogRange);
 				float binPosition = normalizedLog * (GRID_DEPTH - 1);
 				uint lowerBin = min((uint)binPosition, GRID_DEPTH - 1);

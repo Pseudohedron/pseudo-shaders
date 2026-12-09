@@ -19,6 +19,10 @@ void DrawIconFlag(ImVec2 center, float height, ImU32 color, bool filled);
  */
 namespace BrowserUI
 {
+	using Util::DestructiveIconColor;
+	using Util::IconButton;
+	using Util::IconButtonSize;
+	using Util::SearchField;
 	/** @brief Paints an icon centred in a square box. */
 	using IconPainter = std::function<void(ImDrawList* drawList, ImVec2 center, float size, ImU32 color)>;
 
@@ -140,8 +144,9 @@ namespace BrowserUI
 	/**
 	 * @brief Tinted badge on the current line, frame-high so it sits level with AlignTextToFramePadding'd text.
 	 * @param height Badge height; 0 uses the frame height. Pass the text line height for a row of plain text.
+	 * @param rowTop Originating row's screen Y when other inline items precede the badge.
 	 */
-	void InlineBadge(const char* label, const ImVec4& tint, float height = 0.0f);
+	void InlineBadge(const char* label, const ImVec4& tint, float height = 0.0f, std::optional<float> rowTop = std::nullopt);
 
 	/** @brief Util::IconButton variant for painted (non-font) icons such as the star and flag. */
 	bool PaintedIconButton(const char* id, const IconPainter& icon, ImU32 color, const char* tooltip);
@@ -170,11 +175,16 @@ namespace BrowserUI
 	/** @brief Centred hint for a page or list with nothing to show. */
 	void EmptyState(const char* title, const char* hint = nullptr);
 
+	/** @brief Width of a row stripe at the current UI scale. */
+	float RowStripeWidth();
+
 	/**
 	 * @brief Thin accent bar on the left edge of the current table row. Call in column 0.
 	 * @param rowHeight Full row height, including cell padding.
+	 * @param insetX Horizontal inset from the cell's left edge.
+	 * @return Right edge of the stripe, or zero outside a table.
 	 */
-	void RowStripe(ImU32 color, float rowHeight);
+	float RowStripe(ImU32 color, float rowHeight, float insetX = 0.0f);
 
 	/**
 	 * @brief Bounds of the last Selectable row, pulled inside the parent's clip with a gap above and below.
@@ -258,8 +268,11 @@ namespace BrowserUI
 		float detailWidth;
 		/// List share of the height in the stacked layout, restored by a layout reset.
 		float defaultStackedRatio;
+		/// Keeps both side-by-side panes proportional to the viewport when resized.
+		bool stretchDetail = false;
 		/// Puts the detail width and stacked ratio back to their defaults this frame (Reset Window Layout).
 		bool resetLayout = false;
+		float detailReveal = 1.0f;
 	};
 
 	/**
@@ -269,7 +282,7 @@ namespace BrowserUI
 	 * @param resetLayout Restores topRatio to defaultTopRatio this frame (Reset Window Layout).
 	 */
 	void StackedSplit(const char* id, float& topRatio, float defaultTopRatio, bool resetLayout, const PaneDrawer& drawTop,
-		const PaneDrawer& drawBottom);
+		const PaneDrawer& drawBottom, float bottomReveal = 1.0f);
 
 	/**
 	 * @brief A list pane next to or, when narrow, above a detail pane, with a draggable divider either way.

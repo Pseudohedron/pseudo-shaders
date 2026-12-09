@@ -1,16 +1,18 @@
 #include "PhysicalGlare.h"
 
-#include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
+#include "Utils/SettingsControl.h"
 
 #include "Features/LinearLighting.h"
 #include "Features/PostProcessing.h"
 #include "Globals.h"
+#include "GpuPass.h"
 #include "I18n/I18n.h"
 #include "Menu/MenuIcons.h"
+#include "PostProcessingUI.h"
 #include "ShaderCache.h"
-#include "State.h"
 #include "Util.h"
 #include "Utils/DebugView.h"
+#include "Utils/Game.h"
 
 namespace
 {
@@ -88,10 +90,10 @@ void PhysicalGlare::DrawSettings()
 	ImGui::SeparatorText(T("feature.post_processing.physical_glare.section_aperture", "Aperture"));
 	{
 		const char* modeNames[] = {
-			T("feature.post_processing.physical_glare.aperture_mode_lens", "Lens (N-polygon)"),
-			T("feature.post_processing.physical_glare.aperture_mode_pupil", "Pupil (Circle)")
+			T("feature.post_processing.physical_glare.lens_n_polygon", "Lens (N-polygon)"),
+			T("feature.post_processing.physical_glare.pupil_circle", "Pupil (Circle)")
 		};
-		ImGui::Combo(T("feature.post_processing.physical_glare.aperture_mode", "Aperture Mode"), &settings.ApertureMode, modeNames, 2);
+		Util::Combo(T("feature.post_processing.physical_glare.aperture_mode", "Aperture Mode"), &settings.ApertureMode, modeNames);
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::TextUnformatted(T("feature.post_processing.physical_glare.lens_camera_lens_polygon_starburst_pupil_circular_human", "Lens: camera lens polygon starburst. Pupil: circular human eye aperture."));
 	}
@@ -110,21 +112,21 @@ void PhysicalGlare::DrawSettings()
 			DrawCameraControlledNote();
 		ImGui::BeginDisabled(cam != nullptr);
 		{
-			const SceneWidgetInterceptor::ProxyScope proxy(&settings.ApertureBlades, 1.0f);
+			const SettingsControl::ProxyScope proxy(&settings.ApertureBlades, 1.0f);
 			ImGui::SliderInt(T("feature.post_processing.physical_glare.aperture_blades", "Aperture Blades"), &apertureBlades, 3, 10);
 		}
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::TextUnformatted(T("feature.post_processing.physical_glare.number_of_aperture_blades_controls_starburst_pattern", "Number of aperture blades. Controls starburst pattern."));
 
 		{
-			const SceneWidgetInterceptor::ProxyScope proxy(&settings.FStop, 1.0f);
+			const SettingsControl::ProxyScope proxy(&settings.FStop, 1.0f);
 			ImGui::SliderFloat(T("feature.post_processing.physical_glare.f_stop", "F-Stop"), &fStop, 1.0f, 22.0f, "F%.1f");
 		}
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::TextUnformatted(T("feature.post_processing.physical_glare.aperture_f_number_e_g_f2_8_smaller", "Aperture f-number (e.g. F2.8). Smaller = larger aperture = wider diffraction spikes.\nPhysically: aperture radius = 1 / f-number."));
 		ImGui::EndDisabled();
 
-		if (!cam && !SceneWidgetInterceptor::IsArmed()) {
+		if (!cam && !SettingsControl::IsReplicating()) {
 			settings.ApertureBlades = apertureBlades;
 			settings.FStop = fStop;
 		}
@@ -139,11 +141,11 @@ void PhysicalGlare::DrawSettings()
 
 		ImGui::BeginDisabled(camLens);
 		{
-			const SceneWidgetInterceptor::ProxyScope proxy(&settings.ApertureRotation, 1.0f);
+			const SettingsControl::ProxyScope proxy(&settings.ApertureRotation, 1.0f);
 			ImGui::SliderFloat(T("feature.post_processing.physical_glare.aperture_rotation", "Aperture Rotation"), &apertureRotation, -180.f, 180.f, "%.1f deg");
 		}
 		ImGui::EndDisabled();
-		if (!camLens && !SceneWidgetInterceptor::IsArmed())
+		if (!camLens && !SettingsControl::IsReplicating())
 			settings.ApertureRotation = apertureRotation;
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::TextUnformatted(T("feature.post_processing.physical_glare.rotation_angle_of_the_aperture", "Rotation angle of the aperture."));
@@ -153,7 +155,7 @@ void PhysicalGlare::DrawSettings()
 		ImGui::SeparatorText(T("feature.post_processing.physical_glare.section_lens_imperfections", "Lens Imperfections"));
 		ImGui::SliderFloat(T("feature.post_processing.physical_glare.spherical_aberration", "Spherical Aberration"), &settings.SphericalAberration, 0.f, 100.f, "%.1f");
 		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::Text(
+			ImGui::TextUnformatted(
 				T("feature.post_processing.physical_glare.seidel_spherical_aberration_r_4_wavefront_error_models",
 					"Seidel spherical aberration (r^4 wavefront error).\n"
 					"Models lens curvature: outer rays focus at a different point\n"
@@ -240,7 +242,7 @@ void PhysicalGlare::DrawSettings()
 		ImGui::SeparatorText(T("feature.post_processing.physical_glare.section_lens_fibers", "Lens Fibers"));
 		ImGui::SliderInt(T("feature.post_processing.physical_glare.suture_branches", "Suture Branches"), &settings.SutureBranches, 0, 8);
 		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::Text(
+			ImGui::TextUnformatted(
 				T("feature.post_processing.physical_glare.lens_suture_lines_y_shaped_junctions_where_lens",
 					"Lens suture lines: Y-shaped junctions where lens fiber cells meet.\n"
 					"3 = young eye (anterior Y + posterior inverted Y = 6 spikes).\n"
@@ -258,7 +260,7 @@ void PhysicalGlare::DrawSettings()
 
 		ImGui::SliderInt(T("feature.post_processing.physical_glare.starburst_spikes", "Starburst Spikes"), &settings.StarburstCount, 0, 128);
 		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::Text(
+			ImGui::TextUnformatted(
 				T("feature.post_processing.physical_glare.lens_fiber_radial_phase_grating_creates_many_thin",
 					"Lens fiber radial phase grating.\nCreates many thin, sharp radial star spikes.\n"
 					"Higher count = more spikes (typical human eye: 20-80). 0 = disabled."));
@@ -270,7 +272,7 @@ void PhysicalGlare::DrawSettings()
 
 			ImGui::SliderFloat(T("feature.post_processing.physical_glare.starburst_irregularity", "Starburst Irregularity"), &settings.StarburstIrregularity, 0.f, 1.f, "%.2f");
 			if (auto _tt = Util::HoverTooltipWrapper())
-				ImGui::Text(
+				ImGui::TextUnformatted(
 					T("feature.post_processing.physical_glare.random_variation_in_fiber_spacing_and_strength_0",
 						"Random variation in fiber spacing and strength.\n"
 						"0 = perfectly regular (even spikes).\n"
@@ -309,44 +311,33 @@ void PhysicalGlare::DrawSettings()
 
 	ImGui::SliderFloat(T("feature.post_processing.physical_glare.kernel_scale", "Kernel Scale"), &settings.KernelScale, 0.01f, 1.f, "%.2f");
 	if (auto _tt = Util::HoverTooltipWrapper())
-		ImGui::Text(
+		ImGui::TextUnformatted(
 			T("feature.post_processing.physical_glare.scale_of_the_glare_kernel_size_on_screen",
 				"Scale of the glare kernel size on screen.\n"
 				"1.0 = default. Smaller = more concentrated glare.\n"
 				"Does not affect aperture physics."));
 
 	ImGui::SeparatorText(T("feature.post_processing.physical_glare.section_quality", "Quality"));
-	{
-		const char* resNames[] = { "128", "256", "512", "1024" };
-		int resValues[] = { 128, 256, 512, 1024 };
-		int curIdx = 1;
-		for (int i = 0; i < 4; i++)
-			if (resValues[i] == settings.FFTResolution)
-				curIdx = i;
-
-		ImGui::BeginDisabled(SceneWidgetInterceptor::IsArmed());
-		if (ImGui::Combo(T("feature.post_processing.physical_glare.fft_resolution", "FFT Resolution"), &curIdx, resNames, 4))
-			settings.FFTResolution = resValues[curIdx];
-		ImGui::EndDisabled();
-
-		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::TextUnformatted(T("feature.post_processing.physical_glare.resolution_of_the_fft_convolution_higher_sharper_starburst", "Resolution of the FFT convolution. Higher = sharper starburst but more expensive."));
-	}
+	ImGui::BeginDisabled(SettingsControl::IsReplicating());
+	PostProcessingUI::FFTResolutionCombo(T("feature.post_processing.physical_glare.fft_resolution", "FFT Resolution"), settings.FFTResolution);
+	ImGui::EndDisabled();
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextUnformatted(T("feature.post_processing.physical_glare.resolution_of_the_fft_convolution_higher_sharper_starburst", "Resolution of the FFT convolution. Higher = sharper starburst but more expensive."));
 
 	ImGui::SliderFloat(T("feature.post_processing.physical_glare.padding_ratio", "Padding Ratio"), &settings.PaddingRatio, 0.f, 0.25f, "%.3f");
 	if (auto _tt = Util::HoverTooltipWrapper())
-		ImGui::Text(
+		ImGui::TextUnformatted(
 			T("feature.post_processing.physical_glare.zero_padding_per_side_to_prevent_fft_wrap",
 				"Zero-padding per side to prevent FFT wrap-around.\n"
-				"0.25 = paper default (50%% effective resolution).\n"
-				"0.1  = 80%% effective (recommended for high-res).\n"
-				"0.0  = 100%% (maximum sharpness, may wrap at edges).\n"
+				"0.25 = paper default (50% effective resolution).\n"
+				"0.1  = 80% effective (recommended for high-res).\n"
+				"0.0  = 100% (maximum sharpness, may wrap at edges).\n"
 				"Lower = sharper glare on high-res screens."));
 
 	if (ImGui::CollapsingHeader(T("feature.post_processing.physical_glare.psf_shaping", "PSF Shaping"))) {
 		ImGui::SliderFloat(T("feature.post_processing.physical_glare.psf_sharpness", "PSF Sharpness"), &settings.PSFSharpness, 0.2f, 1.f, "%.2f");
 		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::Text(
+			ImGui::TextUnformatted(
 				T("feature.post_processing.physical_glare.dynamic_range_compression_exponent_paper_table_3_9",
 					"Dynamic range compression exponent (paper Table 3.9: 0.45).\n"
 					"Lower = wider/softer glare, higher = concentrated near light source.\n"
@@ -354,7 +345,7 @@ void PhysicalGlare::DrawSettings()
 
 		ImGui::SliderFloat(T("feature.post_processing.physical_glare.psf_noise_floor", "PSF Noise Floor"), &settings.PSFNoiseFloor, 0.f, 0.01f, "%.4f");
 		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::Text(
+			ImGui::TextUnformatted(
 				T("feature.post_processing.physical_glare.threshold_to_remove_low_level_fft_noise_from",
 					"Threshold to remove low-level FFT noise from the PSF.\n"
 					"Paper default: 0.001. Higher = cleaner glare wings."));
@@ -369,7 +360,9 @@ void PhysicalGlare::DrawDebugSection()
 		return;
 	}
 	Util::SettingHint(T("feature.post_processing.physical_glare.debug_kernel_hint", "The packed point spread function the glare is convolved with."), false);
-	ImGui::Image(texGlarePacked->srv.get(), { 256.f, 256.f });
+	constexpr float debugPreviewSize = 256.f;
+	const float scaledPreviewSize = debugPreviewSize * Util::GetUIScale();
+	ImGui::Image(texGlarePacked->srv.get(), { scaledPreviewSize, scaledPreviewSize });
 }
 
 void PhysicalGlare::RestoreDefaultSettings()
@@ -415,7 +408,8 @@ void PhysicalGlare::CreateFFTTextures(uint resolution)
 	// FFT ping-pong textures (RG32F) for 3 channels
 	for (int ch = 0; ch < 3; ch++) {
 		for (int pp = 0; pp < 2; pp++) {
-			texFFT[ch][pp] = eastl::make_unique<Texture2D>(texDesc);
+			auto resourceName = std::format("PostProcessing::PhysicalGlare::FFT{}::PingPong{}", ch, pp);
+			texFFT[ch][pp] = eastl::make_unique<Texture2D>(texDesc, resourceName.c_str());
 			texFFT[ch][pp]->CreateSRV(srvDesc);
 			texFFT[ch][pp]->CreateUAV(uavDesc);
 		}
@@ -423,12 +417,13 @@ void PhysicalGlare::CreateFFTTextures(uint resolution)
 
 	// PSF FFT cache (RG32F) for 3 channels
 	for (int ch = 0; ch < 3; ch++) {
-		texPSF_FFT[ch] = eastl::make_unique<Texture2D>(texDesc);
+		auto resourceName = std::format("PostProcessing::PhysicalGlare::PSF{}", ch);
+		texPSF_FFT[ch] = eastl::make_unique<Texture2D>(texDesc, resourceName.c_str());
 		texPSF_FFT[ch]->CreateSRV(srvDesc);
 		texPSF_FFT[ch]->CreateUAV(uavDesc);
 	}
 
-	texApertureBase = eastl::make_unique<Texture2D>(texDesc);
+	texApertureBase = eastl::make_unique<Texture2D>(texDesc, "PostProcessing::PhysicalGlare::ApertureBase");
 	texApertureBase->CreateSRV(srvDesc);
 	texApertureBase->CreateUAV(uavDesc);
 
@@ -439,7 +434,7 @@ void PhysicalGlare::CreateFFTTextures(uint resolution)
 	srvDesc.Format = packedDesc.Format;
 	uavDesc.Format = packedDesc.Format;
 
-	texGlarePacked = eastl::make_unique<Texture2D>(packedDesc);
+	texGlarePacked = eastl::make_unique<Texture2D>(packedDesc, "PostProcessing::PhysicalGlare::PackedGlare");
 	texGlarePacked->CreateSRV(srvDesc);
 	texGlarePacked->CreateUAV(uavDesc);
 
@@ -472,10 +467,7 @@ bool PhysicalGlare::EnsureTargets(uint resolution)
 
 	try {
 		if (!texOutput) {
-			auto gameTexMainCopy = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN_COPY];
-
-			D3D11_TEXTURE2D_DESC texDesc;
-			REX::W32::AsReal(gameTexMainCopy.texture)->GetDesc(&texDesc);
+			auto texDesc = owner->GetPipelineTextureDesc();
 
 			D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
 				.Format = texDesc.Format,
@@ -518,7 +510,7 @@ void PhysicalGlare::SetupResources()
 
 	logger::debug("PhysicalGlare: Creating buffers...");
 	{
-		glareCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<GlareCB>());
+		glareCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<GlareCB>(), "PostProcessing::PhysicalGlare::Constants");
 	}
 
 	logger::debug("PhysicalGlare: Creating samplers...");
@@ -533,6 +525,7 @@ void PhysicalGlare::SetupResources()
 			.MaxLOD = D3D11_FLOAT32_MAX
 		};
 		DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, linearSampler.put()));
+		Util::SetResourceName(linearSampler.get(), "PostProcessing::PhysicalGlare::LinearSampler");
 
 		D3D11_SAMPLER_DESC wrapSamplerDesc = {
 			.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -544,6 +537,7 @@ void PhysicalGlare::SetupResources()
 			.MaxLOD = D3D11_FLOAT32_MAX
 		};
 		DX::ThrowIfFailed(device->CreateSamplerState(&wrapSamplerDesc, wrapSampler.put()));
+		Util::SetResourceName(wrapSampler.get(), "PostProcessing::PhysicalGlare::WrapSampler");
 	}
 
 	CompileComputeShaders();
@@ -553,17 +547,9 @@ void PhysicalGlare::ClearShaderCache()
 {
 	outputReady = false;
 	BumpShaderGeneration();
-	auto const shaderPtrs = std::array{
-		&thresholdCS, &apertureCS, &tearFilmCS, &psfCS, &multiplyCS, &packCS, &compositeCS
-	};
-
 	{
 		std::lock_guard lock(shaderMutex);
-		for (auto shader : shaderPtrs)
-			if ((*shader)) {
-				(*shader)->Release();
-				shader->detach();
-			}
+		Util::ClearShaders<ID3D11ComputeShader>({ thresholdCS, apertureCS, tearFilmCS, psfCS, multiplyCS, packCS, compositeCS });
 
 		for (auto shaders : { &fftRowCS, &fftColCS, &fftRowInvCS, &fftColInvCS }) {
 			for (auto& shader : *shaders) {
@@ -577,6 +563,7 @@ void PhysicalGlare::ClearShaderCache()
 	psfDirty = true;
 	apertureDirty = true;
 
+	globals::shaderCache->ClearStandaloneComputeCache(L"PostProcessing/PhysicalGlare");
 	CompileComputeShaders();
 }
 
@@ -606,12 +593,11 @@ void PhysicalGlare::CompileComputeShaders()
 PhysicalGlare::Settings PhysicalGlare::GetEffectiveSettings() const
 {
 	Settings effective = settings;
-	// Lens mode only: a human pupil is not a camera aperture.
-	if (const auto* cam = owner ? owner->GetActivePhysicalCameraState() : nullptr) {
+	if (const auto* camera = owner ? owner->GetActivePhysicalCameraState() : nullptr) {
 		if (effective.ApertureMode == 0) {
-			effective.FStop = cam->FNumber;
-			effective.ApertureBlades = cam->ApertureBladeCount;
-			effective.ApertureRotation = cam->ApertureBladeRotationDeg;
+			effective.FStop = camera->FNumber;
+			effective.ApertureBlades = camera->ApertureBladeCount;
+			effective.ApertureRotation = camera->ApertureBladeRotationDeg;
 		}
 	}
 	return effective;
@@ -660,7 +646,7 @@ bool PhysicalGlare::NeedsPSFRegeneration(const Settings& a_effective) const
 	       (lensMode && a_effective.ScratchCount > 0 && cachedPSFParams.ScratchWidth != a_effective.ScratchWidth) ||
 	       cachedPSFParams.SphericalAberration != a_effective.SphericalAberration ||
 	       cachedPSFParams.KernelScale != a_effective.KernelScale ||
-	       cachedPSFParams.UseAP1 != globals::features::linearLighting.IsACEScgActive() ||
+	       cachedPSFParams.UseAP1 != (globals::features::linearLighting.settings.enableACEScg && globals::features::linearLighting.IsLinearLightingActive()) ||
 	       (pupilMode && a_effective.TearFilmStrength > 0.f);  // animated tear film changes the PSF every frame
 }
 
@@ -712,12 +698,12 @@ void PhysicalGlare::GeneratePSF(const Settings& a_effective)
 		.ScatterStrength = a_effective.ScatterStrength,
 		.ApertureMode = (uint)a_effective.ApertureMode,
 		.ApertureBlades = a_effective.ApertureBlades,
-		.ApertureRotation = a_effective.ApertureRotation * 3.14159265f / 180.f,
+		.ApertureRotation = DirectX::XMConvertToRadians(a_effective.ApertureRotation),
 		.AdaptSpeed = a_effective.AdaptSpeed,
 		.DeltaTime = 0.f,
 		.FFTResolution = currentFFTResolution,
 		.PaddingRatio = a_effective.PaddingRatio,
-		.ScreenWidth = texOutput ? (float)texOutput->desc.Width : 1920.f,
+		.ScreenWidth = Util::EyeWidth(texOutput ? (float)texOutput->desc.Width : 1920.f),
 		.ScreenHeight = texOutput ? (float)texOutput->desc.Height : 1080.f,
 		.ChannelIndex = 0,
 		.FresnelExponent = a_effective.FresnelExponent,
@@ -754,7 +740,7 @@ void PhysicalGlare::GeneratePSF(const Settings& a_effective)
 		.ScratchLength = a_effective.ScratchLength,
 		.ScratchWidth = a_effective.ScratchWidth,
 		.SphericalAberration = a_effective.SphericalAberration,
-		.UseAP1 = globals::features::linearLighting.IsACEScgActive() ? 1u : 0u,
+		.UseAP1 = (globals::features::linearLighting.settings.enableACEScg && globals::features::linearLighting.IsLinearLightingActive()) ? 1u : 0u,
 		.KernelScale = a_effective.KernelScale,
 	};
 
@@ -883,7 +869,7 @@ void PhysicalGlare::GeneratePSF(const Settings& a_effective)
 	cachedPSFParams.ScratchWidth = a_effective.ScratchWidth;
 	cachedPSFParams.SphericalAberration = a_effective.SphericalAberration;
 	cachedPSFParams.KernelScale = a_effective.KernelScale;
-	cachedPSFParams.UseAP1 = globals::features::linearLighting.IsACEScgActive();
+	cachedPSFParams.UseAP1 = (globals::features::linearLighting.settings.enableACEScg && globals::features::linearLighting.IsLinearLightingActive());
 	psfDirty = false;
 }
 
@@ -907,7 +893,6 @@ void PhysicalGlare::DispatchFFT(ID3D11ComputeShader* shader, Texture2D* input, T
 
 void PhysicalGlare::Draw(TextureInfo& inout_tex)
 {
-	auto state = globals::state;
 	auto context = globals::d3d::context;
 
 	if (!AllShadersReady({
@@ -942,10 +927,8 @@ void PhysicalGlare::Draw(TextureInfo& inout_tex)
 		return;
 	}
 
-	state->BeginPerfEvent("Physical Glare");
+	CS_GPU_PASS("PostProcessing::PhysicalGlare");
 
-	// Cinematic Camera adapter: effective settings carry the unified aperture
-	// while Lens mode is active; saved settings stay untouched.
 	const Settings effective = GetEffectiveSettings();
 
 	// Accumulate tear film time
@@ -960,12 +943,12 @@ void PhysicalGlare::Draw(TextureInfo& inout_tex)
 		.ScatterStrength = effective.ScatterStrength,
 		.ApertureMode = (uint)effective.ApertureMode,
 		.ApertureBlades = effective.ApertureBlades,
-		.ApertureRotation = effective.ApertureRotation * 3.14159265f / 180.f,
+		.ApertureRotation = DirectX::XMConvertToRadians(effective.ApertureRotation),
 		.AdaptSpeed = effective.AdaptSpeed,
 		.DeltaTime = *globals::game::deltaTime,
 		.FFTResolution = currentFFTResolution,
 		.PaddingRatio = effective.PaddingRatio,
-		.ScreenWidth = (float)texOutput->desc.Width,
+		.ScreenWidth = Util::EyeWidth((float)texOutput->desc.Width),
 		.ScreenHeight = (float)texOutput->desc.Height,
 		.ChannelIndex = 0,
 		.FresnelExponent = effective.FresnelExponent,
@@ -1002,7 +985,7 @@ void PhysicalGlare::Draw(TextureInfo& inout_tex)
 		.ScratchLength = effective.ScratchLength,
 		.ScratchWidth = effective.ScratchWidth,
 		.SphericalAberration = effective.SphericalAberration,
-		.UseAP1 = globals::features::linearLighting.IsACEScgActive() ? 1u : 0u,
+		.UseAP1 = (globals::features::linearLighting.settings.enableACEScg && globals::features::linearLighting.IsLinearLightingActive()) ? 1u : 0u,
 		.KernelScale = effective.KernelScale,
 	};
 	glareCB->Update(cbData);
@@ -1012,137 +995,139 @@ void PhysicalGlare::Draw(TextureInfo& inout_tex)
 
 	// ========== Step 1: Regenerate PSF if parameters changed ==========
 	if (NeedsPSFRegeneration(effective)) {
-		globals::profiler->BeginPass("PostProcessing::PhysicalGlare::PSF");
+		CS_GPU_PASS("PostProcessing::PhysicalGlare::PSF");
 		GeneratePSF(effective);
 
 		// Re-update CB because GeneratePSF() overwrites it with DeltaTime=0
 		glareCB->Update(cbData);
 		cb = glareCB->CB();
 		context->CSSetConstantBuffers(1, 1, &cb);
-		globals::profiler->EndPass();
 	}
 
-	// ========== Step 2: Threshold + downsample scene into FFT textures ==========
-	globals::profiler->BeginPass("PostProcessing::PhysicalGlare::FFT");
-	{
-		// We write R, G, B channels into texFFT[0..2][0]
-		ID3D11ShaderResourceView* srv = inout_tex.srv;
-		std::array<ID3D11UnorderedAccessView*, 3> uavs = {
-			texFFT[0][0]->uav.get(),
-			texFFT[1][0]->uav.get(),
-			texFFT[2][0]->uav.get()
-		};
+	const uint eyeCount = Util::EyeCount();
+	for (uint eye = 0; eye < eyeCount; ++eye) {
+		cbData.EyeIndex = eye;
+		glareCB->Update(cbData);
 
-		context->CSSetShaderResources(0, 1, &srv);
-		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
-		context->CSSetShader(thresholdCS.get(), nullptr, 0);
-		context->Dispatch((currentFFTResolution + 7) >> 3, (currentFFTResolution + 7) >> 3, 1);
+		// ========== Step 2: Threshold + downsample scene into FFT textures ==========
+		{
+			CS_GPU_PASS("PostProcessing::PhysicalGlare::FFT");
+			{
+				// We write R, G, B channels into texFFT[0..2][0]
+				ID3D11ShaderResourceView* srv = inout_tex.srv;
+				std::array<ID3D11UnorderedAccessView*, 3> uavs = {
+					texFFT[0][0]->uav.get(),
+					texFFT[1][0]->uav.get(),
+					texFFT[2][0]->uav.get()
+				};
 
-		srv = nullptr;
-		uavs.fill(nullptr);
-		context->CSSetShaderResources(0, 1, &srv);
-		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
-	}
+				context->CSSetShaderResources(0, 1, &srv);
+				context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
+				context->CSSetShader(thresholdCS.get(), nullptr, 0);
+				context->Dispatch((currentFFTResolution + 7) >> 3, (currentFFTResolution + 7) >> 3, 1);
 
-	// ========== Step 3: Forward FFT on scene (per channel) ==========
-	const uint fftVariant = GetFFTVariant(currentFFTResolution);
-	for (int ch = 0; ch < 3; ch++) {
-		// Row FFT: texFFT[ch][0] -> texFFT[ch][1]
-		DispatchFFT(fftRowCS[fftVariant].get(), texFFT[ch][0].get(), texFFT[ch][1].get(), currentFFTResolution);
-		// Col FFT: texFFT[ch][1] -> texFFT[ch][0]
-		DispatchFFT(fftColCS[fftVariant].get(), texFFT[ch][1].get(), texFFT[ch][0].get(), currentFFTResolution);
-	}
+				srv = nullptr;
+				uavs.fill(nullptr);
+				context->CSSetShaderResources(0, 1, &srv);
+				context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
+			}
 
-	// ========== Step 4: Frequency-domain multiply (scene * PSF) ==========
-	{
-		std::array<ID3D11ShaderResourceView*, 6> srvs = {
-			texFFT[0][0]->srv.get(),
-			texPSF_FFT[0]->srv.get(),
-			texFFT[1][0]->srv.get(),
-			texPSF_FFT[1]->srv.get(),
-			texFFT[2][0]->srv.get(),
-			texPSF_FFT[2]->srv.get(),
-		};
-		std::array<ID3D11UnorderedAccessView*, 3> uavs = {
-			texFFT[0][1]->uav.get(), texFFT[1][1]->uav.get(), texFFT[2][1]->uav.get()
-		};
+			// ========== Step 3: Forward FFT on scene (per channel) ==========
+			const uint fftVariant = GetFFTVariant(currentFFTResolution);
+			for (int ch = 0; ch < 3; ch++) {
+				// Row FFT: texFFT[ch][0] -> texFFT[ch][1]
+				DispatchFFT(fftRowCS[fftVariant].get(), texFFT[ch][0].get(), texFFT[ch][1].get(), currentFFTResolution);
+				// Col FFT: texFFT[ch][1] -> texFFT[ch][0]
+				DispatchFFT(fftColCS[fftVariant].get(), texFFT[ch][1].get(), texFFT[ch][0].get(), currentFFTResolution);
+			}
 
-		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
-		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
-		context->CSSetShader(multiplyCS.get(), nullptr, 0);
-		context->Dispatch((currentFFTResolution + 7) >> 3, (currentFFTResolution + 7) >> 3, 1);
+			// ========== Step 4: Frequency-domain multiply (scene * PSF) ==========
+			{
+				std::array<ID3D11ShaderResourceView*, 6> srvs = {
+					texFFT[0][0]->srv.get(),
+					texPSF_FFT[0]->srv.get(),
+					texFFT[1][0]->srv.get(),
+					texPSF_FFT[1]->srv.get(),
+					texFFT[2][0]->srv.get(),
+					texPSF_FFT[2]->srv.get(),
+				};
+				std::array<ID3D11UnorderedAccessView*, 3> uavs = {
+					texFFT[0][1]->uav.get(), texFFT[1][1]->uav.get(), texFFT[2][1]->uav.get()
+				};
 
-		srvs.fill(nullptr);
-		uavs.fill(nullptr);
-		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
-		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
-	}
+				context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
+				context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
+				context->CSSetShader(multiplyCS.get(), nullptr, 0);
+				context->Dispatch((currentFFTResolution + 7) >> 3, (currentFFTResolution + 7) >> 3, 1);
 
-	// ========== Step 5: Inverse FFT (per channel) ==========
-	for (int ch = 0; ch < 3; ch++) {
-		// Row IFFT: texFFT[ch][1] -> texFFT[ch][0]
-		DispatchFFT(fftRowInvCS[fftVariant].get(), texFFT[ch][1].get(), texFFT[ch][0].get(), currentFFTResolution);
-		// Col IFFT: texFFT[ch][0] -> texFFT[ch][1]
-		DispatchFFT(fftColInvCS[fftVariant].get(), texFFT[ch][0].get(), texFFT[ch][1].get(), currentFFTResolution);
-	}
-	globals::profiler->EndPass();
+				srvs.fill(nullptr);
+				uavs.fill(nullptr);
+				context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
+				context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
+			}
 
-	// Pack the three real components into one RGBA32F texture. Filtering this
-	// texture is channel-wise identical to filtering the three R32F sources.
-	{
-		std::array<ID3D11ShaderResourceView*, 3> srvs = {
-			texFFT[0][1]->srv.get(),
-			texFFT[1][1]->srv.get(),
-			texFFT[2][1]->srv.get(),
-		};
-		ID3D11UnorderedAccessView* uav = texGlarePacked->uav.get();
+			// ========== Step 5: Inverse FFT (per channel) ==========
+			for (int ch = 0; ch < 3; ch++) {
+				// Row IFFT: texFFT[ch][1] -> texFFT[ch][0]
+				DispatchFFT(fftRowInvCS[fftVariant].get(), texFFT[ch][1].get(), texFFT[ch][0].get(), currentFFTResolution);
+				// Col IFFT: texFFT[ch][0] -> texFFT[ch][1]
+				DispatchFFT(fftColInvCS[fftVariant].get(), texFFT[ch][0].get(), texFFT[ch][1].get(), currentFFTResolution);
+			}
+			// Pack the three real components into one RGBA32F texture. Filtering this
+			// texture is channel-wise identical to filtering the three R32F sources.
+			{
+				std::array<ID3D11ShaderResourceView*, 3> srvs = {
+					texFFT[0][1]->srv.get(),
+					texFFT[1][1]->srv.get(),
+					texFFT[2][1]->srv.get(),
+				};
+				ID3D11UnorderedAccessView* uav = texGlarePacked->uav.get();
 
-		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
-		context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-		context->CSSetShader(packCS.get(), nullptr, 0);
-		context->Dispatch((currentFFTResolution + 7) >> 3, (currentFFTResolution + 7) >> 3, 1);
+				context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
+				context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+				context->CSSetShader(packCS.get(), nullptr, 0);
+				context->Dispatch((currentFFTResolution + 7) >> 3, (currentFFTResolution + 7) >> 3, 1);
 
-		srvs.fill(nullptr);
-		uav = nullptr;
-		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
-		context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-	}
+				srvs.fill(nullptr);
+				uav = nullptr;
+				context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
+				context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+			}
+		}
 
-	// ========== Step 6: Composite (upsample + add to scene) ==========
-	globals::profiler->BeginPass("PostProcessing::PhysicalGlare::Composite");
-	{
-		// t0 = scene, t1 = packed RGB IFFT result,
-		// u0 = output
-		std::array<ID3D11ShaderResourceView*, 2> srvs = {
-			inout_tex.srv,
-			texGlarePacked->srv.get(),
-		};
-		std::array<ID3D11UnorderedAccessView*, 1> uavs = {
-			texOutput->uav.get(),
-		};
-		ID3D11SamplerState* sampler = linearSampler.get();
+		// ========== Step 6: Composite (upsample + add to scene) ==========
+		{
+			CS_GPU_PASS("PostProcessing::PhysicalGlare::Composite");
+			// t0 = scene, t1 = packed RGB IFFT result,
+			// u0 = output
+			std::array<ID3D11ShaderResourceView*, 2> srvs = {
+				inout_tex.srv,
+				texGlarePacked->srv.get(),
+			};
+			std::array<ID3D11UnorderedAccessView*, 1> uavs = {
+				texOutput->uav.get(),
+			};
+			ID3D11SamplerState* sampler = linearSampler.get();
 
-		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
-		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
-		context->CSSetSamplers(0, 1, &sampler);
-		context->CSSetShader(compositeCS.get(), nullptr, 0);
+			context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
+			context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
+			context->CSSetSamplers(0, 1, &sampler);
+			context->CSSetShader(compositeCS.get(), nullptr, 0);
 
-		context->Dispatch(((uint)texOutput->desc.Width + 7) >> 3, ((uint)texOutput->desc.Height + 7) >> 3, 1);
+			context->Dispatch(((uint)cbData.ScreenWidth + 7) >> 3, ((uint)texOutput->desc.Height + 7) >> 3, 1);
 
-		srvs.fill(nullptr);
-		uavs.fill(nullptr);
-		sampler = nullptr;
-		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
-		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
-		context->CSSetSamplers(0, 1, &sampler);
+			srvs.fill(nullptr);
+			uavs.fill(nullptr);
+			sampler = nullptr;
+			context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
+			context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
+			context->CSSetSamplers(0, 1, &sampler);
+		}
 	}
 
 	// Cleanup
 	cb = nullptr;
 	context->CSSetConstantBuffers(1, 1, &cb);
 	context->CSSetShader(nullptr, nullptr, 0);
-	globals::profiler->EndPass();
-
-	state->EndPerfEvent();
 	outputReady = true;
 }

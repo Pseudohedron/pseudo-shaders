@@ -1,29 +1,11 @@
 #pragma once
 
-// Cinematic Camera — Community Shaders / Post Processing
-//
-// A CPU-side controller that unifies the physical camera parameters (filmback,
-// lens, focus, exposure) consumed by the post processing effects. It owns no
-// shaders and adds no passes: each effect reads the per-frame immutable
-// PhysicalCameraState and adapts it to its own existing settings (per-effect
-// adapters in Draw()). The controller has no knowledge of individual features,
-// and shaders have no knowledge of the controller.
-//
-// The controller is also the only writer of PlayerCamera::worldFOV. It applies
-// the FOV implied by focal length + filmback when its projection parameters
-// change (never per frame), detects external FOV writers, and restores the
-// pre-existing value conditionally on disable/suspend.
-
-#define TDM_API_COMMONLIB
-#include "TDM/TrueDirectionalMovementAPI.h"
-
 struct PhysicalLens;
 
 namespace CinematicCamera
 {
-	// Reference velocity scale of the Motion Blur Medium preset, calibrated to
-	// a 180 deg shutter (see the Motion Blur adapter).
 	constexpr float kMotionBlurReferenceScale = 300.0f;
+	constexpr float kReferenceEV100 = 8.555816155f;
 
 	// Saturation-based ISO: Lmax = 78 / (100 * q) * 2^EV100 cd/m^2, with q = 0.65.
 	// https://google.github.io/filament/Filament.html#imagingpipeline/physicallybasedcamera/exposure
@@ -101,20 +83,14 @@ namespace CinematicCamera
 		ExposureSettings Exposure;
 	};
 
-	// Immutable per-frame physical camera state. The only contract between the
-	// controller and the effect adapters.
 	struct PhysicalCameraState
 	{
 		bool Valid = false;
 
-		// Filmback (mm).
 		float SensorWidthMM = 36.0f;
 		float SensorHeightMM = 24.0f;
-		// Horizontal sensor extent matching the game FOV under the gate fit:
-		// Horizontal -> SensorWidthMM, Vertical -> SensorHeightMM * aspect.
 		float EffectiveSensorWidthMM = 36.0f;
 
-		// Lens.
 		float FocalLengthMM = 50.0f;
 		float FNumber = 2.8f;
 		int ApertureBladeCount = 6;
@@ -122,13 +98,11 @@ namespace CinematicCamera
 		float ApertureRoundness = 0.5f;
 		float EntrancePupilMM = 17.857f;
 
-		// Focus.
 		FocusMode Mode = FocusMode::ScreenPoint;
 		float ManualDistanceM = 10.0f;
 		float2 ScreenPointUV = float2(0.5f, 0.5f);
 		float TransitionSpeed = 0.5f;
 
-		// Exposure.
 		ExposureMode Exposure = ExposureMode::AutoISO;
 		float ISO = 100.0f;
 		float MinISO = 25.0f;
@@ -136,34 +110,15 @@ namespace CinematicCamera
 		float ExposureCompensationEV = 0.0f;
 		float ShutterAngleDeg = 180.0f;
 		float ShutterTimeS = 1.0f / 48.0f;
-		float EV100 = 8.5573427f;
+		float EV100 = kReferenceEV100;
 
-		// Projection (degrees).
 		float HorizontalFOVDeg = 39.6f;
 		float VerticalFOVDeg = 27.0f;
 	};
 
-	// CPU-side focus target resolution shared by the Cinematic Camera focus
-	// modes and DoF's own target focus. Target priority is preserved from the
-	// original DoF implementation: console selection, TDM lock, dialogue speaker.
 	struct FocusResolver
 	{
-		TDM_API::IVTDM2* g_TDM = nullptr;
-
-		void RequestTDM()
-		{
-			g_TDM = reinterpret_cast<TDM_API::IVTDM2*>(TDM_API::RequestPluginAPI(TDM_API::InterfaceVersion::V2));
-		}
-
-		bool GetTargetLockEnabled();
-		bool GetInDialogue();
-		RE::NiPoint3 GetCameraPos();
-		RE::NiPoint3 GetReferenceFocusPosition(RE::TESObjectREFR* a_ref);
-		float GetDistanceToReference(RE::TESObjectREFR* a_ref);
-		bool GetReferenceFocusCoord(RE::TESObjectREFR* a_ref, float2& a_focusCoord);
-
-		// Target selection with the existing priority: console pick (when
-		// allowed), TDM lock, dialogue speaker. Updates a_currentRef for UI.
+		/** @brief Resolves dialogue, TDM and console targets in priority order. */
 		RE::TESObjectREFR* FindTarget(bool a_allowConsoleSelection, uint& a_currentRef);
 
 		struct TargetFocusResult
@@ -174,9 +129,7 @@ namespace CinematicCamera
 			float distanceM = 10.0f;
 		};
 
-		// Full resolution for the cinematic Target focus mode. When the target
-		// is lost, the last valid input is held; with no history the caller
-		// falls back to its manual distance.
+		/** @brief Resolves target focus, retaining the last valid input when lost. */
 		TargetFocusResult ResolveTarget(bool a_allowConsoleSelection, uint& a_currentRef);
 
 	private:
@@ -192,10 +145,8 @@ namespace CinematicCamera
 
 		FocusResolver focusResolver;
 
-		// Per-frame published state (null to effects while !stateValid).
 		PhysicalCameraState activeState{};
 		bool stateValid = false;
-		uint stateRevision = 0;
 
 		enum class FovState
 		{
@@ -208,23 +159,30 @@ namespace CinematicCamera
 		};
 		FovState fovState = FovState::Inactive;
 
+		/** @brief Loads and validates physical camera settings. */
 		void LoadSettings(json& o_json);
+		/** @brief Saves validated physical camera settings. */
 		void SaveSettings(json& o_json);
+		/** @brief Restores disabled camera defaults. */
 		void RestoreDefaultSettings();
 
-		// Per-frame update. `runnable` is false while Post Processing cannot
-		// run (bypassed, Effects11 owns the tonemap, main/loading menu open).
+		/** @brief Publishes effective camera state and conditionally owns flat FOV. */
 		void Update(bool runnable, float viewportAspect);
 
+		/** @brief Returns active physical parameters or null while suspended. */
 		[[nodiscard]] const PhysicalCameraState* GetState() const { return stateValid ? &activeState : nullptr; }
 
+		/** @brief Returns the localized filmback preset name. */
 		[[nodiscard]] const char* GetFilmbackPresetName() const;
+
+		/** @brief Returns the localized projection ownership status. */
 		[[nodiscard]] const char* GetFovStateText() const;
 
-		// Filmback / Lens / Focus / Exposure parameter page with readouts.
+		/** @brief Draws camera parameters and effective optical readouts. */
 		void DrawSettings(PhysicalLens* physicalLens = nullptr);
 
 	private:
+		void DrawExposureSettings();
 		[[nodiscard]] PhysicalCameraState BuildState(float viewportAspect) const;
 		void ApplyFOV(float viewportAspect);
 		void ValidateSettings();

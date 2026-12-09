@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Utils/BootSnapshot.h"
 /** @brief Adds configurable volumetric lighting with god rays and atmospheric scattering effects. */
 struct VolumetricLighting : Feature
 {
@@ -28,11 +29,27 @@ public:
 
 	Settings settings;
 
+	inline static constexpr Util::Settings::RestartTable<Settings, 2> kRestartFields{ {
+		UTIL_RESTART_FIELD(Settings, ExteriorEnabled, "Volumetric Lighting (Exterior)"),
+		UTIL_RESTART_FIELD(Settings, InteriorEnabled, "Volumetric Lighting (Interior)"),
+	} };
+	Util::Settings::BootSnapshot<Settings> bootSnapshot{ kRestartFields };
+
+	std::span<const Util::Settings::RestartFieldInfo> GetRestartRequiredFields() const override
+	{
+		// VR-only: enabling VL relies on startup-only game setting initialization.
+		return globals::game::isVR ? std::span<const Util::Settings::RestartFieldInfo>{ kRestartFields.data(), kRestartFields.size() } : std::span<const Util::Settings::RestartFieldInfo>{};
+	}
+	const void* GetBootValue(std::string_view jsonKey) const override { return bootSnapshot.RawBoot(jsonKey); }
+	const void* GetSettingsBlob() const override { return &settings; }
+	size_t GetSettingsBlobSize() const override { return sizeof(settings); }
+
 	virtual inline std::string GetName() override { return "Volumetric Lighting"; }
 	virtual std::string GetDisplayName() override { return T("feature.volumetric_lighting.name", "Volumetric Lighting"); }
 	/** @brief Returns the short identifier used for file paths and logging. */
 	virtual inline std::string GetShortName() override { return "VolumetricLighting"; }
 	virtual std::string_view GetCategory() const override { return FeatureCategories::kLighting; }
+	bool IsInMenu() const override { return true; }
 
 	/** @brief Returns a summary description and list of key features for the UI. */
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
@@ -50,8 +67,6 @@ public:
 	virtual void RestoreDefaultSettings() override;
 	/** @brief Draws the ImGui settings panel for volumetric lighting configuration. */
 	virtual void DrawSettings() override;
-	/** @brief Handles post-data-load initialization. */
-	virtual void DataLoaded() override;
 	/** @brief Resolves game engine addresses and patches the raymarch dispatch loop. */
 	virtual void PostPostLoad() override;
 	/** @brief Creates the volumetric lighting constant buffer. */
@@ -59,6 +74,24 @@ public:
 	/** @brief Updates screen dimensions, detects interior/exterior transitions, and configures VL quality. */
 	virtual void EarlyPrepass() override;
 
+	std::map<std::string, Util::GameSetting> hiddenVRSettings{
+		{ "bEnableVolumetricLighting:Display", { "Enable VL Shaders (INI) ",
+												   "Enables volumetric lighting effects by creating shaders. "
+												   "Needed at startup. ",
+												   0x1ed63d8, true, false, true } },
+		{ "bVolumetricLightingEnable:Display", { "Enable VL (INI))", "Enables volumetric lighting. ", 0x3485360, true, false, true } },
+		{ "bVolumetricLightingUpdateWeather:Display", { "Enable Volumetric Lighting (Weather) (INI) ",
+														  "Enables volumetric lighting for weather. "
+														  "Only used during startup and used to set bVLWeatherUpdate.",
+														  0x3485361, true, false, true } },
+		{ "bVLWeatherUpdate", { "Enable VL (Weather)", "Enables volumetric lighting for weather.", 0x3485363, true, false, true } },
+		{ "bVolumetricLightingEnabled_143232EF0", { "Enable VL (Papyrus) ",
+													  "Enables volumetric lighting. "
+													  "This is the Papyrus command. ",
+													  REL::Relocate<uintptr_t>(0x3232ef0, 0, 0x3485362), true, false, true } },
+	};
+
+	virtual bool SupportsVR() override { return true; };
 	virtual bool IsCore() const override { return true; };
 
 	/**
@@ -118,15 +151,24 @@ public:
 	 */
 	void SetGroupCountsVCS(uint32_t& threadGroupCountX, uint32_t& threadGroupCountY) const;
 
-private:
-	struct VolumetricLightingDescriptor
-	{};
+	// hooks
 
-	static const char* FromUnits(int32_t value, int32_t unitScale);
-	static VolumetricLightingDescriptor& GetVLDescriptor();
-	static void SetVLQuality(VolumetricLightingDescriptor& descriptor, std::uint32_t quality);
+	struct CopyResource
+	{
+		static void thunk(ID3D11DeviceContext* a_this, ID3D11Resource* a_renderTarget, ID3D11Resource* a_renderTargetSource);
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	struct RenderDepth
+	{
+		static void thunk();
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+private:
+	static void SetVLQuality(std::uint32_t quality);
+
 	void DrawVolumetricLightingSettings(int32_t& quality, TextureSize& customSize, bool isInterior, bool inLocationType);
-	TextureSize& FetchCurrentSizeInUnits(bool interior);
 	void SetupVL();
 	/** @brief Pushes the settings to the game if they differ from \p previous, so presets and resets apply without a manual toggle. */
 	void ApplyIfChanged(const Settings& previous);
@@ -140,10 +182,6 @@ private:
 		Count
 	};
 
-	const char* QualityNames[static_cast<uint8_t>(Quality::Count)] = { "Low", "Medium", "High", "Custom" };
-
-	TextureSize exteriorSizeInUnits;
-	TextureSize interiorSizeInUnits;
 	TextureSize defaultSizeHigh;
 
 	TextureSize* gVolumetricLightingSizeHigh = nullptr;
@@ -167,7 +205,11 @@ private:
 		int32_t screenY;
 		int32_t screenXMin1;
 		int32_t screenYMin1;
+		int32_t eyeWidth;
+		int32_t horizontalGroupsPerEye;
+		uint32_t pad[2];
 	};
+	STATIC_ASSERT_ALIGNAS_16(VLData);
 	VLData vlData = VLData();
 
 	// Full (non-dynamic) screen size, tracked separately so the cached blur shaders are

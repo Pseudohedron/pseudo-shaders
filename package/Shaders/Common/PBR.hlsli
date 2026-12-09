@@ -13,7 +13,7 @@
 namespace PBR
 {
 #if defined(GLINT)
-	float3 SpecularMicrofacetWithGlint(float noise, float roughness, float3 F0, float NdotL, float NdotV, float NdotH, float VdotH, float3 glintH,
+	float3 SpecularMicrofacetWithGlint(float noise, float roughness, float3 F0, float NdotL, float NdotV, float NdotH, float VdotH, float3x3 tbnTr, float3 H,
 		float logDensity, float microfacetRoughness, float densityRandomization, Glints::GlintCachedVars glintCache,
 		out float3 F)
 	{
@@ -21,7 +21,7 @@ namespace PBR
 		[branch] if (logDensity > 1.1)
 		{
 			float D_max = BRDF::D_GGX(roughness, 1);
-			D = Glints::SampleGlints2023NDF(noise, logDensity, microfacetRoughness, densityRandomization, glintCache, glintH, D, D_max).x;
+			D = Glints::SampleGlints2023NDF(noise, logDensity, microfacetRoughness, densityRandomization, glintCache, mul(tbnTr, H), D, D_max).x;
 		}
 		float G = BRDF::Vis_SmithJointApprox(roughness, NdotV, NdotL);
 		F = BRDF::F_Schlick(F0, VdotH);
@@ -266,6 +266,25 @@ namespace PBR
 #endif
 	}
 
+	void ApplyFoliageScattering(inout DirectLightingOutput lightingOutput, DirectContext context, MaterialProperties material, float3 scatteringThroughput)
+	{
+#if defined(TREE_ANIM)
+		float NdotL = dot(context.worldNormal, context.lightDir);
+		float VdotL = dot(context.viewDir, context.lightDir);
+		float3 detailedLightColor = context.lightColor * context.detailedShadow;
+		[branch] if (SharedData::foliageLightingSettings.EnableFoliageScattering != 0)
+		{
+			// Deliberately do not use material thickness here. Foliage geometry is
+			// commonly flagged as subsurface with a baked thickness of 1, and wind
+			// deformation invalidates any thickness assumption. Use only the current
+			// normal/light/view angles and base color.
+			float foliageTransmission = LightDisk::DiffuseCosine(-NdotL, context.lightDisk) * BRDF::Diffuse_Lambert();
+			foliageTransmission += GetFoliageTransmission(NdotL, VdotL, context.lightDisk);
+			lightingOutput.transmission += material.BaseColor * foliageTransmission * detailedLightColor * scatteringThroughput;
+		}
+#endif
+	}
+
 	void GetDirectLightInput(out DirectLightingOutput lightingOutput, DirectContext context, MaterialProperties material, float3x3 tbnTr, float2 uv)
 	{
 		lightingOutput = (DirectLightingOutput)0;
@@ -274,10 +293,12 @@ namespace PBR
 		if (IsThinSurfaceMaterial(PBRFlags)) {
 			float NdotV = saturate(abs(dot(context.worldNormal, context.viewDir)));
 
+			// Direct diffuse receives BaseColor at the call site.
 			ThinSurface surface = CreateThinSurface(material, NdotV, true, false);
 
-			GetDirectLightInputThinSurface(lightingOutput, context, material, surface, true, 0.0f, mul(tbnTr, context.halfVector));
-
+			const float3 glintLight = LightDisk::SpecularDirection(GetThinSurfaceNormal(context.worldNormal, context.viewDir), context.viewDir, context.lightDir, context.lightDisk);
+			GetDirectLightInputThinSurface(lightingOutput, context, material, surface, true, 0.0f, mul(tbnTr, normalize(context.viewDir + glintLight)));
+			ApplyFoliageScattering(lightingOutput, context, material, (1.0f - surface.specularAlbedo) * Color::LinearToPBRMaterial((1.0f - material.Fuzz.weightedAlbedo).xxx));
 			[branch] if (SharedData::truePBRSettings.EnableMicroShadows != 0)
 			{
 				float microShadow = lerp(1.0f, ApproximateDirectOcculusion(material.AO, dot(context.worldNormal, context.lightDir)), SharedData::truePBRSettings.MicroShadowStrength);
@@ -336,7 +357,7 @@ namespace PBR
 #endif
 			float3 F;  // Fresnel reflectance at current (V,H) angle
 #if defined(GLINT)
-			float3 Fr = SpecularMicrofacetWithGlint(material.Noise, material.Roughness, material.F0, max(specularNdotL, EPSILON_DOT_CLAMP), specularNdotV, diskNdotH, diskVdotH, mul(tbnTr, specularH),
+			float3 Fr = SpecularMicrofacetWithGlint(material.Noise, material.Roughness, material.F0, max(specularNdotL, EPSILON_DOT_CLAMP), specularNdotV, diskNdotH, diskVdotH, tbnTr, specularH,
 				material.GlintLogMicrofacetDensity, material.GlintMicrofacetRoughness, material.GlintDensityRandomization, material.GlintCache, F);
 #else
 			float3 Fr = SpecularMicrofacet(material.Roughness, material.F0, max(specularNdotL, EPSILON_DOT_CLAMP), specularNdotV, diskNdotH, diskVdotH, F);
@@ -351,6 +372,9 @@ namespace PBR
 			lightingOutput.diffuse += detailedLightColor * max(LightDisk::DiffuseCosine(NdotL, context.lightDisk), EPSILON_DOT_CLAMP) * BRDF::Diffuse_Lambert() * kD;
 			lightingOutput.specular += Fr * material.DirectSpecularEnergyCompensation * detailedLightColor * specularNdotL;
 
+#if !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
+			ApplyFoliageScattering(lightingOutput, context, material, kD);
+#endif
 #if defined(TRUE_PBR) && !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
 #	if !defined(TREE_ANIM)
 			[branch] if ((PBRFlags & Flags::Subsurface) != 0)
@@ -428,6 +452,16 @@ namespace PBR
 		}
 	}
 
+	void ApplyFoliageAmbientBoost(inout IndirectLobeWeights lobeWeights, MaterialProperties material)
+	{
+#if defined(TREE_ANIM)
+		// This is intentionally additive and AO-independent: it restores a small
+		// amount of indirect ambient response for foliage after the AO adjustment.
+		[branch] if (SharedData::foliageLightingSettings.EnableFoliageAmbientBoost != 0)
+			lobeWeights.diffuse += material.BaseColor * SharedData::foliageLightingSettings.FoliageAmbientAmount;
+#endif
+	}
+
 	void GetIndirectLobeWeights(out IndirectLobeWeights lobeWeights, IndirectContext context, MaterialProperties material)
 	{
 		lobeWeights = (IndirectLobeWeights)0;
@@ -438,7 +472,7 @@ namespace PBR
 			ThinSurface surface = CreateThinSurface(material, NdotV, true);
 
 			GetIndirectLobeWeightsThinSurface(lobeWeights, context, material, surface);
-
+			ApplyFoliageAmbientBoost(lobeWeights, material);
 			return;
 		}
 #endif
@@ -503,6 +537,7 @@ namespace PBR
 
 		// Apply ambient occlusion with multi-bounce approximation
 		lobeWeights.diffuse *= MultiBounceAO(material.BaseColor, material.AO);
+		ApplyFoliageAmbientBoost(lobeWeights, material);
 		float alpha = material.Roughness * material.Roughness;
 		lobeWeights.specular *= SpecularOcclusion(NdotV, alpha, material.AO);
 

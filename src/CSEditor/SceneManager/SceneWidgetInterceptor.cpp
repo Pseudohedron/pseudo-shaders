@@ -6,12 +6,18 @@
 #include <cstring>
 #include <span>
 #include <string>
+#include <vector>
 
 #include <detours/detours.h>
 #include <imgui.h>
+#include <imgui_internal.h>
 
+#include "CustomSceneControls.h"
+#include "Feature.h"
+#include "I18n/I18n.h"
 #include "SceneSettingsCatalog.generated.h"
 #include "SceneWidgetBinding.h"
+#include "Utils/UI.h"
 #include "Utils/UIAnim.h"
 
 namespace
@@ -23,7 +29,6 @@ namespace
 
 	bool armed = false;
 	Context armedContext;
-	Proxy armedProxy;
 
 	// DetourAttach repoints each at a trampoline into the real ImGui function.
 	auto* RealSliderFloat = &ImGui::SliderFloat;
@@ -52,10 +57,19 @@ namespace
 	auto* RealComboZeroSeparated = static_cast<bool (*)(const char*, int*, const char*, int)>(
 		&ImGui::Combo);
 	auto* RealRadioButton = static_cast<bool (*)(const char*, int*, int)>(&ImGui::RadioButton);
+	auto* RealRadioButtonActive = static_cast<bool (*)(const char*, bool)>(&ImGui::RadioButton);
 
 	// ImGui delegates between entry points we also detour (SliderFloat -> SliderScalar,
-	// ColorEdit3 -> ColorEdit4), and the gutter toggle is itself a Checkbox: only the outermost binds.
+	// ColorEdit3 -> ColorEdit4): only the outermost binds.
 	bool insideInterceptedCall = false;
+	std::size_t scopeDepth = 0;
+	std::vector<Feature*> pendingCaptures;
+
+	void QueueExternalCapture(Feature* feature)
+	{
+		if (feature && std::ranges::find(pendingCaptures, feature) == pendingCaptures.end())
+			pendingCaptures.push_back(feature);
+	}
 
 	/** @brief RAII scope that sets insideInterceptedCall. */
 	struct InterceptedCall
@@ -81,7 +95,7 @@ namespace
 	bool CanAcceptPaletteDrop(const SceneWidgetBinding::Guard& a_guard)
 	{
 		const auto state = a_guard.GetState();
-		return state != SceneWidgetBinding::State::Unbound &&
+		return !a_guard.IsReadOnly() && state != SceneWidgetBinding::State::Unbound &&
 		       state != SceneWidgetBinding::State::Unavailable;
 	}
 
@@ -323,11 +337,23 @@ namespace
 	{
 		if (!ShouldIntercept())
 			return RealRadioButton(label, v, buttonValue);
-		// A radio group is several calls against one address; only the first owns the gutter.
 		InterceptedCall interceptedCall;
-		SceneWidgetBinding::Guard guard(label, SceneWidgetBinding::Value::Int(v),
-			SceneWidgetBinding::GutterPolicy::GroupMember);
+		SceneWidgetBinding::Guard guard(label, SceneWidgetBinding::Value::Int(v));
 		return guard.Finish(RealRadioButton(label, guard.Int(), buttonValue));
+	}
+
+	bool DetouredRadioButtonActive(const char* label, bool active)
+	{
+		if (!ShouldIntercept() || !IsArmed() || IsUiOnlyControl(label, "RadioButton"))
+			return RealRadioButtonActive(label, active);
+		InterceptedCall interceptedCall;
+		ImGui::BeginDisabled();
+		RealRadioButtonActive(label, active);
+		ImGui::EndDisabled();
+		Util::AddTooltip(T("cs_editor.scene_override_setting_unknown",
+							 "Couldn't identify this setting, so it can't be overridden for this place."),
+			Util::kTooltipWhenDisabled);
+		return false;
 	}
 }
 
@@ -367,6 +393,7 @@ namespace
 			{ "Combo", reinterpret_cast<PVOID*>(&RealComboArray), reinterpret_cast<PVOID>(&DetouredComboArray) },
 			{ "Combo", reinterpret_cast<PVOID*>(&RealComboZeroSeparated), reinterpret_cast<PVOID>(&DetouredComboZeroSeparated) },
 			{ "RadioButton", reinterpret_cast<PVOID*>(&RealRadioButton), reinterpret_cast<PVOID>(&DetouredRadioButton) },
+			{ "RadioButton", reinterpret_cast<PVOID*>(&RealRadioButtonActive), reinterpret_cast<PVOID>(&DetouredRadioButtonActive) },
 		};
 		return table;
 	}
@@ -424,6 +451,7 @@ bool SceneWidgetInterceptor::Install()
 	}
 
 	installed = true;
+	SettingsControl::SetCallbacks({ &IsArmed, &InterceptInt, &CustomSceneControls::DrawPathSceneControls, &CustomSceneControls::RecordBaselineEdit, &InterceptString });
 	logger::info("SceneWidgetInterceptor: installed {} entry points", GetDetourTable().size());
 	return true;
 }
@@ -441,26 +469,77 @@ std::string_view SceneWidgetInterceptor::GetInstallError()
 SceneWidgetInterceptor::Scope::Scope(const Context& context) :
 	previous(armedContext), previousArmed(armed)
 {
+	++scopeDepth;
 	armedContext = context;
 	armed = installed && context.feature != nullptr;
 }
 
 SceneWidgetInterceptor::Scope::~Scope()
 {
+	try {
+		if (armed && armedContext.baseline && armedContext.feature && InputMayEditSettings())
+			QueueExternalCapture(armedContext.feature);
+	} catch (const std::exception& error) {
+		logger::error("Could not queue external settings edits: {}", error.what());
+	}
 	armedContext = previous;
 	armed = previousArmed;
+	assert(scopeDepth > 0);
+	if (--scopeDepth != 0)
+		return;
+	auto captures = std::move(pendingCaptures);
+	pendingCaptures.clear();
+	for (auto* feature : captures) {
+		try {
+			SceneSettingsManager::GetSingleton()->CaptureExternalFeatureChanges(feature);
+		} catch (const std::exception& error) {
+			logger::error("Could not capture external settings edits: {}", error.what());
+		}
+	}
 }
 
-SceneWidgetInterceptor::ProxyScope::ProxyScope(const void* a_member, float a_displayScale) :
-	previous(armedProxy)
+bool SceneWidgetInterceptor::InputMayEditSettings()
 {
-	assert(a_displayScale != 0.0f && "a proxied control cannot collapse its member to one value");
-	armedProxy = { a_member, a_displayScale };
+	const auto& io = ImGui::GetIO();
+	const auto& context = *ImGui::GetCurrentContext();
+	if (io.WantTextInput || context.ActiveId != 0 || context.ActiveIdPreviousFrame != 0 ||
+		context.NavActivateId != 0 || context.NavActivateDownId != 0 || context.NavNextActivateId != 0 ||
+		ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false) ||
+		ImGui::IsKeyPressed(ImGuiKey_Space, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false))
+		return true;
+	for (int button = 0; button < ImGuiMouseButton_COUNT; ++button)
+		if (io.MouseDown[button] || ImGui::IsMouseReleased(button))
+			return true;
+	return false;
 }
 
-SceneWidgetInterceptor::ProxyScope::~ProxyScope()
+void SceneWidgetInterceptor::RequestExternalCapture()
 {
-	armedProxy = previous;
+	if (armed && armedContext.baseline)
+		QueueExternalCapture(armedContext.feature);
+}
+
+bool SceneWidgetInterceptor::IsUiOnlyControl(const char* label, std::string_view kind)
+{
+	if (!armed || !armedContext.feature || !label)
+		return false;
+	const auto feature = armedContext.feature->GetShortName();
+	const auto controls = SceneSettingsCatalog::GetUiControls();
+	const auto identity = std::pair{ std::string_view{ feature }, kind };
+	auto control = std::ranges::lower_bound(controls, identity, {}, [](const auto& item) {
+		return std::pair{ item.featureShortName, item.kind };
+	});
+	std::size_t matches = 0;
+	bool uiOnly = false;
+	for (; control != controls.end() && control->featureShortName == feature && control->kind == kind; ++control) {
+		const std::string_view translated = control->labelKey.empty() ? control->label :
+		                                                                I18n::GetSingleton()->Get(control->labelKey, control->label.data());
+		if (translated == label) {
+			++matches;
+			uiOnly = control->uiOnly;
+		}
+	}
+	return matches == 1 && uiOnly;
 }
 
 bool SceneWidgetInterceptor::InterceptInt(const char* a_label, int& a_value, const std::function<bool(int&)>& a_draw)
@@ -492,9 +571,22 @@ const SceneWidgetInterceptor::Context* SceneWidgetInterceptor::GetArmedContext()
 	return armed ? &armedContext : nullptr;
 }
 
+bool SceneWidgetInterceptor::InterceptString(const char* label, std::string& value, const SettingsControl::StringDrawer& draw)
+{
+	if (!ShouldIntercept())
+		return draw(value);
+	InterceptedCall interceptedCall;
+	SceneWidgetBinding::Guard guard(label, SceneWidgetBinding::Value::String(&value));
+	ImGui::BeginGroup();
+	const bool changed = draw(*static_cast<std::string*>(guard.Raw()));
+	ImGui::EndGroup();
+	const bool committed = guard.Finish(changed);
+	return !IsArmed() && committed;
+}
+
 const SceneWidgetInterceptor::Proxy* SceneWidgetInterceptor::GetArmedProxy()
 {
-	return armedProxy.member ? &armedProxy : nullptr;
+	return SettingsControl::GetProxy();
 }
 
 bool SceneWidgetInterceptor::IsArmed()

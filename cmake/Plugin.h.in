@@ -17,16 +17,9 @@ namespace Plugin
 
 	inline constexpr auto NAME = "@PROJECT_NAME@"sv;
 
-	/// Full git describe string, e.g. "v1.4.11", "v1.4.11-3-gabcdef1", "v1.4.11-3-gabcdef1-dirty".
-	/// Matches "v{VERSION}" exactly on a clean tagged release build.
-	inline constexpr auto BUILD_DESCRIBE = "@GIT_DESCRIBE@"sv;
+	/// Public brand shown in UI, messages and logs; never use it for file or plugin identity.
+	inline constexpr auto DISPLAY_NAME = "@PLUGIN_DISPLAY_NAME@"sv;
 
-	/// Build branch, "*" for local (non-CI) builds; empty when detached.
-	inline constexpr auto BUILD_BRANCH = "@GIT_BRANCH@"sv;
-
-	/// Short commit hash of the build; empty when git was unavailable.
-	inline constexpr auto BUILD_HASH = "@GIT_HASH@"sv;
-
-	/// True when the working tree had uncommitted changes to tracked files at configure time.
-	inline constexpr bool BUILD_DIRTY = @GIT_DIRTY@;
+	/// Log file base name; differs from NAME, which must stay the SKSE plugin identity.
+	inline constexpr auto LOG_NAME = "@PLUGIN_LOG_NAME@"sv;
 }

@@ -10,10 +10,7 @@
                 "fmt",
                 "directxtk",
                 "rapidcsv",
-                {
-                    "name": "spdlog",
-                    "features": ["wchar"]
-                }
+                { "name": "spdlog", "default-features": false, "features": ["wchar"] }
             ]
         },
         "devbench-bridge": {
@@ -31,6 +28,7 @@
         "effects11",
         "eastl",
         "efsw",
+        "exprtk",
         {
             "name": "imgui",
             "features": ["dx11-binding", "win32-binding", "docking-experimental"]
@@ -46,13 +44,13 @@
         "pystring",
         "renderdoc",
         "stb",
+        "xxhash",
         {
             "name": "tracy",
             "features": ["on-demand"]
         },
         "unordered-dense",
-        "xbyak",
-        "xxhash"
+        "xbyak"
     ],
     "overrides": [
         {
@@ -88,6 +86,11 @@
         {
             "name": "eastl",
             "version": "3.27.1"
+        },
+        {
+            "name": "fmt",
+            "version": "12.2.0",
+            "port-version": 1
         },
         {
             "name": "imgui",

@@ -3,6 +3,7 @@
 #include "SaveManager.h"
 #include "SceneSettingsInternal.h"
 #include "Utils/FileSystem.h"
+#include "Utils/SettingsPatch.h"
 
 #include <cmath>
 #include <filesystem>
@@ -128,18 +129,28 @@ void SceneSettingsManager::SaveAllUserSettings()
 	SaveManager::SaveEditor(SaveManager::Trigger::Auto);
 }
 
-json SceneSettingsManager::BuildUserSettingsDocument(bool weatherLoaded, bool locationLoaded)
+json SceneSettingsManager::BuildUserSettingsDocument(bool weatherLoaded, bool locationLoaded, const UserSettingsSnapshot* snapshot)
 {
 	json data = preservedUserSettingsRoot;
+	const auto& transitionValues = snapshot ? snapshot->userTransitionControls : userTransitionControls;
+	const auto& weatherConfigs = snapshot ? snapshot->weatherSceneConfigs : weatherSceneConfigs;
+	const auto& locationConfigs = snapshot ? snapshot->locationSceneConfigs : locationSceneConfigs;
+	const auto entryList = [&](SceneType type) -> const std::vector<SettingEntry>& {
+		if (!snapshot)
+			return GetEntries(type);
+		const auto found = snapshot->entries.find(type);
+		static const std::vector<SettingEntry> empty;
+		return found == snapshot->entries.end() ? empty : found->second;
+	};
 	for (size_t index = 0; index < kTransitionControlCount; ++index)
 		if (IsRootTransitionControl(index))
-			WriteOptionalValue(data, kTransitionControlSpecs[index].key, userTransitionControls[index]);
+			WriteOptionalValue(data, kTransitionControlSpecs[index].key, transitionValues[index]);
 	if (ShouldSerializeUserSection(data, "interiorOnly", false, interiorUserSettingsModified)) {
-		data["interiorOnly"] = UserEntriesToArray(GetEntries(SceneType::InteriorOnly));
+		data["interiorOnly"] = UserEntriesToArray(entryList(SceneType::InteriorOnly));
 		AppendRawEntries(data["interiorOnly"], unresolvedUserEntries[SceneType::InteriorOnly]);
 	}
 	if (ShouldSerializeUserSection(data, "timeOfDay", false, timeOfDayUserSettingsModified)) {
-		data["timeOfDay"] = UserEntriesToArray(GetEntries(SceneType::TimeOfDay), true);
+		data["timeOfDay"] = UserEntriesToArray(entryList(SceneType::TimeOfDay), true);
 		AppendRawEntries(data["timeOfDay"], unresolvedUserEntries[SceneType::TimeOfDay]);
 	}
 
@@ -148,7 +159,7 @@ json SceneSettingsManager::BuildUserSettingsDocument(bool weatherLoaded, bool lo
 		json weatherObj = unresolvedWeatherUserSettings.is_object() ?
 		                      unresolvedWeatherUserSettings :
 		                      json::object();
-		for (const auto& [weatherId, config] : weatherSceneConfigs) {
+		for (const auto& [weatherId, config] : weatherConfigs) {
 			if (weatherId == 0)
 				continue;
 			const auto spid = Util::FormIdToSpid(weatherId);
@@ -180,8 +191,8 @@ json SceneSettingsManager::BuildUserSettingsDocument(bool weatherLoaded, bool lo
 		                       unresolvedLocationUserSettings :
 		                       json::object();
 		if (locationTransitionModified)
-			WriteOptionalValue(locationObj, kLocationTransitionSecondsKey, GetUserTransitionControl(TransitionControl::LocationSeconds));
-		for (const auto& [_, config] : locationSceneConfigs) {
+			WriteOptionalValue(locationObj, kLocationTransitionSecondsKey, transitionValues[static_cast<size_t>(TransitionControl::LocationSeconds)]);
+		for (const auto& [_, config] : locationConfigs) {
 			auto userEntries = UserEntriesToArray(config.entries);
 			// A target the user took on is worth remembering even before it has a single setting.
 			if (userEntries.empty() && !config.userAuthored)
@@ -206,7 +217,7 @@ json SceneSettingsManager::BuildUserSettingsDocument(bool weatherLoaded, bool lo
 	return data;
 }
 
-void SceneSettingsManager::WriteUserSettings()
+bool SceneSettingsManager::WriteUserSettings(bool savePresetPauses)
 {
 	if (!userSettingsDocumentLoaded)
 		LoadAllUserSettings();
@@ -217,16 +228,80 @@ void SceneSettingsManager::WriteUserSettings()
 			logger::error("[SceneSettings] Refusing to overwrite SceneManager.json because its existing document is invalid");
 		deferredSceneChangesPending = ++deferredSaveFailures < kMaxDeferredSaveRetries;
 		deferredSceneChangesDeadline = std::chrono::steady_clock::now() + kDeferredSaveRetryDelay;
-		return;
+		return false;
 	}
 
 	auto path = GetUserSettingsFilePath();
-	json data = BuildUserSettingsDocument(weatherLoaded, locationLoaded);
+	json data = [&] {
+		if (!contextEdit || !contextEdit->entries.IsActive() || contextEdit->saving)
+			return BuildUserSettingsDocument(weatherLoaded, locationLoaded);
+		auto& edit = *contextEdit;
+		auto* target = GetContextEntriesMut(edit.context);
+		if (!target)
+			return BuildUserSettingsDocument(weatherLoaded, locationLoaded);
+		auto preview = edit.entries.SavedView(*target, [&](const SettingEntry& entry) {
+			return entry.source == EntrySource::User && entry.featureShortName == edit.feature && entry.period == edit.context.period;
+		});
+		const auto mode = GetContextUserMode(edit.context);
+		const bool locationAuthored = edit.context.type == SceneContextType::Location &&
+		                              IsLocationTargetAuthored(edit.context.locationType, edit.context.locationFormKey);
+		target->swap(preview);
+		RestoreContextUserMode(edit.context, edit.savedMode);
+		if (edit.context.type == SceneContextType::Location)
+			GetLocationConfigMut(edit.context.locationType, edit.context.locationFormKey).userAuthored = edit.savedLocationAuthored;
+		const SKSE::stl::scope_exit restorePreview([&]() noexcept {
+			target->swap(preview);
+			RestoreContextUserMode(edit.context, mode);
+			if (edit.context.type == SceneContextType::Location)
+				GetLocationConfigMut(edit.context.locationType, edit.context.locationFormKey).userAuthored = locationAuthored;
+		});
+		auto document = BuildUserSettingsDocument(weatherLoaded, locationLoaded);
+		json::json_pointer pointer;
+		switch (edit.context.type) {
+		case SceneContextType::Interior:
+			pointer /= "interiorOnly";
+			break;
+		case SceneContextType::TimeOfDay:
+			pointer /= "timeOfDay";
+			break;
+		case SceneContextType::Weather:
+			pointer /= "weather";
+			pointer /= Util::FormIdToSpid(edit.context.weatherId);
+			break;
+		case SceneContextType::Location:
+			pointer /= "location";
+			pointer /= GetLocationSectionName(edit.context.locationType);
+			pointer /= edit.context.locationFormKey;
+			break;
+		}
+		if (document.contains(pointer) && document.at(pointer).empty()) {
+			if (!edit.savedDocument.contains(pointer)) {
+				Util::Settings::EraseSettingPath(document, pointer);
+				for (auto parent = pointer.parent_pointer(); !parent.empty(); parent = parent.parent_pointer())
+					if (!document.contains(parent) && edit.savedDocument.contains(parent) && edit.savedDocument.at(parent).empty())
+						document[parent] = edit.savedDocument.at(parent);
+			} else if (!edit.savedDocument.at(pointer).is_structured()) {
+				document[pointer] = edit.savedDocument.at(pointer);
+			}
+		}
+		return document;
+	}();
+	std::optional<ScenePresetPauses::State> toolbarPauses;
+	const auto* pausesToWrite = savePresetPauses ? &presetPauses : nullptr;
+	if (contextEdit && contextEdit->saving && !contextEdit->presetPauseChanges.empty()) {
+		toolbarPauses = savedPresetPauses;
+		ScenePresetPauses::Apply(*toolbarPauses, contextEdit->presetPauseChanges);
+		pausesToWrite = &*toolbarPauses;
+	}
+	if (pausesToWrite)
+		ScenePresetPauses::Write(data, *pausesToWrite);
 	// Unchanged since the last write (or load): nothing to put on disk.
 	const bool unchanged = data == preservedUserSettingsRoot;
 	const bool saved = unchanged || Util::FileHelpers::WriteJsonAtomically(path, data, kOverwriteJsonIndent, "SceneManager.json");
 	if (saved) {
 		preservedUserSettingsRoot = data;
+		if (pausesToWrite)
+			savedPresetPauses = *pausesToWrite;
 		if (locationLoaded && locationTransitionModified) {
 			if (!unresolvedLocationUserSettings.is_object())
 				unresolvedLocationUserSettings = json::object();
@@ -243,17 +318,42 @@ void SceneSettingsManager::WriteUserSettings()
 		if (!unchanged)
 			logger::info("[SceneSettings] Saved SceneManager.json");
 		deferredSceneChangesPending = false;
-		return;
+		return true;
 	}
 
 	if (++deferredSaveFailures >= kMaxDeferredSaveRetries) {
 		logger::error("[SceneSettings] Giving up on SceneManager.json after {} attempts; changes stay in memory",
 			deferredSaveFailures);
 		deferredSceneChangesPending = false;
-		return;
+		return false;
 	}
 	deferredSceneChangesPending = true;
 	deferredSceneChangesDeadline = std::chrono::steady_clock::now() + kDeferredSaveRetryDelay;
+	return false;
+}
+
+/** @brief Finds a copied context's entries without changing the manager's live preview. */
+static std::vector<SceneSettingsManager::SettingEntry>* FindSnapshotEntries(
+	SceneSettingsManager::UserSettingsSnapshot& snapshot, const SceneSettingsManager::SceneContextId& context)
+{
+	using Manager = SceneSettingsManager;
+	switch (context.type) {
+	case Manager::SceneContextType::Interior:
+		return &snapshot.entries[Manager::SceneType::InteriorOnly];
+	case Manager::SceneContextType::TimeOfDay:
+		return &snapshot.entries[Manager::SceneType::TimeOfDay];
+	case Manager::SceneContextType::Weather:
+		if (const auto found = snapshot.weatherSceneConfigs.find(context.weatherId); found != snapshot.weatherSceneConfigs.end())
+			return &found->second.entries;
+		break;
+	case Manager::SceneContextType::Location:
+		for (auto& [_, config] : snapshot.locationSceneConfigs)
+			if (config.type == context.locationType &&
+				NormalizeLocationFormKey(config.formKey) == NormalizeLocationFormKey(context.locationFormKey))
+				return &config.entries;
+		break;
+	}
+	return nullptr;
 }
 
 SceneSettingsManager::UserSettingsSnapshot SceneSettingsManager::CaptureUserSettings()
@@ -262,13 +362,39 @@ SceneSettingsManager::UserSettingsSnapshot SceneSettingsManager::CaptureUserSett
 		LoadAllUserSettings();
 	const bool weatherLoaded = TryEnsureWeatherDataLoaded();
 	const bool locationLoaded = TryEnsureLocationDataLoaded();
-	return {
+	UserSettingsSnapshot snapshot{
 		.entries = entries,
 		.weatherSceneConfigs = weatherSceneConfigs,
 		.locationSceneConfigs = locationSceneConfigs,
 		.userTransitionControls = userTransitionControls,
-		.document = BuildUserSettingsDocument(weatherLoaded, locationLoaded),
+		.presetPauses = presetPauses,
 	};
+	if (contextEdit) {
+		ScenePresetPauses::Apply(snapshot.presetPauses, contextEdit->presetPauseChanges);
+		snapshot.presetPauseOwner.emplace(contextEdit->context, contextEdit->feature);
+	}
+	if (contextEdit && !contextEdit->entries.IsActive()) {
+		const auto& edit = *contextEdit;
+		if (auto* target = FindSnapshotEntries(snapshot, edit.context))
+			*target = edit.entries.WorkingView(*target, [&](const SettingEntry& entry) {
+				return entry.source == EntrySource::User && entry.featureShortName == edit.feature && entry.period == edit.context.period;
+			});
+		if (edit.context.type == SceneContextType::Weather) {
+			auto& config = snapshot.weatherSceneConfigs.at(edit.context.weatherId);
+			config.userTimeOfDayEnabled = edit.workingMode;
+			config.RefreshTimeOfDayMode();
+		} else if (edit.context.type == SceneContextType::Location) {
+			if (auto found = snapshot.locationSceneConfigs.find(GetLocationConfigKey(edit.context.locationType, edit.context.locationFormKey));
+				found != snapshot.locationSceneConfigs.end()) {
+				found->second.userTimeOfDayEnabled = edit.workingMode;
+				found->second.userAuthored = edit.workingLocationAuthored;
+				found->second.RefreshTimeOfDayMode();
+			}
+		}
+	}
+	snapshot.document = BuildUserSettingsDocument(weatherLoaded, locationLoaded, &snapshot);
+	snapshot.document.erase(ScenePresetPauses::kDocumentKey);
+	return snapshot;
 }
 
 void SceneSettingsManager::RestoreUserSettings(const UserSettingsSnapshot& snapshot)
@@ -278,6 +404,38 @@ void SceneSettingsManager::RestoreUserSettings(const UserSettingsSnapshot& snaps
 	locationSceneConfigs = snapshot.locationSceneConfigs;
 	userTransitionControls = snapshot.userTransitionControls;
 	RefreshTransitionControls();
+	if (contextEdit && snapshot.presetPauseOwner && snapshot.presetPauseOwner->first == contextEdit->context &&
+		snapshot.presetPauseOwner->second == contextEdit->feature) {
+		auto& changes = contextEdit->presetPauseChanges;
+		changes.clear();
+		for (const auto& key : presetPauses)
+			if (std::get<1>(key) == contextEdit->feature && !snapshot.presetPauses.contains(key))
+				changes.emplace(key, false);
+		for (const auto& key : snapshot.presetPauses)
+			if (std::get<1>(key) == contextEdit->feature && !presetPauses.contains(key))
+				changes.emplace(key, true);
+	} else {
+		presetPauses = snapshot.presetPauses;
+	}
+	if (contextEdit) {
+		auto& edit = *contextEdit;
+		if (auto* target = GetContextEntriesMut(edit.context)) {
+			edit.workingMode = GetContextUserMode(edit.context);
+			if (edit.context.type == SceneContextType::Location)
+				edit.workingLocationAuthored = IsLocationTargetAuthored(edit.context.locationType, edit.context.locationFormKey);
+			edit.entries.RestoreWorking(*target, [&](const SettingEntry& entry) {
+				return entry.source == EntrySource::User && entry.featureShortName == edit.feature && entry.period == edit.context.period;
+			});
+			if (!edit.entries.IsActive()) {
+				RestoreContextUserMode(edit.context, edit.savedMode);
+				if (edit.context.type == SceneContextType::Location)
+					GetLocationConfigMut(edit.context.locationType, edit.context.locationFormKey).userAuthored = edit.savedLocationAuthored;
+			}
+		} else {
+			DiscardContextEdit();
+		}
+	}
+	ApplyPresetPauses();
 	// Every section may differ from the document now, so each is written over rather than kept.
 	interiorUserSettingsModified = true;
 	timeOfDayUserSettingsModified = true;
@@ -416,6 +574,8 @@ void SceneSettingsManager::LoadAllUserSettings()
 {
 	auto path = GetUserSettingsFilePath();
 	logger::info("[SceneSettings] Loading user settings from: {}", Util::PathHelpers::ToUtf8(path));
+	savedPresetPauses.clear();
+	presetPauses.clear();
 	for (auto type : { SceneType::InteriorOnly, SceneType::TimeOfDay })
 		EraseUserEntries(entries[type]);
 	unresolvedUserEntries[SceneType::InteriorOnly].clear();
@@ -449,6 +609,8 @@ void SceneSettingsManager::LoadAllUserSettings()
 			return;
 		}
 		const json& data = *document;
+		savedPresetPauses = ScenePresetPauses::Read(data);
+		presetPauses = savedPresetPauses;
 		FeatureSettingsCache featureSettingsCache;
 
 		for (size_t index = 0; index < kTransitionControlCount; ++index)

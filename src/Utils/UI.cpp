@@ -1,12 +1,15 @@
 #include "UI.h"
 
-#include "../CSEditor/EditorWindow.h"
 #include "../I18n/I18n.h"
+#include "CSEditor/SceneManager/SceneWidgetBinding.h"
 #include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
 #include "D3D.h"
+#include "Feature.h"
 #include "FileSystem.h"
+#include "Form.h"
 #include "Format.h"
 #include "IconsTabler.h"
+#include "MathUtils.h"
 #include "Menu.h"
 #include "Menu/FeatureListRenderer.h"
 #include "Menu/Fonts.h"
@@ -15,8 +18,12 @@
 #include "Menu/MenuIcons.h"
 #include "Menu/ThemeManager.h"
 #include "PerfUtils.h"
+#include "SceneSettingsManager.h"
+#include "SceneSettingsUIHooks.h"
 #include "ShaderCache.h"
 #include "State.h"
+#include "TabLabel.h"
+#include "Utils/SettingsControl.h"
 #include "Utils/UIAnim.h"
 #include "Utils/UISurface.h"
 
@@ -30,12 +37,15 @@
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <imgui_stdlib.h>
+#include <unordered_set>
 #include <wrl/client.h>
 
 #include "../Feature.h"
+#include "../Features/VR.h"
 #include "../Globals.h"
 #include "../Menu.h"
 #include "FileSystem.h"
+#include "VRUtils.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <algorithm>
@@ -45,6 +55,8 @@
 #include <format>
 #include <functional>
 #include <iomanip>
+#include <iterator>
+#include <limits>
 #include <mutex>
 #include <numbers>
 #include <sstream>
@@ -56,6 +68,25 @@
 
 namespace Util
 {
+	void DrawEmbeddedFeatureSettings(Feature& feature)
+	{
+		if (!feature.loaded)
+			return;
+
+		ImGui::PushID(feature.GetShortName().c_str());
+		const SKSE::stl::scope_exit restoreID([]() noexcept { ImGui::PopID(); });
+		SceneSettingsUIHooks::FeatureDrawGuard featureDrawGuard(&feature, false);
+		feature.DrawSettings();
+	}
+
+	void DrawSelectionButtons(std::span<uint8_t> selected, const char* selectAll, const char* selectNone)
+	{
+		if (ImGui::SmallButton(selectAll))
+			std::ranges::fill(selected, uint8_t{ 1 });
+		ImGui::SameLine();
+		if (ImGui::SmallButton(selectNone))
+			std::ranges::fill(selected, uint8_t{ 0 });
+	}
 	using C = ThemeManager::Constants;
 
 	static ImVec2 g_screenScaleRatio = { 1.0f, 1.0f };
@@ -63,6 +94,25 @@ namespace Util
 
 	static int g_lastWindowWidth = 0;
 	static int g_lastWindowHeight = 0;
+	static thread_local const void* g_activeControlStorageAddress = nullptr;
+
+	class ActiveControlStorageGuard
+	{
+	public:
+		explicit ActiveControlStorageGuard(const void* address) :
+			previousAddress(g_activeControlStorageAddress)
+		{
+			g_activeControlStorageAddress = address;
+		}
+
+		~ActiveControlStorageGuard()
+		{
+			g_activeControlStorageAddress = previousAddress;
+		}
+
+	private:
+		const void* previousAddress;
+	};
 
 	// Matches the Win32 backend, which marks a stick key down only past 0.10 but still queues the analog value below it.
 	static constexpr float kGamepadStickPressThreshold = 0.10f;
@@ -141,16 +191,149 @@ namespace Util
 		}
 	}
 
+	bool CloseButton(const char* id, float size)
+	{
+		const bool pressed = ImGui::InvisibleButton(id, ImVec2(size, size));
+		const auto minimum = ImGui::GetItemRectMin();
+		const auto maximum = ImGui::GetItemRectMax();
+		const bool held = ImGui::IsItemActive() || pressed;
+		const bool hovered = ImGui::IsItemHovered();
+		const auto color = ImGui::GetColorU32(
+			held ? ImGuiCol_ButtonActive : hovered ? ImGuiCol_ButtonHovered :
+													 ImGuiCol_Button);
+		ImGui::RenderFrame(minimum, maximum, color, true, ImGui::GetStyle().FrameRounding);
+
+		const ImVec2 center(
+			(minimum.x + maximum.x) * 0.5f,
+			(minimum.y + maximum.y) * 0.5f);
+		const float scale = GetUIScale();
+		const float halfExtent = std::max(ThemeManager::Constants::DIALOG_CLOSE_MIN_EXTENT * scale, size * 0.2f);
+		const float stroke = std::max(ThemeManager::Constants::DIALOG_CLOSE_MIN_STROKE * scale, size * 0.1f);
+		auto* drawList = ImGui::GetWindowDrawList();
+		const auto glyphColor = ImGui::GetColorU32(ImGuiCol_Text);
+		drawList->AddLine(
+			ImVec2(center.x - halfExtent, center.y - halfExtent),
+			ImVec2(center.x + halfExtent, center.y + halfExtent), glyphColor, stroke);
+		drawList->AddLine(
+			ImVec2(center.x + halfExtent, center.y - halfExtent),
+			ImVec2(center.x - halfExtent, center.y + halfExtent), glyphColor, stroke);
+		return pressed;
+	}
+
+	struct DialogSizeAnimation
+	{
+		ImVec2 size;
+		ImGuiSizeCallback callback = nullptr;
+		void* callbackData = nullptr;
+	};
+
+	static void AnimateDialogSize(ImGuiSizeCallbackData* data)
+	{
+		auto& animation = *static_cast<DialogSizeAnimation*>(data->UserData);
+		if (animation.callback) {
+			data->UserData = animation.callbackData;
+			animation.callback(data);
+			data->UserData = &animation;
+		}
+		const float blend = 1.0f - std::exp(-ThemeManager::Constants::DIALOG_RESIZE_RESPONSE * ImGui::GetIO().DeltaTime);
+		for (int axis = 0; axis < 2; ++axis) {
+			const float difference = data->DesiredSize[axis] - animation.size[axis];
+			const float step = std::min(std::abs(difference), std::ceil(std::abs(difference) * blend));
+			data->DesiredSize[axis] = animation.size[axis] + std::copysign(step, difference);
+		}
+	}
+
+	static void PrepareDialogSizeAnimation(ImGuiWindow* window, ImGuiWindowFlags flags, DialogSizeAnimation& animation)
+	{
+		const auto& context = *GImGui;
+		if (!(flags & ImGuiWindowFlags_AlwaysAutoResize) || !window || window->Hidden ||
+			window->LastFrameActive != context.FrameCount - 1 || window->AutoFitFramesX > 0 || window->AutoFitFramesY > 0)
+			return;
+		animation.size = window->SizeFull;
+		const bool constrained = context.NextWindowData.HasFlags & ImGuiNextWindowDataFlags_HasSizeConstraint;
+		const auto bounds = constrained ? context.NextWindowData.SizeConstraintRect : ImRect(ImVec2(0.0f, 0.0f), ImVec2(FLT_MAX, FLT_MAX));
+		if (constrained) {
+			animation.callback = context.NextWindowData.SizeCallback;
+			animation.callbackData = context.NextWindowData.SizeCallbackUserData;
+		}
+		ImGui::SetNextWindowSizeConstraints(bounds.Min, bounds.Max, AnimateDialogSize, &animation);
+	}
+
+	static ImGuiWindow* GetOpenDialogWindow(const char* id)
+	{
+		const auto& context = *GImGui;
+		if (context.OpenPopupStack.Size > context.BeginPopupStack.Size) {
+			const auto& popup = context.OpenPopupStack[context.BeginPopupStack.Size];
+			if (popup.PopupId == ImGui::GetID(id) && popup.OpenFrameCount < context.FrameCount - 1)
+				return popup.Window;
+		}
+		return nullptr;
+	}
+
+	static bool BeginDialogPopup(const char* id, const char* title, bool* open, bool modal, ImGuiWindowFlags flags)
+	{
+		if (!(GImGui->NextWindowData.HasFlags & ImGuiNextWindowDataFlags_HasSize))
+			ImGui::SetNextWindowSize(ImVec2(ThemeManager::Constants::POPUP_BUTTON_WIDTH * GetUIScale() * 2.0f +
+												ImGui::GetStyle().WindowPadding.x * 2.0f + ImGui::GetStyle().ItemSpacing.x,
+										 0.0f),
+				ImGuiCond_Appearing);
+		DialogSizeAnimation animation;
+		PrepareDialogSizeAnimation(GetOpenDialogWindow(id), flags, animation);
+		const bool visible = [&] {
+			ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::GetStyleColorVec4(ImGuiCol_PopupBg));
+			const SKSE::stl::scope_exit restoreStyle([]() noexcept { ImGui::PopStyleColor(); });
+			flags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings;
+			return modal ? ImGui::BeginPopupModal(id, open, flags) : ImGui::BeginPopup(id, flags);
+		}();
+		if (!visible)
+			return false;
+		const bool closable = !modal || open;
+		const float size = ImGui::GetFrameHeight();
+		const auto start = ImGui::GetCursorScreenPos();
+		const float right = start.x + ImGui::GetContentRegionAvail().x;
+		const float textRight = closable ? right - size - ImGui::GetStyle().ItemSpacing.x : right;
+		{
+			MenuFonts::ImFontGuard titleFont(MenuFonts::GetSectionHeadingFont());
+			const std::string_view label(title);
+			const auto visibleLabel = label.substr(0, label.find("##"));
+			const float titleWidth = ImGui::CalcTextSize(visibleLabel.data(), visibleLabel.data() + visibleLabel.size()).x;
+			const float inkCenter = GetTextInkCenterY(visibleLabel);
+			const ImVec4 clip(start.x, start.y, std::max(start.x, textRight), start.y + size);
+			ImGui::GetWindowDrawList()->AddText(ImGui::GetFont(), ImGui::GetFontSize(),
+				ImVec2(std::max(start.x, start.x + (right - start.x - titleWidth) * 0.5f), start.y + size * 0.5f - inkCenter),
+				ImGui::GetColorU32(ImGuiCol_Text), visibleLabel.data(), visibleLabel.data() + visibleLabel.size(), 0.0f, &clip);
+		}
+		ImGui::Dummy(ImVec2(right - start.x, size));
+		if (closable) {
+			ImGui::SameLine();
+			ImGui::SetCursorScreenPos(ImVec2(right - size, start.y));
+			if (CloseButton("##ClosePopup", size)) {
+				if (open)
+					*open = false;
+				ImGui::CloseCurrentPopup();
+				ImGui::EndPopup();
+				return false;
+			}
+		}
+		return true;
+	}
+
+	Popup::Popup(const char* id, const char* title, ImGuiWindowFlags flags) :
+		isOpen(BeginDialogPopup(id, title, nullptr, false, flags))
+	{}
+
+	Popup::~Popup()
+	{
+		if (isOpen)
+			ImGui::EndPopup();
+	}
+
 	CenteredPopupModal::CenteredPopupModal(const char* name, bool* p_open, ImGuiWindowFlags flags, ImVec2 pos, ImVec2 pivot)
 	{
 		if (pos.x == -FLT_MAX && pos.y == -FLT_MAX)
 			pos = ImGui::GetMainViewport()->GetCenter();
 		ImGui::SetNextWindowPos(pos, ImGuiCond_Always, pivot);
-		// Fix first-frame vertical stretch: AlwaysAutoResize resets width to 0 on the hidden
-		// measurement frame, causing TextWrapped to wrap at 0px and produce an enormous height.
-		// Setting an initial width gives TextWrapped a sensible wrap column on that frame.
-		ImGui::SetNextWindowSize(ImVec2(400.0f * GetUIScale(), 0.0f), ImGuiCond_Appearing);
-		isOpen = BeginPopupModalWithRoundedClose(name, p_open, flags | ImGuiWindowFlags_NoSavedSettings);
+		isOpen = BeginDialogPopup(name, name, p_open, true, flags);
 	}
 
 	CenteredPopupModal::~CenteredPopupModal()
@@ -173,9 +356,18 @@ namespace Util
 
 	bool InteractionEndedThisFrame()
 	{
-		// NewFrame copies ActiveId into ActiveIdPreviousFrame, so a change since then is an item letting go.
 		const auto& context = *ImGui::GetCurrentContext();
-		return context.ActiveIdPreviousFrame != 0 && context.ActiveId != context.ActiveIdPreviousFrame;
+		if (context.ActiveIdPreviousFrame != 0 && context.ActiveId != context.ActiveIdPreviousFrame)
+			return true;
+		// NewFrame can clear ActiveId before copying it; stale deactivation data must not split a new active drag.
+		if (context.ActiveId == 0 && context.DeactivatedItemData.ID != 0 &&
+			context.DeactivatedItemData.ElapseFrame >= context.FrameCount)
+			return true;
+		for (int button = 0; button < ImGuiMouseButton_COUNT; ++button)
+			if (ImGui::IsMouseReleased(button) && (context.ActiveId == 0 ||
+													  (context.ActiveIdSource == ImGuiInputSource_Mouse && context.ActiveIdMouseButton == button)))
+				return true;
+		return false;
 	}
 
 	void StepFade(float& fade, bool visible, float deltaTime)
@@ -208,10 +400,160 @@ namespace Util
 		ImGui::PopStyleColor();
 	}
 
+	enum class SelectableShape
+	{
+		Theme,
+		TableRow
+	};
+
+	static bool DrawSelectable(const char* label, bool selected, ImGuiSelectableFlags flags, const ImVec2& size, SelectableShape shape)
+	{
+		auto* window = ImGui::GetCurrentWindow();
+		if (window->SkipItems)
+			return false;
+		auto* table = ImGui::GetCurrentTable();
+		const bool fullTableRow = shape == SelectableShape::TableRow;
+		const bool spanColumns = (flags & ImGuiSelectableFlags_SpanAllColumns) != 0;
+		const bool tableBackground = table && (spanColumns || fullTableRow);
+		const bool columnsBackground = !table && spanColumns && window->DC.CurrentColumns;
+		const bool splitBackground = !tableBackground && !columnsBackground;
+		ImDrawListSplitter splitter;
+		if (splitBackground) {
+			splitter.Split(window->DrawList, 2);
+			splitter.SetCurrentChannel(window->DrawList, 1);
+		}
+		const SKSE::stl::scope_exit restoreChannels([&] {
+			if (splitBackground)
+				splitter.Merge(window->DrawList);
+		});
+		const bool disabledByFlag = (flags & ImGuiSelectableFlags_Disabled) && !(GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled);
+		if (disabledByFlag)
+			ImGui::BeginDisabled();
+		const SKSE::stl::scope_exit restoreDisabled([&] {
+			if (disabledByFlag)
+				ImGui::EndDisabled();
+		});
+		bool pressed;
+		{
+			const ImVec4 transparent(0.0f, 0.0f, 0.0f, 0.0f);
+			for (const auto color : { ImGuiCol_Header, ImGuiCol_HeaderHovered, ImGuiCol_HeaderActive, ImGuiCol_NavCursor })
+				ImGui::PushStyleColor(color, transparent);
+			const SKSE::stl::scope_exit restoreColors([] { ImGui::PopStyleColor(4); });
+			const Anim::NoListHighlight customHighlight;
+			pressed = ImGui::Selectable(label, selected, flags, size);
+		}
+		const bool hovered = ImGui::IsItemHovered() || (flags & ImGuiSelectableFlags_Highlight);
+		const bool active = ImGui::IsItemActive();
+		if (ImGui::IsItemToggledSelection())
+			selected = !selected;
+		const bool drawFill = hovered || active || selected;
+		const bool drawCursor = GImGui->NavId == ImGui::GetItemID();
+		if (ImGui::IsItemVisible() && (drawFill || drawCursor)) {
+			ImRect itemBounds(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+			if (splitBackground)
+				itemBounds.ClipWithFull(window->InnerClipRect);
+			if (tableBackground) {
+				ImGui::TablePushBackgroundChannel();
+			} else if (columnsBackground) {
+				ImGui::PushColumnsBackground();
+			} else {
+				splitter.SetCurrentChannel(window->DrawList, 0);
+			}
+			const float rounding = fullTableRow ? 0.0f : ImGui::GetStyle().FrameRounding;
+			if (drawFill) {
+				const ImGuiCol color = active ? ImGuiCol_HeaderActive : hovered ? ImGuiCol_HeaderHovered :
+				                                                                  ImGuiCol_Header;
+				if (fullTableRow && table) {
+					ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(color));
+					ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, 0);
+				} else {
+					window->DrawList->AddRectFilled(itemBounds.Min, itemBounds.Max, ImGui::GetColorU32(color), rounding);
+				}
+			}
+			if (drawCursor) {
+				if (splitBackground)
+					splitter.SetCurrentChannel(window->DrawList, 1);
+				ImGuiNavRenderCursorFlags cursorFlags = ImGuiNavRenderCursorFlags_Compact;
+				if (GImGui->LastItemData.ItemFlags & ImGuiItemFlags_IsMultiSelect)
+					cursorFlags |= ImGuiNavRenderCursorFlags_AlwaysDraw;
+				ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, rounding);
+				const SKSE::stl::scope_exit restoreRounding([] { ImGui::PopStyleVar(); });
+				ImGui::RenderNavCursor(itemBounds, ImGui::GetItemID(), cursorFlags);
+			}
+			if (tableBackground)
+				ImGui::TablePopBackgroundChannel();
+			else if (columnsBackground)
+				ImGui::PopColumnsBackground();
+		}
+
+		return pressed;
+	}
+
+	bool RoundedSelectable(const char* label, bool selected, ImGuiSelectableFlags flags, const ImVec2& size)
+	{
+		return ImGui::Selectable(label, selected, flags, size);
+	}
+
+	template <class DrawEntry>
+	static bool DrawRoundedMenuEntry(bool selected, bool enabled, bool isMenu, DrawEntry&& drawEntry)
+	{
+		auto* window = ImGui::GetCurrentWindow();
+		if (window->SkipItems)
+			return false;
+		ImDrawListSplitter splitter;
+		splitter.Split(window->DrawList, 2);
+		splitter.SetCurrentChannel(window->DrawList, 1);
+		const SKSE::stl::scope_exit restoreChannels([&] { splitter.Merge(window->DrawList); });
+		enabled = enabled && !(GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled);
+		bool result;
+		{
+			const ImVec4 transparent{};
+			for (const auto color : { ImGuiCol_Header, ImGuiCol_HeaderHovered, ImGuiCol_HeaderActive, ImGuiCol_NavCursor })
+				ImGui::PushStyleColor(color, transparent);
+			const SKSE::stl::scope_exit restoreColors([] { ImGui::PopStyleColor(4); });
+			const Anim::NoListHighlight ownHighlight;
+			result = drawEntry();
+		}
+		const auto& item = GImGui->LastItemData;
+		const bool hovered = enabled && (GImGui->HoveredId == item.ID ||
+											(GImGui->NavId == item.ID && GImGui->NavCursorVisible && GImGui->NavHighlightItemUnderNav));
+		const bool active = hovered && GImGui->ActiveId == item.ID;
+		const bool highlighted = enabled && (isMenu ? result : selected && window->DC.LayoutType == ImGuiLayoutType_Horizontal);
+		if (item.StatusFlags & ImGuiItemStatusFlags_Visible) {
+			splitter.SetCurrentChannel(window->DrawList, 0);
+			{
+				auto* currentWindow = std::exchange(GImGui->CurrentWindow, window);
+				const SKSE::stl::scope_exit restoreWindow([&] { GImGui->CurrentWindow = currentWindow; });
+				const auto blend = Anim::ItemBlend(item.ID, hovered, active, highlighted);
+				Anim::FillBlend(window->DrawList, item.Rect.Min, item.Rect.Max, ImGui::GetStyle().FrameRounding, blend);
+			}
+			if (GImGui->NavId == item.ID) {
+				splitter.SetCurrentChannel(window->DrawList, 1);
+				auto* currentWindow = std::exchange(GImGui->CurrentWindow, window);
+				const SKSE::stl::scope_exit restoreWindow([&] { GImGui->CurrentWindow = currentWindow; });
+				ImGui::RenderNavCursor(item.Rect, item.ID, ImGuiNavRenderCursorFlags_Compact);
+			}
+		}
+		return result;
+	}
+
+	bool RoundedMenuItem(const char* label, const char* shortcut, bool selected, bool enabled)
+	{
+		return DrawRoundedMenuEntry(selected, enabled, false, [&] { return ImGui::MenuItem(label, shortcut, selected, enabled); });
+	}
+
+	bool BeginRoundedMenu(const char* label, bool enabled)
+	{
+		const auto& style = ImGui::GetStyle();
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(std::max(style.WindowPadding.x, style.PopupRounding), std::max(style.WindowPadding.y, style.PopupRounding)));
+		const SKSE::stl::scope_exit restorePadding([] { ImGui::PopStyleVar(); });
+		return DrawRoundedMenuEntry(false, enabled, true, [&] { return ImGui::BeginMenu(label, enabled); });
+	}
+
 	bool IsWorldspaceListed(std::span<const std::string> a_list, const RE::TESWorldSpace* a_worldspace)
 	{
-		const char* editorID = a_worldspace ? a_worldspace->GetFormEditorID() : nullptr;
-		return editorID && std::ranges::any_of(a_list, [editorID](const std::string& listed) { return !_stricmp(listed.c_str(), editorID); });
+		const auto editorID = Util::GetFormEditorID(a_worldspace);
+		return !editorID.empty() && std::ranges::any_of(a_list, [&](const std::string& listed) { return !_stricmp(listed.c_str(), editorID.c_str()); });
 	}
 
 	bool WorldspaceListEditor(std::vector<std::string>& a_list, std::mutex& a_mutex)
@@ -251,9 +593,9 @@ namespace Util
 			return commit();
 		}
 
-		const auto player = RE::PlayerCharacter::GetSingleton();
+		const auto player = globals::game::player;
 		const auto worldspace = player ? player->GetWorldspace() : nullptr;
-		const std::string editorID = worldspace && worldspace->GetFormEditorID() ? worldspace->GetFormEditorID() : "";
+		const std::string editorID = Util::GetFormEditorID(worldspace);
 		auto addGuard = DisableGuard(editorID.empty() || IsWorldspaceListed(list, worldspace));
 		const auto addLabel = I18n::GetSingleton()->Format("ui.worldspace_list.add_current", { { "name", editorID.empty() ? std::string("-") : editorID } }, "Add Current Worldspace ({name})");
 		if (Button(addLabel.c_str())) {
@@ -271,7 +613,7 @@ namespace Util
 
 	bool TableRowSelectable(const char* label, bool selected, ImGuiSelectableFlags flags)
 	{
-		return ImGui::Selectable(label, selected, flags, ImVec2(0, ImGui::GetFrameHeight()));
+		return DrawSelectable(label, selected, flags, ImVec2(0.0f, ImGui::GetFrameHeight()), SelectableShape::TableRow);
 	}
 
 	void SetTooltipPositionNearMouse(float estimatedHeight, float estimatedWidth)
@@ -358,12 +700,24 @@ namespace Util
 			return view;
 		}
 
+		struct PillTabItemState
+		{
+			ImGuiID id = 0;
+			std::string label;
+			bool disabled = false;
+			std::string tooltip;
+		};
+
 		struct PillTabBarState
 		{
 			ImGuiID id = 0;
-			int selected = 0;
-			int submitIndex = 0;
-			std::vector<std::string> labelsThisFrame;
+			ImGuiID selectedId = 0;
+			ImGuiID nextSelectedId = 0;
+			int lastFrameVisible = -1;
+			bool itemOpen = false;
+			bool itemPushedId = false;
+			std::vector<PillTabItemState> itemsThisFrame;
+			std::vector<PillTabItemState> itemsForStrip;
 			std::vector<std::string> labelsForStrip;
 		};
 
@@ -439,19 +793,54 @@ namespace Util
 
 		ImGui::PushID(id);
 		ImGui::BeginGroup();
-		const float avail = ImGui::GetContentRegionAvail().x;
+		const float avail = std::max(1.0f, ImGui::GetContentRegionAvail().x - options.reservedWidth);
+		if (options.heading) {
+			MenuFonts::FontRoleGuard caption(Menu::FontRole::Subtext);
+			const ImVec2 textSize = ImGui::CalcTextSize(options.heading);
+			const float headingHeight = pad + textSize.y;
+			const auto top = ImGui::GetCursorScreenPos();
+			const float width = std::min(avail, std::max(trackWidth, textSize.x + (pad + style.FramePadding.x) * 2.0f));
+			const ImVec2 bottom(top.x + width, top.y + headingHeight + trackHeight);
+			auto* drawList = ImGui::GetWindowDrawList();
+			drawList->AddRectFilled(top, bottom, ImGui::GetColorU32(ImGuiCol_FrameBg), trackRounding);
+			const ImVec4 clip(top.x, top.y, bottom.x, top.y + headingHeight);
+			const ImVec2 textPos(top.x + style.FramePadding.x, top.y + pad);
+			drawList->AddText(ImGui::GetFont(), ImGui::GetFontSize(), textPos,
+				ImGui::GetColorU32(ImGuiCol_Text), options.heading, nullptr, 0.0f, &clip);
+			ImGui::Dummy(ImVec2(width, headingHeight));
+			ImGui::SetCursorScreenPos(ImVec2(top.x, top.y + headingHeight));
+		}
 		const bool scroll = options.width <= 0.0f && trackWidth > avail + 0.5f;
+		const float navigationGap = style.ItemInnerSpacing.x;
+		const float navigationSize = std::min(trackHeight, std::max(1.0f, avail));
+		const bool showArrows = scroll && avail >= navigationSize * 4.0f + navigationGap * 3.0f;
+		const float navigationWidth = scroll ? (showArrows ? 3.0f : 1.0f) * (navigationSize + navigationGap) : 0.0f;
+		const float viewportWidth = std::max(1.0f, avail - navigationWidth);
+		ImGuiWindow* scrollWindow = nullptr;
+		auto* selectionStorage = ImGui::GetStateStorage();
+		const ImGuiID selectionKey = ImGui::GetID("##VisibleSelection");
+		const ImGuiID viewportKey = ImGui::GetID("##StripViewportWidth");
+		const ImGuiID contentKey = ImGui::GetID("##StripContentWidth");
+		const bool revealSelection = selectionStorage->GetInt(selectionKey, -1) != selected ||
+		                             selectionStorage->GetFloat(viewportKey, -1.0f) != viewportWidth ||
+		                             selectionStorage->GetFloat(contentKey, -1.0f) != trackWidth;
+		selectionStorage->SetInt(selectionKey, selected);
+		selectionStorage->SetFloat(viewportKey, viewportWidth);
+		selectionStorage->SetFloat(contentKey, trackWidth);
+
 		if (scroll) {
 			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-			ImGui::BeginChild("##scroll", ImVec2(avail, trackHeight), ImGuiChildFlags_None,
+			ImGui::BeginChild("##scroll", ImVec2(viewportWidth, trackHeight), ImGuiChildFlags_None,
 				ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+			scrollWindow = ImGui::GetCurrentWindow();
 		} else if (options.centered) {
 			ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - trackWidth) * 0.5f);
 		}
 
 		ImDrawList* drawList = ImGui::GetWindowDrawList();
 		const ImVec2 trackMin = ImGui::GetCursorScreenPos();
-		drawList->AddRectFilled(trackMin, ImVec2(trackMin.x + trackWidth, trackMin.y + trackHeight), ImGui::GetColorU32(ImGuiCol_FrameBg), trackRounding);
+		if (!options.heading)
+			drawList->AddRectFilled(trackMin, ImVec2(trackMin.x + trackWidth, trackMin.y + trackHeight), ImGui::GetColorU32(ImGuiCol_FrameBg), trackRounding);
 
 		std::vector<float> xs(segments.size());
 		for (int i = 0; i < count; ++i)
@@ -462,7 +851,7 @@ namespace Util
 		if (selected >= 0 && selected < count) {
 			const float top = trackMin.y + pad;
 			const auto pill = Anim::SelectionGlide(ImGui::GetID("##pill"), ImVec2(xs[selected], top), ImVec2(xs[selected] + widths[selected], top + itemHeight));
-			drawList->AddRectFilled(pill.min, pill.max, ImGui::GetColorU32(Anim::ScaleAlpha(accent, C::SELECTED_FILL_ALPHA * pillAlpha)), pillRounding);
+			drawList->AddRectFilled(pill.min, pill.max, ImGui::GetColorU32(Anim::ScaleAlpha(accent, Surface::FillOpacity(C::SELECTED_FILL_ALPHA * pillAlpha))), pillRounding);
 			drawList->AddRect(pill.min, pill.max, ImGui::GetColorU32(Anim::ScaleAlpha(accent, C::SELECTED_OUTLINE_ALPHA * pillAlpha)), pillRounding);
 		}
 
@@ -491,6 +880,8 @@ namespace Util
 			ImGui::EndDisabled();
 			HoverCursor();
 			const bool hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+			if (scroll && revealSelection && i == selected)
+				ImGui::SetScrollHereX(0.5f);
 			if (segment.tooltip)
 				AddTooltip(segment.tooltip, kTooltipWhenDisabled);
 			else if (const char* labelEnd = ImGui::FindRenderedTextEnd(segment.label); iconOnly && hovered && labelEnd != segment.label)
@@ -523,11 +914,61 @@ namespace Util
 
 		ImGui::SetCursorScreenPos(trackMin);
 		ImGui::Dummy(ImVec2(trackWidth, trackHeight));
+		const bool wheelScroll = scroll && ImGui::IsWindowHovered() && ImGui::GetIO().MouseWheel != 0.0f;
 		if (scroll) {
-			if (ImGui::IsWindowHovered() && ImGui::GetIO().MouseWheel != 0.0f)
+			if (wheelScroll)
 				ImGui::SetScrollX(ImGui::GetScrollX() - ImGui::GetIO().MouseWheel * lineHeight * 2.0f);
 			ImGui::EndChild();
 			ImGui::PopStyleVar();
+		}
+		if (scroll) {
+			ImGui::SameLine(0.0f, navigationGap);
+			if (showArrows) {
+				const auto targetKey = ImGui::GetID("##TabScrollTarget");
+				const auto positionKey = ImGui::GetID("##TabScrollPosition");
+				float target = (wheelScroll || revealSelection || scrollWindow->Appearing) ? -1.0f : selectionStorage->GetFloat(targetKey, -1.0f);
+				const float maximum = scrollWindow->ScrollMax.x;
+				const float from = target < 0.0f ? scrollWindow->Scroll.x : std::min(target, maximum);
+				const float position = target < 0.0f ? scrollWindow->Scroll.x : selectionStorage->GetFloat(positionKey, scrollWindow->Scroll.x);
+				ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
+				ImGui::BeginDisabled(from <= 0.0f);
+				if (ImGui::ArrowButtonEx("##PreviousTabs", ImGuiDir_Left, ImVec2(navigationSize, trackHeight)))
+					target = std::max(0.0f, from - viewportWidth);
+				ImGui::EndDisabled();
+				AddTooltip(T("ui.tabs.previous", "Previous tabs"), kTooltipWhenDisabled);
+				ImGui::SameLine(0.0f, navigationGap);
+				ImGui::BeginDisabled(from >= maximum);
+				if (ImGui::ArrowButtonEx("##NextTabs", ImGuiDir_Right, ImVec2(navigationSize, trackHeight)))
+					target = std::min(maximum, from + viewportWidth);
+				ImGui::EndDisabled();
+				AddTooltip(T("ui.tabs.next", "Next tabs"), kTooltipWhenDisabled);
+				ImGui::PopItemFlag();
+				ImGui::SameLine(0.0f, navigationGap);
+				if (target >= 0.0f) {
+					const float next = Anim::Smooth(position, target, C::ANIM_GLIDE_RATE);
+					ImGui::SetScrollX(scrollWindow, next);
+					selectionStorage->SetFloat(positionKey, next);
+					if (next == target)
+						target = -1.0f;
+				}
+				selectionStorage->SetFloat(targetKey, target);
+			}
+			if (ImGui::ArrowButtonEx("##TabListButton", ImGuiDir_Down, ImVec2(navigationSize, trackHeight)))
+				ImGui::OpenPopup("##TabList");
+			AddTooltip(T("ui.tabs.list", "Show all tabs"));
+			if (ImGui::BeginPopup("##TabList")) {
+				for (int i = 0; i < count; ++i) {
+					ImGui::PushID(i);
+					if (ImGui::Selectable(segments[i].label, i == selected, segments[i].disabled ? ImGuiSelectableFlags_Disabled : ImGuiSelectableFlags_None))
+						clicked = i;
+					if (i == selected)
+						ImGui::SetItemDefaultFocus();
+					if (segments[i].tooltip)
+						AddTooltip(segments[i].tooltip, kTooltipWhenDisabled);
+					ImGui::PopID();
+				}
+				ImGui::EndPopup();
+			}
 		}
 		ImGui::EndGroup();
 		ImGui::PopID();
@@ -535,15 +976,15 @@ namespace Util
 	}
 
 	bool SegmentedControl(const char* a_id, const char* const* a_labels, int a_count, int& a_selected, int a_marked,
-		bool a_muted)
+		bool a_muted, const char* heading)
 	{
 		if (!a_labels || a_count <= 0)
 			return false;
 		std::vector<Segment> segments(static_cast<size_t>(a_count));
 		for (int i = 0; i < a_count; ++i)
 			segments[i].label = a_labels[i] ? a_labels[i] : "";
-		return SceneWidgetInterceptor::InterceptInt(a_id, a_selected, [&](int& a_bound) {
-			const int clicked = SegmentedControl(a_id, segments, a_bound, { .marked = a_marked, .muted = a_muted });
+		return SettingsControl::InterceptInt(a_id, a_selected, [&](int& a_bound) {
+			const int clicked = SegmentedControl(a_id, segments, a_bound, { .marked = a_marked, .muted = a_muted, .heading = heading });
 			if (clicked >= 0)
 				a_bound = clicked;
 			return clicked >= 0;
@@ -555,50 +996,93 @@ namespace Util
 		return !g_pillTabStack.empty();
 	}
 
-	bool BeginPillTabBar(const char* str_id, bool centered)
+	bool BeginPillTabBar(const char* str_id, bool centered, const std::function<void()>& trailingAction)
 	{
+		if (ImGui::GetCurrentWindow()->SkipItems)
+			return false;
 		const ImGuiID id = ImGui::GetID(str_id);
 		auto& state = g_pillTabBars[id];
+		IM_ASSERT(!state.itemOpen);
 		state.id = id;
-		state.submitIndex = 0;
-		state.labelsThisFrame.clear();
+		state.lastFrameVisible = GImGui->FrameCount;
+		state.itemsThisFrame.clear();
 		g_pillTabStack.push_back(id);
 
+		int selected = -1;
+		for (std::size_t index = 0; index < state.itemsForStrip.size(); ++index)
+			if (state.itemsForStrip[index].id == state.selectedId)
+				selected = static_cast<int>(index);
+		if (selected < 0 && !state.itemsForStrip.empty()) {
+			selected = 0;
+			state.selectedId = state.itemsForStrip.front().id;
+		}
 		{
 			MenuFonts::FontRoleGuard bodyFont(Menu::FontRole::Body);
-			std::vector<Segment> segments(state.labelsForStrip.size());
-			for (size_t i = 0; i < segments.size(); ++i)
-				segments[i].label = state.labelsForStrip[i].c_str();
-			if (const int clicked = SegmentedControl(str_id, segments, state.selected, { .centered = centered }); clicked >= 0)
-				state.selected = clicked;
+			std::vector<Segment> segments(state.itemsForStrip.size());
+			for (size_t i = 0; i < segments.size(); ++i) {
+				const auto& item = state.itemsForStrip[i];
+				segments[i].label = item.label.c_str();
+				segments[i].disabled = item.disabled;
+				segments[i].tooltip = item.tooltip.empty() ? nullptr : item.tooltip.c_str();
+			}
+			const float reserved = trailingAction ? ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x : 0.0f;
+			if (const int clicked = SegmentedControl(str_id, segments, selected, { .centered = centered, .reservedWidth = reserved }); clicked >= 0)
+				state.selectedId = state.itemsForStrip[clicked].id;
+			if (trailingAction && !segments.empty()) {
+				const float buttonTop = ImGui::GetItemRectMin().y + (ImGui::GetItemRectSize().y - ImGui::GetFrameHeight()) * 0.5f;
+				ImGui::SameLine();
+				ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x, buttonTop));
+				trailingAction();
+			}
 		}
 		ImGui::Spacing();
+		ImGui::PushOverrideID(id);
 		return true;
 	}
 
-	bool BeginPillTabItem(const char* label, bool* p_open, ImGuiTabItemFlags flags)
+	bool BeginPillTabItem(const char* label, bool* p_open, ImGuiTabItemFlags flags, const char* tooltip)
 	{
 		auto* state = CurrentPillTabBar();
 		if (!state)
 			return false;
+		IM_ASSERT(!state->itemOpen);
 
 		if (p_open && !*p_open)
 			return false;
 
-		const int idx = state->submitIndex++;
-		state->labelsThisFrame.emplace_back(PillTabDisplayLabel(label));
+		const ImGuiID id = ImGui::GetID(label);
+		const bool disabled = (GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
+		state->itemsThisFrame.push_back({ id, label, disabled, tooltip ? tooltip : "" });
+		if (disabled)
+			return false;
 
 		if (flags & ImGuiTabItemFlags_SetSelected)
-			state->selected = idx;
+			state->nextSelectedId = id;
 
-		if (state->selected < 0 || (state->labelsForStrip.empty() && idx == 0))
-			state->selected = 0;
+		if (state->selectedId == 0)
+			state->selectedId = id;
+		if (state->selectedId != id)
+			return false;
 
-		return state->selected == idx;
+		state->itemOpen = true;
+		state->itemPushedId = !(flags & ImGuiTabItemFlags_NoPushId);
+		if (state->itemPushedId)
+			ImGui::PushOverrideID(id);
+		Anim::BeginFadeIn(id, ThemeManager::Constants::ANIM_PAGE_ENTER_SECONDS, ThemeManager::Constants::ANIM_PAGE_FADE_FROM);
+		return true;
 	}
 
 	void EndPillTabItem()
 	{
+		auto* state = CurrentPillTabBar();
+		IM_ASSERT(state && state->itemOpen);
+		if (!state || !state->itemOpen)
+			return;
+		Anim::EndFadeIn();
+		if (state->itemPushedId)
+			ImGui::PopID();
+		state->itemOpen = false;
+		state->itemPushedId = false;
 	}
 
 	void EndPillTabBar()
@@ -606,13 +1090,24 @@ namespace Util
 		auto* state = CurrentPillTabBar();
 		if (!state)
 			return;
+		IM_ASSERT(!state->itemOpen);
 
-		state->labelsForStrip = state->labelsThisFrame;
-		if (!state->labelsForStrip.empty())
-			state->selected = std::clamp(state->selected, 0, static_cast<int>(state->labelsForStrip.size()) - 1);
-		else
-			state->selected = 0;
+		state->itemsForStrip.swap(state->itemsThisFrame);
+		state->labelsForStrip.clear();
+		for (const auto& item : state->itemsForStrip)
+			state->labelsForStrip.emplace_back(PillTabDisplayLabel(item.label.c_str()));
+		const auto hasEnabledTab = [&](ImGuiID id) {
+			return std::ranges::any_of(state->itemsForStrip, [&](const auto& item) { return item.id == id && !item.disabled; });
+		};
+		if (state->nextSelectedId != 0 && hasEnabledTab(state->nextSelectedId))
+			state->selectedId = state->nextSelectedId;
+		else if (!hasEnabledTab(state->selectedId)) {
+			const auto firstEnabled = std::ranges::find_if(state->itemsForStrip, [](const auto& item) { return !item.disabled; });
+			state->selectedId = firstEnabled == state->itemsForStrip.end() ? 0 : firstEnabled->id;
+		}
+		state->nextSelectedId = 0;
 
+		ImGui::PopID();
 		g_pillTabStack.pop_back();
 	}
 
@@ -682,7 +1177,7 @@ namespace Util
 			DrawAnimatedButtonHighlight(ImRect(a_min, max), ImGui::GetItemID(), a_hovered, a_held, false, a_drawList);
 		}
 		a_drawList->AddRectFilled(a_min, max, ImGui::GetColorU32(fill), rounding);
-		a_drawList->AddRect(a_min, max, ImGui::GetColorU32(border), rounding);
+		a_drawList->AddRect(a_min, max, ImGui::GetColorU32(border), rounding, 0, ThemeManager::Constants::CONTROL_OUTLINE_WIDTH * GetUIScale());
 		Icons::DrawCenteredGlyph(a_drawList, a_min, ImVec2(size, size),
 			Icons::TI(icon), ImGui::GetColorU32(statusColor));
 	}
@@ -775,7 +1270,7 @@ namespace Util
 	void DrawHdrSdrCapabilityPill(bool a_supportsHDR)
 	{
 		const ImVec2 cursor = ImGui::GetCursorScreenPos();
-		const float lineH = ImGui::GetTextLineHeight();
+		const float lineH = ImGui::GetFrameHeight();
 		DrawHdrSdrCapabilityPillAt(cursor, lineH, a_supportsHDR);
 		ImGui::Dummy(ImVec2(MeasureHdrSdrCapabilityPillWidth(a_supportsHDR), lineH));
 	}
@@ -813,61 +1308,82 @@ namespace Util
 
 	void ToolbarDivider(bool a_continueLine)
 	{
+		const float thickness = ThemeManager::Constants::CONTROL_OUTLINE_WIDTH * GetUIScale();
 		if (!a_continueLine) {
 			ImGui::SameLine();
-			ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, 1.0f);
+			ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, thickness);
 			return;
 		}
 		const float spacing = ImGui::GetStyle().ItemSpacing.x * 2.0f;
 		ImGui::SameLine(0.0f, spacing);
-		ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, 1.0f);
+		ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, thickness);
 		ImGui::SameLine(0.0f, spacing);
 	}
 
 	// Static state for clear shader cache confirmation popup
 	static bool showClearCacheConfirmation = false;
 	static bool dontAskAgainCheckbox = false;
+	static ShaderCacheClearScope pendingClearScope = ShaderCacheClearScope::Full;
+
+	ShaderCacheClearScope ResolveShaderCacheClearScope()
+	{
+		auto* menu = globals::menu;
+		const bool smartDefault = menu && menu->GetSettings().SmartClearShaderCacheDefault;
+		return ResolveShaderCacheClearScope(smartDefault, ImGui::GetIO().KeyShift);
+	}
+
+	const char* GetClearShaderCacheTooltip()
+	{
+		if (ResolveShaderCacheClearScope() == ShaderCacheClearScope::ActiveOnly) {
+			return T("ui.clear_shader_cache_tooltip_smart",
+				"Clears only the shaders drawing the current scene. They recompile in the "
+				"background as the scene redraws; everything else stays cached.");
+		}
+		return T("menu.clear_shader_cache_tooltip",
+			"Clears the shader cache and disk cache (if enabled). "
+			"The Shader Cache is the collection of compiled shaders which replace the vanilla shaders at runtime. "
+			"The Disk Cache is a collection of compiled shaders on disk. "
+			"Clearing will mean that shaders are recompiled only when the game re-encounters them.");
+	}
 
 	// Helper function to perform the actual cache clearing
-	static void PerformClearShaderCache()
+	static void PerformClearShaderCache(ShaderCacheClearScope a_scope)
 	{
 		auto* shaderCache = globals::shaderCache;
-		if (shaderCache) {
-			shaderCache->Clear();
-			if (shaderCache->IsDiskCache()) {
-				shaderCache->DeleteDiskCache();
-			}
-			shaderCache->ClearContentStore();
-			shaderCache->SetRecachePending(true);
-		}
-	}
-
-	void DrawRecacheBanner()
-	{
-		auto* shaderCache = globals::shaderCache;
-		if (!shaderCache || !shaderCache->IsRecachePending())
+		if (!shaderCache)
 			return;
-		if (StatusBanner(ICON_TI_REFRESH,
-				T("ui.recache_banner",
-					"A full shader recache is pending and will run on the next game restart. Click to dismiss."),
-				Colors::GetWarning()))
-			shaderCache->SetRecachePending(false);
-		ImGui::Spacing();
+
+		if (a_scope == ShaderCacheClearScope::ActiveOnly) {
+			shaderCache->BeginActiveShaderCapture();
+			return;
+		}
+
+		if (shaderCache->IsDiskCache()) {
+			shaderCache->DeleteDiskCache();
+		}
+		shaderCache->Clear();
+		shaderCache->ClearContentStore();
 	}
 
-	void RequestClearShaderCacheConfirmation()
+	void RequestClearShaderCacheConfirmation(ShaderCacheClearScope a_scope)
 	{
 		auto* menu = globals::menu;
 		if (!menu)
 			return;
 
+		if (globals::shaderCache &&
+			(globals::shaderCache->IsCapturingActiveShaders() || globals::shaderCache->IsAwaitingMenuCloseCapture())) {
+			return;  // ignore re-trigger while a capture is already in progress
+		}
+
 		// If user has opted to skip confirmation, clear immediately
 		if (menu->GetSettings().SkipClearCacheConfirmation) {
-			PerformClearShaderCache();
+			PerformClearShaderCache(a_scope);
 			return;
 		}
 
 		// Show confirmation popup
+		pendingClearScope = a_scope;
 		showClearCacheConfirmation = true;
 		dontAskAgainCheckbox = false;
 	}
@@ -877,33 +1393,44 @@ namespace Util
 		if (!showClearCacheConfirmation)
 			return;
 
-		ImGui::OpenPopup(T("ui.clear_shader_cache", "Clear Shader Cache?"));
+		const bool isSmart = pendingClearScope == ShaderCacheClearScope::ActiveOnly;
+		const char* title = isSmart ? T("ui.smart_clear_shader_cache", "Clear Active Shaders?") : T("ui.clear_shader_cache", "Clear Shader Cache?");
 
-		if (auto popup = CenteredPopupModal(T("ui.clear_shader_cache", "Clear Shader Cache?"), &showClearCacheConfirmation)) {
+		ImGui::OpenPopup(title);
+
+		if (auto popup = CenteredPopupModal(title, &showClearCacheConfirmation)) {
 			ImGui::Text("%s", T("ui.clear_cache_confirm", "Are you sure you want to clear the shader cache?"));
 			ImGui::Spacing();
 			ImGui::Spacing();
-			ImGui::TextWrapped(
-				"%s", T("ui.clear_cache_desc",
-						  "This will clear all compiled shaders from memory and disk cache (if enabled). "
-						  "Shaders will be recompiled when the game next encounters them."));
-			ImGui::Spacing();
-			ImGui::TextWrapped(
-				"%s", T("ui.clear_cache_explainer",
-						  "The shader cache is the collection of compiled shaders that replace the vanilla shaders at runtime. "
-						  "The disk cache is a copy of those compiled shaders kept on disk."));
-			if (globals::shaderCache) {
-				// Measured once when the popup opens, since it walks the store directory.
-				static std::optional<SIE::ShaderCache::ContentStoreUsage> storeUsage;
-				if (ImGui::IsWindowAppearing() || !storeUsage)
-					storeUsage = globals::shaderCache->GetContentStoreUsage();
-				if (storeUsage->blobs > 0) {
-					ImGui::Spacing();
-					ImGui::TextWrapped("%s", I18n::GetSingleton()->Format("ui.clear_cache_store_note",
-																	 { { "count", std::to_string(storeUsage->blobs) },
-																		 { "size", std::format("{:.0f}", static_cast<double>(storeUsage->bytes) / (1024.0 * 1024.0)) } },
-																	 "This also deletes the persistent shader store ({count} shaders, {size} MB).")
-												 .c_str());
+			if (isSmart) {
+				ImGui::TextWrapped(
+					"%s", T("ui.smart_clear_cache_desc",
+							  "Watches the next second of rendering and clears only the shaders drawing this scene, "
+							  "twice - once now, and once after this menu closes to catch what it was covering. "
+							  "Everything else stays cached.\n\n"
+							  "The cleared shaders recompile in the background as the scene redraws, so expect a "
+							  "brief stutter and some surfaces reverting to their vanilla appearance until it "
+							  "finishes. That is expected - this clears far less than a full wipe, it does not "
+							  "make the recompile invisible.\n\n"
+							  "Keep the broken area visible while it captures. If the problem persists, use a full clear."));
+			} else {
+				ImGui::TextWrapped(
+					"%s", T("ui.clear_cache_desc",
+							  "This will clear all compiled shaders from memory and disk cache (if enabled). "
+							  "Shaders will be recompiled when the game next encounters them."));
+				if (globals::shaderCache) {
+					// Measured once when the popup opens, since it walks the store directory.
+					static std::optional<SIE::ShaderCache::ContentStoreUsage> storeUsage;
+					if (ImGui::IsWindowAppearing() || !storeUsage)
+						storeUsage = globals::shaderCache->GetContentStoreUsage();
+					if (storeUsage->blobs > 0) {
+						ImGui::Spacing();
+						ImGui::TextWrapped("%s", I18n::GetSingleton()->Format("ui.clear_cache_store_note",
+																		 { { "count", std::to_string(storeUsage->blobs) },
+																			 { "size", std::format("{:.0f}", static_cast<double>(storeUsage->bytes) / (1024.0 * 1024.0)) } },
+																		 "This also deletes the persistent shader store ({count} shaders, {size} MB).")
+													 .c_str());
+					}
 				}
 			}
 			ImGui::Spacing();
@@ -916,7 +1443,7 @@ namespace Util
 			ImGui::Spacing();
 
 			// Center buttons
-			constexpr float buttonWidth = ThemeManager::Constants::POPUP_BUTTON_WIDTH;
+			const float buttonWidth = ThemeManager::Constants::POPUP_BUTTON_WIDTH * GetUIScale();
 			const float spacing = ImGui::GetStyle().ItemSpacing.x;
 			const float totalWidth = buttonWidth * 2 + spacing;
 			const float windowWidth = ImGui::GetWindowWidth();
@@ -932,7 +1459,7 @@ namespace Util
 					}
 				}
 
-				PerformClearShaderCache();
+				PerformClearShaderCache(pendingClearScope);
 				showClearCacheConfirmation = false;
 				ImGui::CloseCurrentPopup();
 			}
@@ -1014,9 +1541,36 @@ namespace Util
 
 		ImGui::OpenPopup(title.c_str());
 
+		const auto buttonWidthForLabel = [](const std::string& label) {
+			return ImGui::CalcTextSize(label.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+		};
+		const float buttonWidth = std::max({
+			ThemeManager::Constants::POPUP_BUTTON_WIDTH * GetUIScale(),
+			buttonWidthForLabel(confirmLabel),
+			buttonWidthForLabel(cancelLabel),
+			buttonWidthForLabel(alternateLabel),
+		});
+		const ImVec2 buttonSize(buttonWidth, 0.0f);
+		const int buttonCount = 1 + !confirmLabel.empty() + !alternateLabel.empty();
+		const float spacing = ImGui::GetStyle().ItemSpacing.x;
+		const float totalWidth = buttonSize.x * buttonCount + spacing * (buttonCount - 1);
+		if (buttonCount > 2)
+			ImGui::SetNextWindowSize(ImVec2(totalWidth + ImGui::GetStyle().WindowPadding.x * 2.0f, 0.0f), ImGuiCond_Appearing);
+
 		Choice result = Choice::None;
 		if (auto popup = CenteredPopupModal(title.c_str(), &show)) {
 			ImGui::TextWrapped("%s", message.c_str());
+			if (!bulletItems.empty()) {
+				ImGui::Spacing();
+				for (const auto& item : bulletItems) {
+					ImGui::Bullet();
+					ImGui::TextWrapped("%s", item.c_str());
+				}
+			}
+			if (!footer.empty()) {
+				ImGui::Spacing();
+				ImGui::TextWrapped("%s", footer.c_str());
+			}
 			ImGui::Spacing();
 			ImGui::Separator();
 			ImGui::Spacing();
@@ -1024,10 +1578,6 @@ namespace Util
 			if (showDontAskAgain)
 				ImGui::Checkbox(dontAskAgainLabel.empty() ? T("ui.dont_ask_again", "Don't ask me again") : dontAskAgainLabel.c_str(), &dontAskCheckbox);
 
-			const ImVec2 buttonSize(ThemeManager::Constants::POPUP_BUTTON_WIDTH, 0.0f);
-			const int buttonCount = 1 + !confirmLabel.empty() + !alternateLabel.empty();
-			const float spacing = ImGui::GetStyle().ItemSpacing.x;
-			const float totalWidth = buttonSize.x * buttonCount + spacing * (buttonCount - 1);
 			const float offset = (ImGui::GetWindowWidth() - totalWidth) * 0.5f;
 			if (offset > 0)
 				ImGui::SetCursorPosX(offset);
@@ -1070,13 +1620,14 @@ namespace Util
 	bool PercentageSlider(const char* label, float* data, float lb, float ub, const char* format, ImGuiSliderFlags flags)
 	{
 		// The slider binds a temporary, so name the member it stands for or scene authoring misses it.
-		SceneWidgetInterceptor::ProxyScope sceneProxy(data, kPercentageScale);
+		SettingsControl::ProxyScope sceneProxy(data, kPercentageScale);
 
-		float percentageData = (*data) * kPercentageScale;
+		const float shownPercentage = (*data) * kPercentageScale;
+		float percentageData = shownPercentage;
 		bool retval = ImGui::SliderFloat(label, &percentageData, lb, ub, format, flags);
 		// Only on an edit: the scaled round trip is not exact in float, so an idle write-back drifts the member.
-		if (retval && !SceneWidgetInterceptor::IsArmed())
-			(*data) = percentageData / kPercentageScale;
+		if (!SettingsControl::IsReplicating())
+			CommitDisplayedValue(*data, shownPercentage, percentageData, [](float percentage) { return percentage / kPercentageScale; });
 		return retval;
 	}
 
@@ -1140,6 +1691,55 @@ namespace Util
 		return SceneWidgetInterceptor::InterceptColor3(label, col, [&](float* bound) { return DrawBoundedHsvColorEdit(label, bound, flags); });
 	}
 
+	bool InvertedCheckbox(const char* label, bool* storedValue)
+	{
+		if (!storedValue)
+			return false;
+
+		SettingsControl::ProxyScope sceneProxy(storedValue, 1.0f);
+		const bool shownValue = !*storedValue;
+		bool displayValue = shownValue;
+		const bool changed = ImGui::Checkbox(label, &displayValue);
+		if (!SettingsControl::IsReplicating())
+			CommitDisplayedValue(*storedValue, shownValue, displayValue, [](bool shown) { return !shown; });
+		return changed;
+	}
+
+	bool DrawSettingPreview(const char* label, ImGuiDataType type, void* member, const std::function<bool(const char*)>& draw)
+	{
+		const auto* context = SceneWidgetInterceptor::GetArmedContext();
+		if (!context || !context->baseline)
+			return draw(label);
+		const SceneWidgetBinding::Guard tint(label, SceneWidgetBinding::Value::Scalar(member, type));
+		return draw(label);
+	}
+
+	bool RadioButton(const char* label, unsigned int* storedValue, unsigned int buttonValue)
+	{
+		if (!storedValue)
+			return false;
+
+		SettingsControl::ProxyScope sceneProxy(storedValue, 1.0f);
+		const int shownValue = static_cast<int>(*storedValue);
+		int displayValue = shownValue;
+		const bool changed = ImGui::RadioButton(label, &displayValue, static_cast<int>(buttonValue));
+		if (!SettingsControl::IsReplicating())
+			CommitDisplayedValue(*storedValue, shownValue, displayValue);
+		return changed;
+	}
+
+	bool ComboAtStorage(const char* label, const void* storageAddress, int* displayIndex, const char* const* items, int itemCount, std::span<const int> choices)
+	{
+		ActiveControlStorageGuard storageGuard(storageAddress);
+		SettingsControl::ProxyScope sceneProxy(storageAddress, 1.0f, choices);
+		return ImGui::Combo(label, displayIndex, items, itemCount);
+	}
+
+	const void* GetActiveControlStorageAddress()
+	{
+		return g_activeControlStorageAddress;
+	}
+
 	ImVec2 GetNativeViewportSizeScaled(float scale)
 	{
 		const auto Size = ImGui::GetMainViewport()->Size;
@@ -1149,6 +1749,63 @@ namespace Util
 	bool InitializeMenuIcons(Menu* menu)
 	{
 		return IconLoader::InitializeMenuIcons(menu);
+	}
+
+	bool DrawClippedTextExpansion(float contentLeft, float contentRight, const std::function<void(ImDrawList*)>& drawContents)
+	{
+		auto* window = ImGui::GetCurrentWindow();
+		if (!ImGui::IsItemVisible() || contentRight <= window->ClipRect.Max.x)
+			return false;
+		const auto& style = ImGui::GetStyle();
+		const bool hovered = ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled);
+		ImGui::PushID(ImGui::GetItemID());
+		const SKSE::stl::scope_exit restoreID([]() noexcept { ImGui::PopID(); });
+		auto* storage = ImGui::GetStateStorage();
+		const ImGuiID progressId = ImGui::GetID("##ExpansionProgress");
+		const ImGuiID frameId = ImGui::GetID("##ExpansionFrame");
+		const int frame = ImGui::GetFrameCount();
+		float progress = storage->GetInt(frameId, -1) == frame - 1 ? storage->GetFloat(progressId) : 0.0f;
+		const float step = ImGui::GetIO().DeltaTime / ThemeManager::Constants::SIDEBAR_ROW_FADE_DURATION;
+		progress = std::clamp(progress + (hovered ? step : -step), 0.0f, 1.0f);
+		storage->SetFloat(progressId, progress);
+		storage->SetInt(frameId, frame);
+		const float expansionAlpha = Util::Smoothstep(0.0f, 1.0f, progress);
+		if (expansionAlpha <= 0.0f)
+			return false;
+		ImGui::PushStyleVar(ImGuiStyleVar_Alpha, style.Alpha * expansionAlpha);
+		const SKSE::stl::scope_exit restoreAlpha([]() noexcept { ImGui::PopStyleVar(); });
+		auto* drawList = ImGui::GetForegroundDrawList(window->Viewport);
+		const ImRect expanded({ contentLeft, ImGui::GetItemRectMin().y }, { contentRight + style.FramePadding.x, ImGui::GetItemRectMax().y });
+		ImVec4 background = ImGui::GetStyleColorVec4(ImGuiCol_PopupBg);
+		background.w = 1.0f;
+		drawList->PushClipRect({ window->Viewport->Pos.x, window->ClipRect.Min.y },
+			{ window->Viewport->Pos.x + window->Viewport->Size.x, window->ClipRect.Max.y });
+		drawList->AddRectFilled(expanded.Min, expanded.Max, ImGui::GetColorU32(background));
+		drawList->AddRectFilled(expanded.Min, expanded.Max, ImGui::GetColorU32(ImGui::IsItemActive() ? ImGuiCol_HeaderActive : ImGuiCol_HeaderHovered));
+		drawList->AddRect(expanded.Min, expanded.Max, ImGui::GetColorU32(ImGuiCol_Border));
+		drawContents(drawList);
+		drawList->PopClipRect();
+		return true;
+	}
+
+	bool CheckboxWithClippedText(const char* label, bool* value)
+	{
+		const bool changed = ImGui::Checkbox(label, value);
+		const auto& style = ImGui::GetStyle();
+		const auto start = ImGui::GetItemRectMin();
+		const ImVec2 textPos(start.x + ImGui::GetFrameHeight() + style.ItemInnerSpacing.x, start.y + style.FramePadding.y);
+		const auto* textEnd = ImGui::FindRenderedTextEnd(label);
+		const float contentRight = textPos.x + ImGui::CalcTextSize(label, textEnd).x;
+		const auto* viewport = ImGui::GetWindowViewport();
+		if (contentRight + style.FramePadding.x > viewport->Pos.x + viewport->Size.x) {
+			if (auto tooltip = HoverTooltipWrapper())
+				ImGui::TextUnformatted(label, textEnd);
+		} else {
+			DrawClippedTextExpansion(textPos.x, contentRight, [&](ImDrawList* drawList) {
+				drawList->AddText(textPos, ImGui::GetColorU32(ImGuiCol_Text), label, textEnd);
+			});
+		}
+		return changed;
 	}
 
 	// Text rendering helpers
@@ -1188,13 +1845,21 @@ namespace Util
 		// Save current cursor position
 		ImVec2 startPos = ImGui::GetCursorPos();
 
-		// Centre the logo on the title's capital-letter ink (not its line box), so both read as one row
-		float logoHeight = logoSize.y;
+		const auto& style = ImGui::GetStyle();
+		const float availableWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+		const bool inlineLogo = availableWidth > logoSize.x + style.ItemSpacing.x;
+		const float textOffsetX = inlineLogo ? logoSize.x + style.ItemSpacing.x : 0.0f;
 		ImGui::SetWindowFontScale(textScale);
-		float verticalOffset = GetTextInkCenterY() - logoHeight * 0.5f;
+		const ImVec2 textSize = ImGui::CalcTextSize(text, nullptr, false, std::max(1.0f, availableWidth - textOffsetX));
 		ImGui::SetWindowFontScale(1.0f);
+		const float blockWidth = inlineLogo ? textOffsetX + textSize.x : std::max(logoSize.x, textSize.x);
+		const float blockHeight = inlineLogo ? std::max(logoSize.y, textSize.y) : logoSize.y + style.ItemSpacing.y + textSize.y;
+
+		// Calculate vertical offset to center align logo with text
+		const float verticalOffset = inlineLogo ? (blockHeight - logoSize.y) * 0.5f : 0.0f;
 
 		// Position cursor for logo with vertical alignment
+		ImGui::BeginGroup();
 		ImGui::SetCursorPos(ImVec2(startPos.x, startPos.y + verticalOffset));
 
 		// Render logo using draw list with tint color support
@@ -1204,15 +1869,9 @@ namespace Util
 		const ImVec2 logoMax = ImVec2(logoMin.x + snappedSize.x, logoMin.y + snappedSize.y);
 		ImGui::GetWindowDrawList()->AddImage(IconLoader::ViewForSize(logoTexture, snappedSize), logoMin, logoMax, ImVec2(0, 0), ImVec2(1, 1), logoTint);
 
-		// Advance cursor past logo
-		ImGui::Dummy(logoSize);
-		ImGui::SameLine();
-
-		// Add consistent spacing between logo and text
-		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + C::LOGO_TEXT_GAP * GetUIScale());
-
 		// Reset cursor for text with proper vertical alignment
-		ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX(), startPos.y));
+		const float textOffsetY = inlineLogo ? (blockHeight - textSize.y) * 0.5f : logoSize.y + style.ItemSpacing.y;
+		ImGui::SetCursorPos(ImVec2(startPos.x + textOffsetX, startPos.y + textOffsetY));
 		// Use windowed font scale for sharper text
 		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
 		ImGui::SetWindowFontScale(textScale);
@@ -1222,10 +1881,12 @@ namespace Util
 		// Restore style
 		ImGui::SetWindowFontScale(1.0f);
 		ImGui::PopStyleVar();
+		ImGui::SetCursorPos(startPos);
+		ImGui::Dummy(ImVec2(blockWidth, blockHeight));
+		ImGui::EndGroup();
 
 		// Calculate and return the total rendered size
-		ImVec2 endPos = ImGui::GetCursorPos();
-		return ImVec2(endPos.x - startPos.x, endPos.y - startPos.y);
+		return ImGui::GetItemRectSize();
 	}
 
 	// StyledButtonWrapper implementation
@@ -1247,6 +1908,11 @@ namespace Util
 
 	namespace ButtonHelpers
 	{
+		constexpr ImVec4 kUnlockButtonColor = ImVec4(0.2f, 0.8f, 0.2f, 1.0f);
+		constexpr ImVec4 kUnlockButtonHoverColor = ImVec4(0.3f, 0.9f, 0.3f, 1.0f);
+		constexpr ImVec4 kLockButtonColor = ImVec4(0.8f, 0.2f, 0.2f, 1.0f);
+		constexpr ImVec4 kLockButtonHoverColor = ImVec4(0.9f, 0.3f, 0.3f, 1.0f);
+
 		ImVec4 AdjustButtonColor(const ImVec4& color, float amount)
 		{
 			const float maxChannel = std::max({ color.x, color.y, color.z });
@@ -1333,13 +1999,35 @@ namespace Util
 		return Util::Button(label, size);
 	}
 
+	StyledButtonWrapper UnlockButtonStyle()
+	{
+		return StyledButtonWrapper(ButtonHelpers::kUnlockButtonColor, ButtonHelpers::kUnlockButtonHoverColor, ButtonHelpers::kUnlockButtonHoverColor);
+	}
+
+	bool UnlockButton(const char* label, const ImVec2& size)
+	{
+		auto style = UnlockButtonStyle();
+		return Util::Button(label, size);
+	}
+
+	StyledButtonWrapper LockButtonStyle()
+	{
+		return StyledButtonWrapper(ButtonHelpers::kLockButtonColor, ButtonHelpers::kLockButtonHoverColor, ButtonHelpers::kLockButtonHoverColor);
+	}
+
+	bool LockButton(const char* label, const ImVec2& size)
+	{
+		auto style = LockButtonStyle();
+		return Util::Button(label, size);
+	}
+
 	bool ErrorTextButton(const char* label, const ImVec2& size)
 	{
 		auto _style = StatusTextButtonStyle(Menu::GetSingleton()->GetTheme().StatusPalette.Error);
 		return Util::Button(label, size);
 	}
 
-	static StyledButtonWrapper TransparentIconButtonStyle()
+	StyledButtonWrapper TransparentIconButtonStyle()
 	{
 		// The theme's button hover and press fills, as the header's nav buttons use
 		const ImGuiStyle& style = ImGui::GetStyle();
@@ -1414,15 +2102,13 @@ namespace Util
 
 	namespace
 	{
-		/// The eased state an item reached by the end of the last frame, read before the item is submitted so its
-		/// colours can be set first. Items that are not interactive this frame (disabled) ease back to rest.
 		Anim::Blend PendingBlend(ImGuiID id, bool selected)
 		{
 			const ImGuiContext& g = *ImGui::GetCurrentContext();
 			const bool enabled = (g.CurrentItemFlags & ImGuiItemFlags_Disabled) == 0;
 			return Anim::ItemBlend(id, enabled && g.HoveredIdPreviousFrame == id, enabled && g.ActiveId == id, selected);
 		}
-	}  // namespace
+	}
 
 	bool Button(const char* label, const ImVec2& size)
 	{
@@ -1500,7 +2186,7 @@ namespace Util
 		return Icons::CalcGlyphSize(glyph).x + LabeledButtonGap(glyph, label) + labelWidth + ImGui::GetStyle().FramePadding.x * 2.0f;
 	}
 
-	bool LabeledButton(const char* id, Icons::GlyphRef glyph, const char* label, const ImVec2& size)
+	bool LabeledButton(const char* id, Icons::GlyphRef glyph, const char* label, const ImVec2& size, bool trailingIcon)
 	{
 		const ImVec2 iconSize = Icons::CalcGlyphSize(glyph);
 		const ImVec2 labelSize = label ? ImGui::CalcTextSize(label) : ImVec2(0, 0);
@@ -1525,8 +2211,9 @@ namespace Util
 		const ImU32 col = ImGui::GetColorU32(ImGuiCol_Text);
 
 		if (glyph) {
-			Icons::DrawCenteredGlyph(dl, ImVec2(x, min.y), ImVec2(iconSize.x, btnSize.y), glyph, col);
-			x += iconSize.x + gap;
+			Icons::DrawCenteredGlyph(dl, ImVec2(x + (trailingIcon ? labelSize.x + gap : 0.0f), min.y), ImVec2(iconSize.x, btnSize.y), glyph, col);
+			if (!trailingIcon)
+				x += iconSize.x + gap;
 		}
 		if (label && label[0])
 			dl->AddText(ImVec2(x, midY - labelSize.y * 0.5f), col, label);
@@ -1845,6 +2532,129 @@ namespace Util
 		return true;
 	}
 
+	void DrawDisclosureChevron(ImDrawList* drawList, const ImVec2& min, const ImVec2& max, float progress)
+	{
+		IM_ASSERT(drawList != nullptr);
+		IM_ASSERT(max.x >= min.x && max.y >= min.y);
+
+		constexpr float radiusRatio = 0.30f;
+		constexpr float horizontalRatio = 0.866f;
+		constexpr float verticalRatio = 0.75f;
+		const ImVec2 center((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
+		const float radius = std::min(max.x - min.x, max.y - min.y) * radiusRatio;
+		const float angle = std::numbers::pi_v<float> * std::clamp(progress, 0.0f, 1.0f);
+		const float cosine = std::cos(angle);
+		const float sine = std::sin(angle);
+
+		std::array<ImVec2, 3> points = {
+			ImVec2(0.0f, verticalRatio * radius),
+			ImVec2(-horizontalRatio * radius, -verticalRatio * radius),
+			ImVec2(horizontalRatio * radius, -verticalRatio * radius)
+		};
+		for (auto& point : points) {
+			const ImVec2 rotated(
+				point.x * cosine - point.y * sine,
+				point.x * sine + point.y * cosine);
+			point = ImVec2(center.x + rotated.x, center.y + rotated.y);
+		}
+
+		drawList->AddTriangleFilled(points[0], points[1], points[2], ImGui::GetColorU32(ImGuiCol_Text));
+	}
+
+	void DrawStarIcon(ImDrawList* drawList, const ImVec2& min, const ImVec2& max, ImU32 color)
+	{
+		constexpr int pointCount = 5;
+		constexpr int vertexCount = pointCount * 2;
+		constexpr float innerRadiusRatio = 0.381966f;
+		const ImVec2 center((min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f);
+		const float outerRadius = std::min(max.x - min.x, max.y - min.y) * 0.5f;
+		std::array<ImVec2, vertexCount> points;
+		for (int i = 0; i < vertexCount; ++i) {
+			const float angle = std::numbers::pi_v<float> * (static_cast<float>(i) / pointCount - 0.5f);
+			const float radius = outerRadius * (i % 2 == 0 ? 1.0f : innerRadiusRatio);
+			points[i] = ImVec2(center.x + std::cos(angle) * radius, center.y + std::sin(angle) * radius);
+		}
+		drawList->AddConcavePolyFilled(points.data(), vertexCount, color);
+	}
+
+	bool FlyoutMenuItem(const char* label, std::optional<bool> selected, bool enabled, float checkmarkLeftOffset, IconDrawCallback selectedIcon)
+	{
+		IM_ASSERT(checkmarkLeftOffset >= 0.0f);
+
+		auto* window = ImGui::GetCurrentWindow();
+		if (window->SkipItems)
+			return false;
+
+		auto* drawList = ImGui::GetWindowDrawList();
+		IM_ASSERT(drawList->_Splitter._Count == 1);
+		drawList->ChannelsSplit(2);
+		const SKSE::stl::scope_exit mergeChannels([drawList]() noexcept { drawList->ChannelsMerge(); });
+		drawList->ChannelsSetCurrent(1);
+
+		bool pressed;
+		{
+			constexpr ImVec4 transparent(0.0f, 0.0f, 0.0f, 0.0f);
+			ImGui::PushStyleColor(ImGuiCol_Header, transparent);
+			ImGui::PushStyleColor(ImGuiCol_HeaderHovered, transparent);
+			ImGui::PushStyleColor(ImGuiCol_HeaderActive, transparent);
+			ImGui::PushStyleColor(ImGuiCol_NavCursor, transparent);
+			const SKSE::stl::scope_exit restoreColors([]() noexcept { ImGui::PopStyleColor(4); });
+
+			if (!selected.has_value()) {
+				constexpr ImGuiSelectableFlags flags = ImGuiSelectableFlags_SelectOnRelease | ImGuiSelectableFlags_NoHoldingActiveID |
+				                                       ImGuiSelectableFlags_SetNavIdOnHover | ImGuiSelectableFlags_SpanAvailWidth;
+				pressed = ImGui::Selectable(label, false, flags | (enabled ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_Disabled));
+			} else {
+				auto& menuColumns = window->DC.MenuColumns;
+				const ImU16 originalMarkOffset = menuColumns.OffsetMark;
+				ImU16 baseMarkOffset = originalMarkOffset;
+				if (baseMarkOffset == 0) {
+					const float fallbackMarkOffset = std::trunc(ImGui::CalcTextSize(label, nullptr, true).x) + menuColumns.Spacing;
+					baseMarkOffset = static_cast<ImU16>(std::clamp(
+						fallbackMarkOffset, 0.0f, static_cast<float>(std::numeric_limits<ImU16>::max())));
+				}
+				const auto markShift = static_cast<ImU16>(std::clamp(
+					std::lround(checkmarkLeftOffset), 0L, static_cast<long>(baseMarkOffset)));
+				menuColumns.OffsetMark = static_cast<ImU16>(baseMarkOffset - (*selected ? markShift : 0));
+				const SKSE::stl::scope_exit restoreMarkOffset(
+					[&menuColumns, originalMarkOffset]() noexcept { menuColumns.OffsetMark = originalMarkOffset; });
+
+				const ImVec2 textPos(window->DC.CursorPos.x, window->DC.CursorPos.y + window->DC.CurrLineTextBaseOffset);
+				const float availableWidth = ImGui::GetContentRegionAvail().x;
+				pressed = ImGui::MenuItem(label, nullptr, *selected && !selectedIcon, enabled);
+				if (*selected && selectedIcon) {
+					constexpr float checkmarkOffsetXRatio = 0.40f;
+					constexpr float checkmarkOffsetYRatio = 0.134f * 0.5f;
+					constexpr float checkmarkSizeRatio = 0.866f;
+					const float fontSize = ImGui::GetFontSize();
+					const float iconSize = fontSize * checkmarkSizeRatio;
+					const float minimumWidth = static_cast<float>(std::max(menuColumns.TotalWidth, menuColumns.NextTotalWidth));
+					const float stretchWidth = std::max(0.0f, availableWidth - minimumWidth);
+					const ImVec2 iconMin(textPos.x + menuColumns.OffsetMark + stretchWidth + fontSize * checkmarkOffsetXRatio,
+						textPos.y + fontSize * checkmarkOffsetYRatio);
+					selectedIcon(drawList, iconMin, ImVec2(iconMin.x + iconSize, iconMin.y + iconSize),
+						ImGui::GetColorU32(enabled ? ImGuiCol_Text : ImGuiCol_TextDisabled));
+				}
+			}
+		}
+
+		const ImRect itemRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax());
+		const bool hovered = ImGui::IsItemHovered();
+		const bool active = ImGui::IsItemActive();
+		const bool focused = ImGui::IsItemFocused();
+
+		drawList->ChannelsSetCurrent(0);
+		if (hovered || active || focused) {
+			drawList->AddRectFilled(
+				itemRect.Min,
+				itemRect.Max,
+				ImGui::GetColorU32(active ? ImGuiCol_HeaderActive : ImGuiCol_HeaderHovered),
+				GetThemedButtonHighlightRounding(itemRect.Min, itemRect.Max));
+		}
+
+		return pressed;
+	}
+
 	void DrawIconCircle(ImVec2 center, float radius, ImU32 color, bool filled)
 	{
 		auto* drawList = ImGui::GetWindowDrawList();
@@ -1929,12 +2739,12 @@ namespace Util
 	}
 
 	// Close-button cross, sized like ImGui's RenderCloseButton.
-	static void DrawCloseCross(ImDrawList* drawList, const ImVec2& c, float fontSize)
+	static void DrawCloseCross(ImDrawList* drawList, const ImVec2& c, float fontSize, float insetScale = 1.0f, float thickness = 1.0f)
 	{
-		const float d = fontSize * kCloseCrossDiagonalScale - kCloseCrossInset;
+		const float d = fontSize * kCloseCrossDiagonalScale - kCloseCrossInset * insetScale;
 		const ImU32 col = ImGui::GetColorU32(ImGuiCol_Text);
-		drawList->AddLine({ c.x - d, c.y - d }, { c.x + d, c.y + d }, col);
-		drawList->AddLine({ c.x + d, c.y - d }, { c.x - d, c.y + d }, col);
+		drawList->AddLine({ c.x - d, c.y - d }, { c.x + d, c.y + d }, col, thickness);
+		drawList->AddLine({ c.x + d, c.y - d }, { c.x - d, c.y + d }, col, thickness);
 	}
 
 	// Draws a rounded close button overlay, matching native ImGui CloseButton position.
@@ -1979,6 +2789,8 @@ namespace Util
 
 	bool BeginWithRoundedClose(const char* name, bool* p_open, ImGuiWindowFlags flags)
 	{
+		DialogSizeAnimation animation;
+		PrepareDialogSizeAnimation(ImGui::FindWindowByName(name), flags, animation);
 		bool visible = false;
 		{
 			NativeTitleBarButtonHighlightGuard guard;
@@ -1990,6 +2802,8 @@ namespace Util
 
 	bool BeginPopupModalWithRoundedClose(const char* name, bool* p_open, ImGuiWindowFlags flags)
 	{
+		DialogSizeAnimation animation;
+		PrepareDialogSizeAnimation(GetOpenDialogWindow(name), flags, animation);
 		bool visible = false;
 		{
 			NativeTitleBarButtonHighlightGuard guard;
@@ -2006,6 +2820,10 @@ namespace Util
 	// frame was and re-checks are one frame behind a dock/undock transition.
 	static std::unordered_map<std::string, bool> s_customHeaderWasDocked;
 
+	// Draws the close button's crossed lines, matching DrawRoundedCloseHighlight's native geometry.
+	// Unlike the native button, nothing else renders the X, so it has to be drawn unconditionally
+	// rather than only while highlighted.
+
 	float GetEditorChromeHeaderHeight()
 	{
 		// FontSize + FramePadding.y on each side of the glyph, then the same pad again as outer air
@@ -2020,9 +2838,32 @@ namespace Util
 
 	float GetTextInkCenterY()
 	{
-		// Measured from 'H' since cap height and ascent vary per font.
-		const ImFontGlyph* glyph = ImGui::GetFontBaked()->FindGlyph('H');
-		return glyph ? (glyph->Y0 + glyph->Y1) * 0.5f : ImGui::GetFontSize() * 0.5f;
+		// Centre capital-letter ink, measured from 'H' since cap height and ascent vary per font.
+		auto* baked = ImGui::GetFontBaked();
+		const ImFontGlyph* glyph = baked->FindGlyph('H');
+		const float inkCenter = glyph ? (glyph->Y0 + glyph->Y1) * 0.5f * ImGui::GetFontSize() / baked->Size : ImGui::GetFontSize() * 0.5f;
+		return inkCenter;
+	}
+
+	float GetTextInkCenterY(std::string_view text)
+	{
+		if (text.empty())
+			return GetTextInkCenterY();
+		float inkTop = FLT_MAX, inkBottom = -FLT_MAX;
+		auto* baked = ImGui::GetFontBaked();
+		const char* end = text.data() + text.size();
+		for (const char* cursor = text.data(); cursor < end;) {
+			unsigned int codepoint;
+			const int length = ImTextCharFromUtf8(&codepoint, cursor, end);
+			if (!length)
+				break;
+			cursor += length;
+			if (const auto* glyph = baked->FindGlyph(static_cast<ImWchar>(codepoint)); glyph && glyph->Visible) {
+				inkTop = std::min(inkTop, glyph->Y0);
+				inkBottom = std::max(inkBottom, glyph->Y1);
+			}
+		}
+		return inkTop <= inkBottom ? (inkTop + inkBottom) * 0.5f * ImGui::GetFontSize() / baked->Size : GetTextInkCenterY();
 	}
 
 	float CenterTextTopY(float rowTop, float rowHeight)
@@ -2043,13 +2884,17 @@ namespace Util
 		const float rowHeight = GetEditorChromeHeaderHeight();
 		const float avail = ImGui::GetContentRegionAvail().x;
 		const ImVec2 contentStart = ImGui::GetCursorScreenPos();
-		// Begin() lands the cursor below WindowPadding; pull the header flush under the border so
-		// the title/icons aren't sitting in a padded gap beneath the window's top edge.
 		const ImVec2 rowStart(contentStart.x, contentStart.y - style.WindowPadding.y);
 		// AlwaysAutoResize sizes from CursorMaxPos. Drag/close chrome laid out to last-frame
 		// `avail` would otherwise lock that width on scale-down (Palette grew but never shrank).
 		const bool autoResize = (window->Flags & ImGuiWindowFlags_AlwaysAutoResize) != 0;
 		const ImVec2 cursorMaxBeforeHeader = window->DC.CursorMaxPos;
+		if (window->Flags & ImGuiWindowFlags_NoBackground) {
+			window->DrawList->PushClipRect(window->Rect().Min, window->Rect().Max, false);
+			window->DrawList->AddRectFilled(window->Pos, ImVec2(window->Pos.x + window->Size.x, rowStart.y + rowHeight),
+				ImGui::GetColorU32(ImGuiCol_WindowBg), window->WindowRounding, ImDrawFlags_RoundCornersTop);
+			window->DrawList->PopClipRect();
+		}
 
 		ImGui::SetCursorScreenPos(rowStart);
 		// AllowOverlap so title/extras/close drawn afterward still receive hover/click.
@@ -2063,7 +2908,7 @@ namespace Util
 			const float iconSize = ImGui::GetFontSize();
 			const float iconY = rowStart.y + (rowHeight - iconSize) * 0.5f;
 			drawLeading(ImVec2(rowStart.x, iconY), iconSize);
-			titleX += iconSize + style.ItemInnerSpacing.x + 2.0f;
+			titleX += iconSize + style.ItemInnerSpacing.x + style.FramePadding.x;
 		}
 
 		// Title: centre capital-letter ink in the row (see GetEditorChromeTextCursorOffsetY).
@@ -2074,7 +2919,10 @@ namespace Util
 		ImGui::TextUnformatted(displayTitle.data(), displayTitle.data() + displayTitle.size());
 
 		if (drawExtras) {
-			ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+			if (displayTitle.empty())
+				ImGui::SetCursorScreenPos(ImVec2(titleX, rowStart.y + (rowHeight - ImGui::GetFrameHeight()) * 0.5f));
+			else
+				ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
 			drawExtras();
 		}
 
@@ -2085,7 +2933,8 @@ namespace Util
 				rowStart.y + (rowHeight - closeSize) * 0.5f));
 			auto _style = TransparentIconButtonStyle();
 			const bool clicked = Util::Button("##CustomHeaderClose", ImVec2(closeSize, closeSize));
-			DrawCloseCross(ImGui::GetWindowDrawList(), ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()).GetCenter(), ImGui::GetFontSize());
+			DrawCloseCross(ImGui::GetWindowDrawList(), ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()).GetCenter(), closeSize,
+				GetUIScale(), ThemeManager::Constants::EDITOR_CHROME_STROKE_WIDTH * GetUIScale());
 			if (clicked)
 				*p_open = false;
 		}
@@ -2093,7 +2942,7 @@ namespace Util
 		// Separator is the bottom edge of the bar; no ItemInnerSpacing above it (that was
 		// doubling the bottom air vs the top). Zero ItemSpacing so Separator itself doesn't
 		// insert another half-gap; restore WindowPadding below for the body, matching native
-		// title-bar → content layout.
+		// title-bar â†’ content layout.
 		ImGui::SetCursorScreenPos(ImVec2(contentStart.x, rowStart.y + rowHeight));
 		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(style.ItemSpacing.x, 0.0f));
 		ImGui::Separator();
@@ -2170,32 +3019,42 @@ namespace Util
 		return m_shouldDraw;
 	}
 
-	ID3D11ShaderResourceView* GetCategoryIcon(const char* categoryKey)
+	ID3D11ShaderResourceView* GetCategoryIcon(std::string_view category)
 	{
+		ID3D11ShaderResourceView* categoryIcon = nullptr;
 		auto& icons = Util::IconLoader::GetIcons();
 
-		if (strcmp(categoryKey, "Characters") == 0) {
-			return icons.characters.texture;
-		} else if (strcmp(categoryKey, "Display") == 0) {
-			return icons.display.texture;
-		} else if (strcmp(categoryKey, "Grass") == 0) {
-			return icons.grass.texture;
-		} else if (strcmp(categoryKey, "Lighting") == 0) {
-			return icons.lighting.texture;
-		} else if (strcmp(categoryKey, "Sky") == 0) {
-			return icons.sky.texture;
-		} else if (strcmp(categoryKey, "Landscape & Textures") == 0) {
-			return icons.landscape.texture;
-		} else if (strcmp(categoryKey, "Water") == 0) {
-			return icons.water.texture;
-		} else if (strcmp(categoryKey, "Utility") == 0) {
-			return icons.debug.texture;
-		} else if (strcmp(categoryKey, "Materials") == 0) {
-			return icons.materials.texture;
-		} else if (strcmp(categoryKey, "Post-Processing") == 0) {
-			return icons.postProcessing.texture;
+		if (category == "Characters") {
+			categoryIcon = icons.characters.texture;
+		} else if (category == "Display") {
+			categoryIcon = icons.display.texture;
+		} else if ((category == "Foliage" || category == "Grass")) {
+			categoryIcon = icons.grass.texture;
+		} else if (category == "Lighting") {
+			categoryIcon = icons.lighting.texture;
+		} else if (category == "Sky") {
+			categoryIcon = icons.sky.texture;
+		} else if (category == "Landscape & Textures") {
+			categoryIcon = icons.landscape.texture;
+		} else if (category == "Water") {
+			categoryIcon = icons.water.texture;
+		} else if (category == "Utility") {
+			categoryIcon = icons.debug.texture;
+		} else if (category == "Materials") {
+			categoryIcon = icons.materials.texture;
+		} else if (category == "Post-Processing") {
+			categoryIcon = icons.postProcessing.texture;
 		}
-		return nullptr;
+
+		return categoryIcon;
+	}
+
+	float GetSelectableTextInset()
+	{
+		const auto& style = ImGui::GetStyle();
+		const auto& surface = Surface::Get(Surface::Role::ListHighlight);
+		const float accentSpace = surface.enabled && surface.accentBar ? surface.accentBarWidth * GetUIScale() + style.ItemInnerSpacing.x : 0.0f;
+		return std::max(style.FramePadding.x, accentSpace);
 	}
 
 	bool DrawCategoryHeader(const char* categoryKey, const char* displayName, bool& isExpanded, int categoryCount)
@@ -2216,7 +3075,7 @@ namespace Util
 		const float iconSpacing = currentFontSize * C::SECTION_ICON_SPACING_SCALE;
 		const ImVec2 textSize = ImGui::CalcTextSize(displayName);
 
-		// Left-aligned label row: icon, secondary-coloured name, dimmer count, then a faint rule to the right edge
+		// Left-aligned icon, label, dimmed count and trailing rule.
 		const float scale = Util::GetUIScale();
 
 		ImGui::PushID(categoryKey);
@@ -2254,7 +3113,7 @@ namespace Util
 		if (currentX < pos.x + availableWidth - padX) {
 			ImVec4 line = ImGui::GetStyleColorVec4(ImGuiCol_Separator);
 			line.w *= ThemeManager::Constants::CATEGORY_HEADER_LINE_ALPHA;
-			drawList->AddLine(ImVec2(currentX, lineY), ImVec2(pos.x + availableWidth - padX, lineY), ImGui::GetColorU32(line), 1.0f);
+			drawList->AddLine(ImVec2(currentX, lineY), ImVec2(pos.x + availableWidth - padX, lineY), ImGui::GetColorU32(line), ThemeManager::Constants::SEPARATOR_THICKNESS * scale);
 		}
 
 		if (clicked)
@@ -2267,9 +3126,10 @@ namespace Util
 		return clicked;
 	}
 
-	bool DrawSectionHeader(const char* sectionName, bool useWhiteText, bool isCollapsible, bool* isExpanded)
+	bool DrawSectionHeader(const char* sectionName, bool useWhiteText, bool isCollapsible, bool* isExpanded, IconDrawCallback icon)
 	{
 		bool stateChanged = false;
+		const float scale = GetUIScale();
 
 		// Use Menu theme colors for consistent styling
 		auto& theme = globals::menu->GetTheme().FeatureHeading;
@@ -2305,21 +3165,36 @@ namespace Util
 			ImVec2 pos = ImGui::GetCursorScreenPos();
 			float availableWidth = ImGui::GetContentRegionAvail().x;
 			ImVec2 textSize = ImGui::CalcTextSize(sectionName);
-			// The gap is split evenly above and below the label, like a category header
-			const float gap = C::SECTION_HEADER_GAP * GetUIScale();
-			const float textTop = pos.y + gap * 0.5f;
-			const float sideGap = ImGui::GetStyle().ItemInnerSpacing.x;
+			const float iconSize = icon ? ImGui::GetFontSize() : 0.0f;
+			const float iconWidth = icon ? iconSize + ImGui::GetStyle().ItemInnerSpacing.x : 0.0f;
+			const float contentWidth = textSize.x + iconWidth;
 
-			// A rule either side of the centred label
-			const float lineY = textTop + textSize.y * 0.5f;
-			const float lineLength = (availableWidth - textSize.x) * 0.5f - sideGap;
+			// Calculate line positions
+			float lineY = pos.y + textSize.y * 0.5f;
+			float lineLength = (availableWidth - contentWidth - ThemeManager::Constants::CATEGORY_LABEL_GAP * scale * 2.0f) * 0.5f;  // 20px for padding
+
+			// Left line
 			if (lineLength > 0) {
-				drawList->AddLine(ImVec2(pos.x, lineY), ImVec2(pos.x + lineLength, lineY), headerColor, 1.0f);
-				drawList->AddLine(ImVec2(pos.x + availableWidth - lineLength, lineY), ImVec2(pos.x + availableWidth, lineY), headerColor, 1.0f);
+				drawList->AddLine(ImVec2(pos.x, lineY), ImVec2(pos.x + lineLength, lineY), headerColor, ThemeManager::Constants::SEPARATOR_THICKNESS * scale);
 			}
-			drawList->AddText(ImVec2(pos.x + (availableWidth - textSize.x) * 0.5f, textTop), headerColor, sectionName);
 
-			ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + textSize.y + gap));
+			// Right line
+			float rightLineStart = pos.x + lineLength + ThemeManager::Constants::CATEGORY_LABEL_GAP * scale + contentWidth + ThemeManager::Constants::CATEGORY_LABEL_GAP * scale;
+			if (rightLineStart < pos.x + availableWidth) {
+				drawList->AddLine(ImVec2(rightLineStart, lineY), ImVec2(pos.x + availableWidth, lineY), headerColor, ThemeManager::Constants::SEPARATOR_THICKNESS * scale);
+			}
+
+			// Center text
+			ImVec2 textPos = ImVec2(pos.x + lineLength + ThemeManager::Constants::CATEGORY_LABEL_GAP * scale, pos.y + ThemeManager::Constants::CATEGORY_ICON_OFFSET * scale);
+			if (icon) {
+				const ImVec2 iconMin(textPos.x, textPos.y + (textSize.y - iconSize) * 0.5f);
+				icon(drawList, iconMin, ImVec2(iconMin.x + iconSize, iconMin.y + iconSize), headerColor);
+				textPos.x += iconWidth;
+			}
+			drawList->AddText(textPos, headerColor, sectionName);
+
+			// Move cursor to next line
+			ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + textSize.y + ThemeManager::Constants::CATEGORY_ROW_GAP * scale));
 			ImGui::Dummy(ImVec2(availableWidth, 0.0f));
 		}
 
@@ -2418,6 +3293,13 @@ namespace Util
 		});
 	}
 
+	void AutoFitTableColumnsOnce()
+	{
+		static std::unordered_set<ImGuiID> fitted;
+		if (auto* table = ImGui::GetCurrentTable(); table && fitted.insert(table->ID).second)
+			ImGui::TableSetColumnWidthAutoAll(table);
+	}
+
 	bool VersionStringLess(const std::string& a, const std::string& b, bool ascending)
 	{
 		const auto parsePart = [](const std::string& part) {
@@ -2465,10 +3347,8 @@ namespace Util
 			return;
 		}
 
-		std::string lowerText = text;
-		std::string lowerSearch = searchTerm;
-		std::transform(lowerText.begin(), lowerText.end(), lowerText.begin(), [](unsigned char c) { return static_cast<char>(::tolower(c)); });
-		std::transform(lowerSearch.begin(), lowerSearch.end(), lowerSearch.begin(), [](unsigned char c) { return static_cast<char>(::tolower(c)); });
+		const std::string lowerText = Util::ToLowerAscii(text);
+		const std::string lowerSearch = Util::ToLowerAscii(searchTerm);
 
 		size_t pos = 0;
 		size_t lastPos = 0;
@@ -2510,26 +3390,25 @@ namespace Util
 		if (searchQuery.empty())
 			return true;
 
-		// ASCII-only folding: UTF-8 continuation bytes are left untouched, so localized names still match byte-for-byte
-		const auto lowerAscii = [](char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
-		const auto contains = [&](std::string_view text) {
-			return std::ranges::search(text, searchQuery, {}, lowerAscii, lowerAscii).begin() != text.end();
-		};
-
-		// The list shows the (possibly translated) display name and category label, so match those as well as the English names
-		return contains(feat->GetShortName()) ||
-		       contains(feat->GetName()) ||
-		       contains(feat->GetDisplayName()) ||
-		       contains(FeatureListRenderer::TranslateCategory(feat->GetCategory()));
+		return StringMatchesSearch(feat->GetShortName(), searchQuery) ||
+		       StringMatchesSearch(feat->GetName(), searchQuery) ||
+		       StringMatchesSearch(feat->GetDisplayName(), searchQuery) ||
+		       StringMatchesSearch(std::string(feat->GetCategory()), searchQuery) ||
+		       StringMatchesSearch(feat->GetDisplayCategory(), searchQuery);
 	}
 
-	bool StringMatchesSearch(const std::string& text, const std::string& searchQuery)
+	bool StringMatchesSearch(std::string_view text, std::string_view searchQuery)
 	{
-		if (searchQuery.empty())
-			return true;
+		return searchQuery.empty() || FoldForSearch(text).find(FoldForSearch(searchQuery)) != std::string::npos;
+	}
 
-		// Case-insensitive in every language, not only ASCII
-		return FoldForSearch(text).find(FoldForSearch(searchQuery)) != std::string::npos;
+	void DrawModalBackground(uint8_t alpha)
+	{
+		auto& io = ImGui::GetIO();
+		ImGui::GetBackgroundDrawList()->AddRectFilled(
+			ImVec2(0, 0),
+			io.DisplaySize,
+			IM_COL32(0, 0, 0, alpha));
 	}
 
 	void DrawBreathingText(const char* text, std::optional<ImVec4> color, float speed, float minAlpha, float maxAlpha)
@@ -2551,14 +3430,28 @@ namespace Util
 			baseColor.w);
 	}
 
+	ImVec4 GetReleaseStageColor(Feature::ReleaseStage stage)
+	{
+		auto& statusPalette = globals::menu->GetTheme().StatusPalette;
+		return stage == Feature::ReleaseStage::Alpha ? statusPalette.Error : statusPalette.Warning;
+	}
+
+	std::string AppendReleaseStageTag(std::string_view label, Feature::ReleaseStage stage)
+	{
+		const auto tag = Feature::GetReleaseStageTag(stage);
+		if (tag.empty())
+			return std::string(label);
+		return std::format("{} {}", label, tag);
+	}
+
 	void PushTintedFrameStyle(const ImVec4& color)
 	{
 		using Constants = ThemeManager::Constants;
-		ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(color.x, color.y, color.z, Constants::TINTED_FRAME_BG_ALPHA));
-		ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(color.x, color.y, color.z, Constants::TINTED_FRAME_BG_HOVERED_ALPHA));
-		ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(color.x, color.y, color.z, Constants::TINTED_FRAME_BG_ACTIVE_ALPHA));
+		ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(color.x, color.y, color.z, Surface::FillOpacity(Constants::TINTED_FRAME_BG_ALPHA)));
+		ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(color.x, color.y, color.z, Surface::FillOpacity(Constants::TINTED_FRAME_BG_HOVERED_ALPHA)));
+		ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(color.x, color.y, color.z, Surface::FillOpacity(Constants::TINTED_FRAME_BG_ACTIVE_ALPHA)));
 		ImGui::PushStyleColor(ImGuiCol_Border, color);
-		ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, Constants::TINTED_FRAME_BORDER_SIZE);
+		ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, Constants::TINTED_FRAME_BORDER_SIZE * GetUIScale());
 	}
 
 	void PopTintedFrameStyle()
@@ -2569,6 +3462,147 @@ namespace Util
 
 	namespace detail
 	{
+		constexpr std::size_t kSearchableComboBufferSize = 256;
+		constexpr int kSearchableComboPruneIntervalFrames = 600;
+		constexpr int kSearchableComboStaleFrames = 3600;
+
+		float GetSearchFieldTextInset(float iconWidth)
+		{
+			return C::SEARCH_ICON_OFFSET_X * GetSearchUIScale() + iconWidth + C::ICON_LABEL_GAP * GetUIScale();
+		}
+
+		struct SearchableComboState
+		{
+			std::array<char, kSearchableComboBufferSize> filter{};
+			std::uint64_t filterRevision = 0;
+			bool open = false;
+			int lastSeenFrame = 0;
+			int lastOpenFrame = -1;
+
+			const void* cachedUserData = nullptr;
+			SearchableComboLabelGetter cachedGetter = nullptr;
+			std::uint64_t cachedItemsRevision = 0;
+			std::uint64_t cachedFilterRevision = std::numeric_limits<std::uint64_t>::max();
+			int cachedItemCount = -1;
+			std::vector<int> filteredIndices;
+		};
+
+		struct SearchableComboFrame
+		{
+			SearchableComboState* state = nullptr;
+			ImGuiLastItemData openerItem;
+			float* savedScrollY = nullptr;
+			bool restoreScroll = false;
+		};
+
+		struct SearchableComboStorage
+		{
+			ImGuiContext* context = nullptr;
+			std::unordered_map<ImGuiID, SearchableComboState> states;
+			std::vector<SearchableComboFrame> frames;
+			int lastPruneFrame = 0;
+		};
+
+		SearchableComboStorage& GetSearchableComboStorage()
+		{
+			static SearchableComboStorage storage;
+			if (storage.context != GImGui) {
+				storage = {};
+				storage.context = GImGui;
+			}
+			return storage;
+		}
+
+		SearchableComboState& GetSearchableComboState(ImGuiID id)
+		{
+			auto& storage = GetSearchableComboStorage();
+			const int frame = ImGui::GetFrameCount();
+			if (frame < storage.lastPruneFrame ||
+				frame - storage.lastPruneFrame >= kSearchableComboPruneIntervalFrames) {
+				std::erase_if(storage.states, [frame](const auto& entry) {
+					return frame >= entry.second.lastSeenFrame &&
+					       frame - entry.second.lastSeenFrame >= kSearchableComboStaleFrames;
+				});
+				storage.lastPruneFrame = frame;
+			}
+
+			auto& state = storage.states[id];
+			state.lastSeenFrame = frame;
+			return state;
+		}
+
+		void ClearSearchableComboFilter(SearchableComboState& state)
+		{
+			if (state.filter.front() == '\0')
+				return;
+			state.filter.front() = '\0';
+			++state.filterRevision;
+		}
+
+		constexpr unsigned char FoldAsciiCase(unsigned char value) noexcept
+		{
+			return value >= 'A' && value <= 'Z' ? static_cast<unsigned char>(value + ('a' - 'A')) : value;
+		}
+
+		bool ContainsCaseInsensitive(std::string_view text, std::string_view filter) noexcept
+		{
+			if (filter.empty())
+				return true;
+			if (filter.size() > text.size())
+				return false;
+			return std::search(text.begin(), text.end(), filter.begin(), filter.end(), [](char left, char right) {
+				return FoldAsciiCase(static_cast<unsigned char>(left)) ==
+				       FoldAsciiCase(static_cast<unsigned char>(right));
+			}) != text.end();
+		}
+
+		int GetSearchableComboMaxItemCount(ImGuiComboFlags flags) noexcept
+		{
+			if ((flags & ImGuiComboFlags_HeightSmall) != 0)
+				return 4;
+			if ((flags & ImGuiComboFlags_HeightLarge) != 0)
+				return 20;
+			if ((flags & ImGuiComboFlags_HeightLargest) != 0)
+				return -1;
+			return 8;
+		}
+
+		float GetSearchableComboPopupHeight(ImGuiComboFlags flags, int maxVisibleItems)
+		{
+			const int itemCount = maxVisibleItems > 0 ?
+			                          maxVisibleItems :
+			                          GetSearchableComboMaxItemCount(flags);
+			if (itemCount < 0)
+				return FLT_MAX;
+
+			const auto& style = ImGui::GetStyle();
+			const float listHeight = ImGui::GetTextLineHeightWithSpacing() * itemCount - style.ItemSpacing.y;
+			const float searchHeight = ImGui::GetFrameHeightWithSpacing() + style.ItemSpacing.y;
+			return searchHeight + listHeight + style.WindowPadding.y * 2.0f;
+		}
+
+		void SetSearchableComboPopupConstraints(
+			const char* previewValue, ImGuiComboFlags flags, int maxVisibleItems)
+		{
+			if ((GImGui->NextWindowData.HasFlags & ImGuiNextWindowDataFlags_HasSizeConstraint) != 0)
+				return;
+
+			const auto& style = ImGui::GetStyle();
+			float popupWidth = ImGui::CalcItemWidth();
+			if ((flags & ImGuiComboFlags_NoPreview) != 0) {
+				popupWidth = ImGui::GetFrameHeight();
+			} else if ((flags & ImGuiComboFlags_WidthFitPreview) != 0) {
+				const float arrowWidth = (flags & ImGuiComboFlags_NoArrowButton) != 0 ? 0.0f : ImGui::GetFrameHeight();
+				const float previewWidth = previewValue ? ImGui::CalcTextSize(previewValue, nullptr, true).x : 0.0f;
+				popupWidth = arrowWidth + previewWidth + style.FramePadding.x * 2.0f;
+			}
+
+			popupWidth = std::max(popupWidth, GetSearchableComboMinimumWidth());
+			ImGui::SetNextWindowSizeConstraints(
+				ImVec2(popupWidth, 0.0f),
+				ImVec2(popupWidth, GetSearchableComboPopupHeight(flags, maxVisibleItems)));
+		}
+
 		struct ComboSearchState
 		{
 			std::string buffer;
@@ -2582,60 +3616,333 @@ namespace Util
 		}
 	}
 
-	bool SearchField(const char* id, std::string& text, const char* hint, float width, bool ctrlFFocus,
-		ImGuiInputTextFlags flags, ImGuiInputTextCallback callback, void* userData)
+	float GetSearchableComboMinimumWidth()
 	{
-		ImGui::PushID(id);
+		const float iconWidth = Icons::CalcGlyphSize(Icons::TI(MenuIcons::kSearch)).x;
+		const float padding = detail::GetSearchFieldTextInset(iconWidth) + ImGui::GetStyle().FramePadding.x;
+		return std::ceil(ImGui::CalcTextSize(T("ui.search", "Search...")).x + padding * 2.0f);
+	}
+
+	bool BeginComboWithAction(const char* label, const char* previewValue, ComboPreviewAction& action, ImGuiComboFlags flags)
+	{
+		action.pressed = false;
+		if ((!action.label && !action.previewColor && !action.previewFont) || ImGui::GetCurrentWindow()->SkipItems)
+			return ImGui::BeginCombo(label, previewValue, flags);
 		const auto& style = ImGui::GetStyle();
-		const float searchScale = Util::GetSearchUIScale();
-		const float iconX = C::SEARCH_ICON_OFFSET_X * searchScale;
-		const float iconSize = Icons::CalcGlyphSize(Icons::TI(MenuIcons::kSearch)).x;
-		const float padLeft = iconX + iconSize + C::ICON_LABEL_GAP * GetUIScale();
-		const float frameHeight = ImGui::GetFrameHeight();
+		const auto origin = ImGui::GetCursorScreenPos();
+		const float width = ImGui::CalcItemWidth();
+		const float arrowWidth = flags & ImGuiComboFlags_NoArrowButton ? 0.0f : ImGui::GetFrameHeight();
+		const float previewRight = origin.x + width - arrowWidth - style.ItemInnerSpacing.x;
+		auto* drawList = ImGui::GetWindowDrawList();
+		ImDrawListSplitter layers;
+		float textRight = previewRight;
+		auto* previewFont = action.previewFont ? action.previewFont : ImGui::GetFont();
+		if (action.label) {
+			const float actionWidth = ImGui::CalcTextSize(action.label).x + style.FramePadding.x * 2.0f;
+			const float textWidth = previewFont->CalcTextSizeA(ImGui::GetFontSize(), FLT_MAX, 0.0f, previewValue).x;
+			const ImVec2 actionPosition(std::max(origin.x, std::min(origin.x + style.FramePadding.x + textWidth + style.ItemSpacing.x, previewRight - actionWidth)),
+				origin.y + style.FramePadding.y);
+			layers.Split(drawList, 2);
+			layers.SetCurrentChannel(drawList, 1);
+			const auto nextItem = GImGui->NextItemData;
+			ImGui::PushID(label);
+			ImGui::SetCursorScreenPos(actionPosition);
+			ImGui::BeginDisabled(!action.enabled);
+			ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x, 0.0f));
+			action.pressed = ImGui::Button(action.label);
+			if (action.pressed)
+				action.anchor = ImVec2(ImGui::GetItemRectMin().x, ImGui::GetItemRectMax().y);
+			ImGui::PopStyleVar();
+			ImGui::EndDisabled();
+			ImGui::PopID();
+			ImGui::SetCursorScreenPos(origin);
+			GImGui->NextItemData = nextItem;
+			layers.SetCurrentChannel(drawList, 0);
+			textRight = actionPosition.x - style.ItemInnerSpacing.x;
+		}
+		const bool open = ImGui::BeginCombo(label, "", flags);
+		const ImVec4 clip(origin.x, origin.y, std::max(origin.x, textRight), origin.y + ImGui::GetFrameHeight());
+		drawList->AddText(previewFont, ImGui::GetFontSize(), ImVec2(origin.x + style.FramePadding.x, origin.y + style.FramePadding.y),
+			action.previewColor ? action.previewColor : ImGui::GetColorU32(ImGuiCol_Text), previewValue, nullptr, 0.0f, &clip);
+		layers.Merge(drawList);
+		return open;
+	}
 
-		if (ctrlFFocus && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
-			ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F, false))
+	bool BeginSearchableCombo(
+		const char* label, const char* previewValue, ImGuiComboFlags flags,
+		const void* storageAddress, int maxVisibleItems, float* savedScrollY, ComboPreviewAction* action)
+	{
+		const ImGuiID id = ImGui::GetID(label);
+		auto& state = detail::GetSearchableComboState(id);
+		detail::SetSearchableComboPopupConstraints(previewValue, flags, maxVisibleItems);
+
+		const auto begin = [&] { return action ? BeginComboWithAction(label, previewValue, *action, flags) : ImGui::BeginCombo(label, previewValue, flags); };
+		bool open = false;
+		if (storageAddress) {
+			ActiveControlStorageGuard storageGuard(storageAddress);
+			open = begin();
+		} else {
+			open = begin();
+		}
+		const ImGuiLastItemData openerItem = GImGui->LastItemData;
+		if (!open) {
+			if (state.open)
+				detail::ClearSearchableComboFilter(state);
+			state.open = false;
+			return false;
+		}
+
+		const int frame = ImGui::GetFrameCount();
+		const bool popupAppearing = ImGui::IsWindowAppearing();
+		const bool continuingOpen = state.open && state.lastOpenFrame == frame - 1 && !popupAppearing;
+		if (state.open && !continuingOpen)
+			detail::ClearSearchableComboFilter(state);
+		const bool focusSearch = !continuingOpen && (!savedScrollY || *savedScrollY == 0.0f);
+		state.open = true;
+		state.lastOpenFrame = frame;
+		auto& comboStorage = detail::GetSearchableComboStorage();
+		comboStorage.frames.push_back({ &state, openerItem, savedScrollY, !continuingOpen });
+
+		ImGui::PushID(id);
+		if (focusSearch)
 			ImGui::SetKeyboardFocusHere();
-
-		// The clear button sits over the frame's right end, so the input has to let it take the hover.
-		const bool hadText = !text.empty();
-		if (hadText)
-			ImGui::SetNextItemAllowOverlap();
-		ImGui::SetNextItemWidth(width);
-		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padLeft, style.FramePadding.y));
-		bool changed = ImGui::InputTextWithHint("##input", hint, &text,
-			ImGuiInputTextFlags_EscapeClearsAll | flags, callback, userData);
-		ImGui::PopStyleVar();
-		const ImGuiLastItemData inputItem = ImGui::GetCurrentContext()->LastItemData;
-
-		// Escape here belongs to the field; without this the same press would also close the editor or menu.
-		if ((ImGui::IsItemActive() || ImGui::IsItemDeactivated()) && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
-			Menu::GetSingleton()->ConsumeEscape();
-
-		const ImVec2 min = ImGui::GetItemRectMin();
-		const ImVec2 max = ImGui::GetItemRectMax();
+		bool filterChanged = false;
 		{
-			ImVec4 iconColor = ImGui::GetStyleColorVec4(ImGuiCol_Text);
-			iconColor.w *= C::SEARCH_ICON_ALPHA;
-			Icons::DrawCenteredGlyph(ImGui::GetWindowDrawList(),
-				ImVec2(min.x + iconX, min.y),
-				ImVec2(iconSize, frameHeight), Icons::TI(MenuIcons::kSearch), ImGui::GetColorU32(iconColor));
+			ActiveControlStorageGuard storageGuard(nullptr);
+			filterChanged = SearchField("##search", state.filter.data(), state.filter.size(), T("ui.search", "Search..."), -FLT_MIN, false);
 		}
+		if (filterChanged)
+			++state.filterRevision;
 
-		if (!text.empty()) {
-			ImGui::SetCursorScreenPos(ImVec2(max.x - frameHeight, min.y));
-			if (IconButton("##clear", Icons::TI(ICON_TI_X), T("ui.search_clear", "Clear search"))) {
-				text.clear();
-				changed = true;
-			}
-			ImGui::GetCurrentContext()->LastItemData = inputItem;
-		}
-
+		ImGui::Separator();
 		ImGui::PopID();
+		GImGui->LastItemData = openerItem;
+		return true;
+	}
+
+	void EndSearchableCombo()
+	{
+		auto& storage = detail::GetSearchableComboStorage();
+		IM_ASSERT(!storage.frames.empty() && "EndSearchableCombo called without BeginSearchableCombo");
+		if (storage.frames.empty())
+			return;
+
+		const ImGuiLastItemData openerItem = storage.frames.back().openerItem;
+		if (auto* savedScrollY = storage.frames.back().savedScrollY) {
+			if (storage.frames.back().restoreScroll)
+				ImGui::SetScrollY(*savedScrollY);
+			else
+				*savedScrollY = ImGui::GetScrollY();
+		}
+		storage.frames.pop_back();
+		ImGui::EndCombo();
+		GImGui->LastItemData = openerItem;
+	}
+
+	std::string_view GetSearchableComboFilter()
+	{
+		const auto& frames = detail::GetSearchableComboStorage().frames;
+		return frames.empty() ? std::string_view{} : std::string_view(frames.back().state->filter.data());
+	}
+
+	bool SearchableComboMatches(std::string_view text)
+	{
+		return detail::ContainsCaseInsensitive(text, GetSearchableComboFilter());
+	}
+
+	void SearchableComboClipper::Begin(int itemCount, SearchableComboLabelGetter getter,
+		const void* userData, std::uint64_t itemsRevision, float itemHeight)
+	{
+		filteredIndices = nullptr;
+		itemCount = std::max(itemCount, 0);
+		auto& frames = detail::GetSearchableComboStorage().frames;
+		if (frames.empty() || !getter || GetSearchableComboFilter().empty()) {
+			clipper.Begin(itemCount, itemHeight);
+			return;
+		}
+
+		auto& state = *frames.back().state;
+		if (state.cachedUserData != userData || state.cachedGetter != getter ||
+			state.cachedItemsRevision != itemsRevision || state.cachedItemCount != itemCount ||
+			state.cachedFilterRevision != state.filterRevision) {
+			state.filteredIndices.clear();
+			state.filteredIndices.reserve(static_cast<std::size_t>(itemCount));
+			const std::string_view filter(state.filter.data());
+			for (int itemIndex = 0; itemIndex < itemCount; ++itemIndex) {
+				const char* label = getter(userData, itemIndex);
+				if (label && detail::ContainsCaseInsensitive(label, filter))
+					state.filteredIndices.push_back(itemIndex);
+			}
+			state.cachedUserData = userData;
+			state.cachedGetter = getter;
+			state.cachedItemsRevision = itemsRevision;
+			state.cachedItemCount = itemCount;
+			state.cachedFilterRevision = state.filterRevision;
+		}
+
+		filteredIndices = &state.filteredIndices;
+		clipper.Begin(static_cast<int>(filteredIndices->size()), itemHeight);
+	}
+
+	void SearchableComboClipper::IncludeItemByIndex(int itemIndex)
+	{
+		if (!filteredIndices) {
+			if (itemIndex >= 0 && itemIndex < clipper.ItemsCount)
+				clipper.IncludeItemByIndex(itemIndex);
+			return;
+		}
+
+		const auto found = std::lower_bound(filteredIndices->begin(), filteredIndices->end(), itemIndex);
+		if (found != filteredIndices->end() && *found == itemIndex)
+			clipper.IncludeItemByIndex(static_cast<int>(found - filteredIndices->begin()));
+	}
+
+	bool SearchableComboClipper::Step()
+	{
+		return clipper.Step();
+	}
+
+	int SearchableComboClipper::GetDisplayStart() const noexcept
+	{
+		return clipper.DisplayStart;
+	}
+
+	int SearchableComboClipper::GetDisplayEnd() const noexcept
+	{
+		return clipper.DisplayEnd;
+	}
+
+	int SearchableComboClipper::GetItemIndex(int displayIndex) const noexcept
+	{
+		if (!filteredIndices)
+			return displayIndex;
+		if (displayIndex < 0 || displayIndex >= static_cast<int>(filteredIndices->size()))
+			return -1;
+		return (*filteredIndices)[displayIndex];
+	}
+
+	bool SearchableCombo(const char* label, int* currentItem, int itemCount,
+		SearchableComboLabelGetter getter, const void* userData,
+		ImGuiComboFlags flags, std::uint64_t itemsRevision)
+	{
+		if (!currentItem || !getter)
+			return false;
+
+		const char* previewValue = *currentItem >= 0 && *currentItem < itemCount ?
+		                               getter(userData, *currentItem) :
+		                               nullptr;
+		if (!BeginSearchableCombo(label, previewValue, flags, currentItem))
+			return false;
+
+		bool changed = false;
+		const bool scrollToSelection = ImGui::IsWindowAppearing() && GetSearchableComboFilter().empty();
+		SearchableComboClipper itemClipper;
+		itemClipper.Begin(itemCount, getter, userData, itemsRevision);
+		itemClipper.IncludeItemByIndex(*currentItem);
+		while (itemClipper.Step()) {
+			for (int displayIndex = itemClipper.GetDisplayStart();
+				displayIndex < itemClipper.GetDisplayEnd(); ++displayIndex) {
+				const int itemIndex = itemClipper.GetItemIndex(displayIndex);
+				const char* itemLabel = getter(userData, itemIndex);
+				if (!itemLabel)
+					continue;
+				const bool selected = itemIndex == *currentItem;
+				ImGui::PushID(itemIndex);
+				if (RoundedSelectable(itemLabel, selected)) {
+					changed = !selected;
+					*currentItem = itemIndex;
+				}
+				if (selected && scrollToSelection)
+					ImGui::SetScrollHereY(0.5f);
+				ImGui::PopID();
+			}
+		}
+		EndSearchableCombo();
+		if (changed)
+			ImGui::MarkItemEdited(GImGui->LastItemData.ID);
 		return changed;
 	}
 
-	std::string DrawComboSearchInput(const char* id)
+	namespace
+	{
+		template <class Text, class Input>
+		bool DrawSearchField(const char* id, Text& text, const char* hint, float width, bool ctrlFFocus, Input&& input)
+
+		{
+			ImGui::PushID(id);
+			const auto& style = ImGui::GetStyle();
+			const float searchScale = Util::GetSearchUIScale();
+			const float iconX = C::SEARCH_ICON_OFFSET_X * searchScale;
+			const float iconSize = Icons::CalcGlyphSize(Icons::TI(MenuIcons::kSearch)).x;
+			const float padLeft = detail::GetSearchFieldTextInset(iconSize);
+			const float frameHeight = ImGui::GetFrameHeight();
+
+			if (ctrlFFocus && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+				ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F, false))
+				ImGui::SetKeyboardFocusHere();
+
+			// The clear button sits over the frame's right end, so the input has to let it take the hover.
+			const bool hadText = !text.empty();
+			if (hadText)
+				ImGui::SetNextItemAllowOverlap();
+			ImGui::SetNextItemWidth(width);
+			ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(padLeft, style.FramePadding.y));
+			bool changed = input("##input", hint);
+			ImGui::PopStyleVar();
+			const ImGuiLastItemData inputItem = ImGui::GetCurrentContext()->LastItemData;
+
+			// Escape here belongs to the field; without this the same press would also close the editor or menu.
+			if ((ImGui::IsItemActive() || ImGui::IsItemDeactivated()) && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+				Menu::GetSingleton()->ConsumeEscape();
+
+			const ImVec2 min = ImGui::GetItemRectMin();
+			const ImVec2 max = ImGui::GetItemRectMax();
+			{
+				ImVec4 iconColor = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+				iconColor.w *= C::SEARCH_ICON_ALPHA;
+				Icons::DrawCenteredGlyph(ImGui::GetWindowDrawList(),
+					ImVec2(min.x + iconX, min.y),
+					ImVec2(iconSize, frameHeight), Icons::TI(MenuIcons::kSearch), ImGui::GetColorU32(iconColor));
+			}
+
+			if (!text.empty()) {
+				ImGui::SetCursorScreenPos(ImVec2(max.x - frameHeight, min.y));
+				if (IconButton("##clear", Icons::TI(ICON_TI_X), T("ui.search_clear", "Clear search"))) {
+					text.clear();
+					changed = true;
+				}
+				ImGui::GetCurrentContext()->LastItemData = inputItem;
+			}
+
+			ImGui::PopID();
+			return changed;
+		}
+
+	}
+
+	bool SearchField(const char* id, std::string& text, const char* hint, float width, bool ctrlFFocus,
+		ImGuiInputTextFlags flags, ImGuiInputTextCallback callback, void* userData)
+	{
+		return DrawSearchField(id, text, hint, width, ctrlFFocus, [&](const char* inputId, const char* inputHint) {
+			return ImGui::InputTextWithHint(inputId, inputHint, &text, ImGuiInputTextFlags_EscapeClearsAll | flags, callback, userData);
+		});
+	}
+
+	bool SearchField(const char* id, char* buffer, std::size_t capacity, const char* hint, float width, bool ctrlFFocus,
+		ImGuiInputTextFlags flags, ImGuiInputTextCallback callback, void* userData)
+	{
+		struct BufferText
+		{
+			char* buffer;
+			bool empty() const { return buffer[0] == '\0'; }
+			void clear() { buffer[0] = '\0'; }
+		} text{ buffer };
+		return DrawSearchField(id, text, hint, width, ctrlFFocus, [&](const char* inputId, const char* inputHint) {
+			return ImGui::InputTextWithHint(inputId, inputHint, buffer, capacity, ImGuiInputTextFlags_EscapeClearsAll | flags, callback, userData);
+		});
+	}
+
+	std::string DrawComboSearchInput(const char* id, bool drawSeparator)
 	{
 		auto& state = detail::GetComboSearchStates()[id];
 
@@ -2647,7 +3954,8 @@ namespace Util
 		char widgetId[128];
 		snprintf(widgetId, sizeof(widgetId), "##%s_search", id);
 		SearchField(widgetId, state.buffer, T("ui.search", "Search..."), ImGui::CalcItemWidth(), false);
-		ImGui::Separator();
+		if (drawSeparator)
+			ImGui::Separator();
 
 		return state.buffer;
 	}
@@ -2657,6 +3965,23 @@ namespace Util
 		auto& state = detail::GetComboSearchStates()[id];
 		state.buffer.clear();
 		state.needsFocus = true;
+	}
+
+	void DrawSearchIcon(const ImVec2& position, float size, float alpha)
+	{
+		const auto icon = Icons::TI(ICON_TI_SEARCH);
+		Icons::FontGuard font(icon);
+		const ImVec2 extent(size, size);
+		auto color = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+		color.w *= alpha;
+		ImGui::GetWindowDrawList()->AddText(Icons::GetCenteredGlyphPos(position, extent, icon.utf8), ImGui::GetColorU32(color), icon.utf8);
+	}
+
+	void DrawFeatureSearchBar(std::string& searchString, float availableWidth)
+	{
+		MenuFonts::FontRoleGuard fontGuard(Menu::FontRole::Subheading);
+		SearchField("##feature_search", searchString, T("ui.search_features", "Search Features..."),
+			availableWidth > 0.0f ? availableWidth : ImGui::GetContentRegionAvail().x, false);
 	}
 
 	TableSortSpec ReadTableSortSpec(int defaultColumn, bool defaultAscending)
@@ -2718,17 +4043,58 @@ namespace Util
 		}
 	}
 
+	bool SelectTabByLabel(std::string_view label)
+	{
+		ImGuiContext& context = *ImGui::GetCurrentContext();
+		for (auto& [id, bar] : g_pillTabBars) {
+			if (bar.lastFrameVisible < context.FrameCount - 1 || bar.lastFrameVisible > context.FrameCount)
+				continue;
+			const auto selectTab = [&](const std::vector<PillTabItemState>& tabs) {
+				for (const auto& tab : tabs) {
+					if (TabLabelMatches(tab.label, label)) {
+						bar.selectedId = tab.id;
+						bar.nextSelectedId = 0;
+						return true;
+					}
+				}
+				return false;
+			};
+			if (bar.lastFrameVisible == context.FrameCount && std::ranges::find(g_pillTabStack, id) != g_pillTabStack.end() &&
+				selectTab(bar.itemsThisFrame))
+				return true;
+			if (selectTab(bar.itemsForStrip))
+				return true;
+		}
+		for (int i = 0; i < context.TabBars.GetMapSize(); ++i) {
+			ImGuiTabBar* bar = context.TabBars.TryGetMapData(i);
+			if (!bar || bar->PrevFrameVisible < context.FrameCount - 1)
+				continue;
+			for (ImGuiTabItem& tab : bar->Tabs) {
+				if (TabLabelMatches(ImGui::TabBarGetTabName(bar, &tab), label)) {
+					bar->NextSelectedTabId = tab.ID;
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	void DrawOpenFolderSelectable(const char* label, const wchar_t* pluginDir)
+	{
+		if (RoundedSelectable(label, false)) {
+			auto realPath = Util::PathHelpers::GetRealPathFromDataRelative(pluginDir);
+			ShellExecuteW(nullptr, L"open", realPath.empty() ? pluginDir : realPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+		}
+	}
+
 	void DrawDllVersionTable(
 		const char* label,
 		const wchar_t* pluginDir,
 		const std::vector<std::pair<std::string, std::string>>& dllVersions,
 		const char* tableId)
 	{
-		if (ImGui::Selectable(label)) {
-			auto realPath = Util::PathHelpers::GetRealPathFromDataRelative(pluginDir);
-			ShellExecuteW(nullptr, L"open", realPath.empty() ? pluginDir : realPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-		}
-		std::vector<std::string> headers = { T("ui.dll_table.name", "DLL Name"), T("ui.dll_table.version", "Version") };
+		DrawOpenFolderSelectable(label, pluginDir);
+		std::vector<std::string> headers = { T("ui.table.dll_name", "DLL Name"), T("ui.table.version", "Version") };
 		std::vector<std::vector<std::string>> rows;
 		rows.reserve(dllVersions.size());
 		for (const auto& [name, version] : dllVersions)
@@ -2740,7 +4106,7 @@ namespace Util
 	void DropdownArrowButton(const char* popupId, const char* tooltip, bool disabled, const char* disabledTooltip)
 	{
 		const ImVec2 fieldMin = ImGui::GetItemRectMin();
-		ImGui::SameLine(0.0f, 0.0f);
+		ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
 		{
 			const DisableGuard disableGuard(disabled);
 			if (ImGui::ArrowButton(std::format("##Arrow{}", popupId).c_str(), ImGuiDir_Down))
@@ -2756,6 +4122,11 @@ namespace Util
 	// Theme-aware color accessor functions
 	namespace Colors
 	{
+		ImVec4 GetTimerCritical()
+		{
+			return globals::menu->GetTheme().StatusPalette.Error;
+		}
+
 		ImVec4 GetDefault()
 		{
 			return globals::menu->GetTheme().Palette.Text;
@@ -2791,6 +4162,11 @@ namespace Util
 		ImVec4 GetDisabled()
 		{
 			return globals::menu->GetTheme().StatusPalette.Disable;
+		}
+
+		ImVec4 GetRestartNeeded()
+		{
+			return globals::menu->GetTheme().StatusPalette.RestartNeeded;
 		}
 
 		ImVec4 GetSecondary()
@@ -2853,6 +4229,8 @@ namespace Util
 		UTIL_TEXT_WRAPPED(WrappedInfo, GetInfo)
 		UTIL_TEXT(Disabled, GetDisabled)
 		UTIL_TEXT_WRAPPED(WrappedDisabled, GetDisabled)
+		UTIL_TEXT(RestartNeeded, GetRestartNeeded)
+		UTIL_TEXT_WRAPPED(WrappedRestartNeeded, GetRestartNeeded)
 		UTIL_TEXT(Secondary, GetSecondary)
 		UTIL_TEXT_WRAPPED(WrappedSecondary, GetSecondary)
 
@@ -3184,6 +4562,18 @@ namespace Util
 			if (combo.empty())
 				return "None";
 
+			bool hasVRInput = false;
+			for (const auto& input : combo) {
+				if (input.GetDevice() != InputDeviceType::Keyboard && input.GetDevice() != InputDeviceType::Mouse) {
+					hasVRInput = true;
+					break;
+				}
+			}
+
+			if (hasVRInput && globals::game::isVR) {
+				return InputCombo::GetVRString(combo);
+			}
+
 			std::string result;
 			for (size_t i = 0; i < combo.size(); ++i) {
 				if (i > 0)
@@ -3268,7 +4658,8 @@ namespace Util
 	bool LoadDDSTextureFromFile(ID3D11Device* device,
 		const char* filename,
 		ID3D11ShaderResourceView** out_srv,
-		ImVec2& out_size)
+		ImVec2& out_size,
+		const char* resourceName)
 	{
 		if (!device || !out_srv) {
 			logger::warn("LoadDDSTextureFromFile: Invalid parameters");
@@ -3277,33 +4668,9 @@ namespace Util
 
 		*out_srv = nullptr;
 
-		// Try to load from BSA using Skyrim's resource system
-		RE::BSResourceNiBinaryStream bsaStream(filename);
-		if (!bsaStream.good()) {
-			logger::warn("LoadDDSTextureFromFile: Failed to open resource: {}", filename);
-			return false;
-		}
-
-		// Read entire DDS file into memory
-		std::vector<uint8_t> ddsData;
-		auto size = bsaStream.stream->totalSize;
-		if (size == 0) {
-			logger::warn("LoadDDSTextureFromFile: Resource has zero size: {}", filename);
-			return false;
-		}
-
-		ddsData.resize(size);
-		bsaStream.read(reinterpret_cast<char*>(ddsData.data()), size);
-
-		// Load DDS from memory
 		DirectX::ScratchImage image;
 		try {
-			DX::ThrowIfFailed(DirectX::LoadFromDDSMemory(
-				ddsData.data(),
-				ddsData.size(),
-				DirectX::DDS_FLAGS_NONE,
-				nullptr,
-				image));
+			DX::ThrowIfFailed(LoadDDSImageFromResource(filename, image));
 		} catch (const DX::com_exception& e) {
 			logger::warn("LoadDDSTextureFromFile: Failed to load DDS data from {}: {}", filename, e.what());
 			return false;
@@ -3319,10 +4686,11 @@ namespace Util
 			logger::warn("LoadDDSTextureFromFile: Failed to create SRV, HRESULT: 0x{:08X}", static_cast<uint32_t>(hr));
 			return false;
 		}
-		Util::SetResourceName(*out_srv, "UI::DDS:%s SRV", filename);
+		const std::string debugName = resourceName ? std::string(resourceName) : std::format("UI::DDS:{}", filename);
+		Util::SetResourceName(*out_srv, "%s SRV", debugName.c_str());
 		winrt::com_ptr<ID3D11Resource> resource;
 		(*out_srv)->GetResource(resource.put());
-		Util::SetResourceName(resource.get(), "UI::DDS:%s", filename);
+		Util::SetResourceName(resource.get(), "%s", debugName.c_str());
 
 		out_size = ImVec2(static_cast<float>(metadata.width), static_cast<float>(metadata.height));
 		logger::debug("LoadDDSTextureFromFile: Successfully loaded {} ({}x{})", filename, metadata.width, metadata.height);
@@ -3333,7 +4701,6 @@ namespace Util
 	{
 		if (!enabled)
 			return false;
-
 		using Constants = ThemeManager::Constants;
 		ImVec2 toggleSize = size;
 		if (toggleSize.x <= 0)
@@ -3405,7 +4772,7 @@ namespace Util
 			if (!combo.empty()) {
 				buttonText = Util::Input::KeyIdToString(combo) + "...";  // Indicate it's still capturing
 			} else {
-				buttonText = T("ui.keybind.recording", "Recording... (Esc to cancel)");
+				buttonText = T("ui.input.recording", "Recording... (Esc to cancel)");
 			}
 
 			if (Util::Button(buttonText.c_str(), ImVec2(0, 0))) {
@@ -3416,7 +4783,7 @@ namespace Util
 
 			// Add tooltip explaining how to record
 			if (ImGui::IsItemHovered()) {
-				ImGui::SetTooltip("%s", T("ui.keybind.record_tooltip", "Press any key combination.\nModifiers (Ctrl, Shift, Alt) are supported.\nPress Escape to cancel."));
+				ImGui::SetTooltip("%s", T("ui.input.record_hint", "Press any key combination.\nModifiers (Ctrl, Shift, Alt) are supported.\nPress Escape to cancel."));
 			}
 		} else {
 			// Display current binding with unique button ID
@@ -3428,7 +4795,7 @@ namespace Util
 
 			// Context menu for clearing
 			if (ImGui::BeginPopupContextItem()) {
-				if (ImGui::Selectable(T("ui.keybind.clear", "Clear Binding"))) {
+				if (RoundedSelectable(T("ui.input.clear_binding", "Clear Binding"), false)) {
 					combo.clear();
 					changed = true;
 					globals::state->CheckCoreSettingsChanged();
@@ -3439,7 +4806,51 @@ namespace Util
 			// First run / empty state hint
 			if (combo.empty()) {
 				ImGui::SameLine();
-				ImGui::TextDisabled("%s", T("ui.keybind.click_to_bind", "(Click to bind)"));
+				ImGui::TextDisabled("%s", T("ui.input.click_to_bind", "(Click to bind)"));
+			}
+		}
+
+		// Draw VR-specific color coding if applicable
+		if (globals::game::isVR && !combo.empty()) {
+			ImGui::SameLine();
+
+			// Check if we have mixed devices
+			bool hasPrimary = false;
+			bool hasSecondary = false;
+			bool hasBoth = false;
+
+			for (const auto& input : combo) {
+				switch (input.GetDevice()) {
+				case InputDeviceType::Primary:
+					hasPrimary = true;
+					break;
+				case InputDeviceType::Secondary:
+					hasSecondary = true;
+					break;
+				case InputDeviceType::Both:
+					hasBoth = true;
+					break;
+				default:
+					break;
+				}
+			}
+
+			ImVec4 indicatorColor = GetControllerDefaultColor();
+			const char* indicatorText = "";
+
+			if (hasBoth || (hasPrimary && hasSecondary)) {
+				indicatorColor = GetControllerBothColor();
+				indicatorText = hasBoth ? T("ui.input.indicator_both", "(Both)") : T("ui.input.indicator_mixed", "(Mixed)");
+			} else if (hasPrimary) {
+				indicatorColor = GetControllerPrimaryColor();
+				indicatorText = T("ui.input.indicator_primary", "(Primary)");
+			} else if (hasSecondary) {
+				indicatorColor = GetControllerSecondaryColor();
+				indicatorText = T("ui.input.indicator_secondary", "(Secondary)");
+			}
+
+			if (indicatorText[0] != '\0') {
+				ImGui::TextColored(indicatorColor, "%s", indicatorText);
 			}
 		}
 
@@ -3457,8 +4868,8 @@ namespace Util
 					return;
 
 				ImGui::BeginTooltip();
-				ImGui::PushTextWrapPos(ImGui::GetFontSize() * ThemeManager::Constants::TOOLTIP_WRAP_FONT_SIZES);
-				Util::Text::Warning("%s", T("ui.constraint.title", "Setting Constrained"));
+				ImGui::PushTextWrapPos(ImGui::GetFontSize() * 35.0f);
+				Util::Text::Warning("%s", T("ui.constraint.setting_constrained", "Setting Constrained"));
 				ImGui::Text("%s", T("ui.constraint.constrained_by", "This setting is constrained by:"));
 				ImGui::Spacing();
 				for (const auto& src : constraint.sources) {
@@ -3466,12 +4877,12 @@ namespace Util
 					ImGui::Indent();
 					ImGui::TextWrapped("%s", src.reason.c_str());
 					if (src.recommendDisableAtBoot) {
-						Util::Text::WrappedError("%s", T("ui.constraint.disable_at_boot", "Consider disabling this feature at boot for best compatibility."));
+						Util::Text::WrappedError("%s", T("ui.constraint.consider_disable", "Consider disabling this feature at boot for best compatibility."));
 					}
 					ImGui::Unindent();
 				}
 				ImGui::Separator();
-				ImGui::Text("%s: %s", T("ui.constraint.forced_value", "Forced value"), FeatureConstraints::FormatConstraintValue(constraint.forcedValue).c_str());
+				ImGui::Text(T("ui.constraint.forced_value", "Forced value: %s"), FeatureConstraints::FormatConstraintValue(constraint.forcedValue).c_str());
 				ImGui::PopTextWrapPos();
 				ImGui::EndTooltip();
 			}
@@ -3550,5 +4961,354 @@ namespace Util
 
 			return ImGui::SliderInt(label, value, min, max, format);
 		}
+	}
+
+	namespace
+	{
+		constexpr float kFlyoutCloseDelay = 0.25f;
+		constexpr float kFlyoutSlideOpenSpeed = 10.0f;
+		constexpr float kFlyoutSlideCloseSpeed = 14.0f;
+		constexpr float kFlyoutSlideDistance = 6.0f;
+		constexpr float kFlyoutAlphaScale = 4.0f;
+		constexpr std::string_view kFlyoutWindowPrefix = "##flyout_";
+		constexpr std::string_view kBlurredFlyoutWindowPrefix = "##blurred_flyout_";
+
+		void ResetFlyout(FlyoutState& state, bool preserveHoverBlock = false) noexcept
+		{
+			const ImGuiID blockedHoverId = preserveHoverBlock ? state.blockedHoverId : 0;
+			state.isOpen = false;
+			state.closing = false;
+			state.measuring = false;
+			state.flyoutHovered = false;
+			state.flyoutHasActiveItem = false;
+			state.activeId = 0;
+			state.blockedHoverId = blockedHoverId;
+			state.closeTimer = 0.0f;
+			state.openProgress = 0.0f;
+			state.keepOpenForNavigation = false;
+			state.draggedFromFlyout = false;
+			state.resizeHoverPos.reset();
+		}
+
+		bool ContainsPoint(const ImVec2& min, const ImVec2& max, const ImVec2& point)
+		{
+			return point.x >= min.x && point.x <= max.x && point.y >= min.y && point.y <= max.y;
+		}
+
+		ImRect GetFlyoutWindowRect()
+		{
+			auto* viewport = ImGui::GetMainViewport();
+			auto* window = ImGui::GetCurrentWindow();
+			while (window->ParentWindow && (window->ChildFlags & ImGuiChildFlags_AutoResizeY))
+				window = window->ParentWindow;
+			auto* rootWindow = window->RootWindow;
+			ImRect visible(
+				ImVec2(std::max(viewport->Pos.x, rootWindow->Pos.x), std::max(viewport->Pos.y, rootWindow->Pos.y)),
+				ImVec2(std::min(viewport->Pos.x + viewport->Size.x, rootWindow->Pos.x + rootWindow->Size.x),
+					std::min(viewport->Pos.y + viewport->Size.y, rootWindow->Pos.y + rootWindow->Size.y)));
+			visible.ClipWith(window->InnerClipRect);
+			return visible;
+		}
+
+		bool IsFlyoutSourceHovered(const ImVec2& min, const ImVec2& max)
+		{
+			constexpr auto popupFlags = ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel;
+			return ContainsPoint(min, max, ImGui::GetIO().MousePos) &&
+			       !ImGui::IsMouseDragging(ImGuiMouseButton_Left) &&
+			       !ImGui::IsPopupOpen(nullptr, popupFlags) &&
+			       ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+		}
+
+		ImVec2 GetFlyoutPos(const FlyoutState& state, float slideOffset, float scale, const ImRect& visible,
+			const FlyoutStyle& style, ImVec2& pivot, bool& canOpen)
+		{
+			const float gap = style.verticalGap * scale;
+			const float sourceAnchor = style.centerOnSource ? (state.sourceMin.x + state.sourceMax.x) * 0.5f : state.sourceMax.x;
+			const bool fitsBelow = state.sourceMax.y + gap + state.lastSize.y <= visible.Max.y;
+			const bool fitsAbove = state.sourceMin.y - gap - state.lastSize.y >= visible.Min.y;
+			pivot = ImVec2(style.centerOnSource ? 0.5f : 1.0f, fitsBelow ? 0.0f : 1.0f);
+			ImVec2 pos(
+				sourceAnchor,
+				fitsBelow ? state.sourceMax.y + gap - slideOffset : state.sourceMin.y - gap + slideOffset);
+
+			canOpen = state.lastSize.x <= visible.GetWidth() && (fitsBelow || fitsAbove);
+			if (state.lastSize.x > 0.0f) {
+				const float minimumAnchor = visible.Min.x + state.lastSize.x * pivot.x;
+				const float maximumAnchor = visible.Max.x - state.lastSize.x * (1.0f - pivot.x);
+				pos.x = minimumAnchor <= maximumAnchor ?
+				            std::clamp(pos.x, minimumAnchor, maximumAnchor) :
+				            (visible.Min.x + visible.Max.x) * 0.5f;
+			}
+
+			pos.x = std::floor(pos.x + 0.5f);
+			pos.y = std::floor(pos.y + 0.5f);
+			return pos;
+		}
+
+		bool BeginFlyoutImpl(FlyoutState& state, ImGuiID itemId, bool sourcePressed,
+			const FlyoutStyle& flyoutStyle, const ImVec2* explicitSourceMin = nullptr,
+			const ImVec2* explicitSourceMax = nullptr)
+		{
+			const ImGuiID submittedItemId = ImGui::GetItemID();
+			const ImVec2 sourceMin = explicitSourceMin ? *explicitSourceMin : ImGui::GetItemRectMin();
+			const ImVec2 sourceMax = explicitSourceMax ? *explicitSourceMax : ImGui::GetItemRectMax();
+			const auto sourceBounds = ImGui::GetCurrentWindow()->InnerClipRect;
+			if (!sourceBounds.Overlaps(ImRect(sourceMin, sourceMax)) || sourceMin.y < sourceBounds.Min.y || sourceMax.y > sourceBounds.Max.y) {
+				if (state.activeId == itemId)
+					ResetFlyout(state);
+				return false;
+			}
+
+			const int currentFrame = ImGui::GetFrameCount();
+			if (state.isOpen && currentFrame > state.lastSourceFrame + 1)
+				ResetFlyout(state);
+
+			if (state.pendingFocusReturnId == itemId) {
+				if (submittedItemId == itemId) {
+					ImGui::FocusItem();
+					ImGui::SetNavCursorVisible(true);
+				}
+				state.pendingFocusReturnId = 0;
+			}
+
+			const float deltaTime = ImGui::GetIO().DeltaTime;
+			const bool hovered = IsFlyoutSourceHovered(sourceMin, sourceMax);
+			const bool navigationPressed = sourcePressed && GImGui->NavActivatePressedId == itemId;
+			const bool active = state.isOpen && state.activeId == itemId;
+			bool focusOnOpen = false;
+
+			if (state.blockedHoverId == itemId && !hovered)
+				state.blockedHoverId = 0;
+
+			if (sourcePressed && active) {
+				if (state.closing) {
+					state.closing = false;
+					state.blockedHoverId = 0;
+					state.closeTimer = 0.0f;
+					state.keepOpenForNavigation = navigationPressed;
+					focusOnOpen = navigationPressed;
+				} else if (!flyoutStyle.keepOpenOnSourcePress) {
+					RequestCloseFlyout(state);
+				} else {
+					state.closeTimer = 0.0f;
+				}
+			} else {
+				const bool wantsOpen = (hovered && state.blockedHoverId != itemId) || sourcePressed;
+				if (wantsOpen && (!state.isOpen || (state.activeId != itemId && !state.flyoutHovered && !state.flyoutHasActiveItem))) {
+					const bool freshOpen = !state.isOpen || state.activeId != itemId;
+					state.activeId = itemId;
+					state.isOpen = true;
+					state.closing = false;
+					state.closeTimer = 0.0f;
+					if (freshOpen) {
+						state.openProgress = 0.0f;
+						state.keepOpenForNavigation = navigationPressed;
+						state.resizeHoverPos.reset();
+						state.windowName.clear();
+						std::format_to(std::back_inserter(state.windowName), "{}{}",
+							flyoutStyle.blurBackground ? kBlurredFlyoutWindowPrefix : kFlyoutWindowPrefix, itemId);
+						const auto* window = ImGui::FindWindowByName(state.windowName.c_str());
+						state.lastSize = window ? window->Size : ImVec2{};
+					}
+				}
+
+				if (wantsOpen && state.closing && state.activeId == itemId) {
+					state.closing = false;
+					state.closeTimer = 0.0f;
+				}
+				focusOnOpen = navigationPressed;
+			}
+
+			if (!state.isOpen || state.activeId != itemId)
+				return false;
+
+			state.lastSourceFrame = currentFrame;
+			if (!state.closing)
+				state.openProgress = std::min(state.openProgress + kFlyoutSlideOpenSpeed * deltaTime, 1.0f);
+
+			state.sourceMin = sourceMin;
+			state.sourceMax = sourceMax;
+
+			const float scale = GetUIScale();
+			const float easedProgress = GetFlyoutEasedProgress(state);
+			const float slideOffset = (1.0f - easedProgress) * kFlyoutSlideDistance * scale;
+			const float alpha = std::min(state.openProgress * kFlyoutAlphaScale, 1.0f);
+			bool canOpen = true;
+			ImVec2 pivot;
+			const ImVec2 flyoutPos = GetFlyoutPos(state, slideOffset, scale, GetFlyoutWindowRect(), flyoutStyle, pivot, canOpen);
+			const bool focusAfterMeasurement = state.measuring && state.keepOpenForNavigation;
+			state.measuring = !canOpen;
+
+			ImGui::SetNextWindowPos(flyoutPos, ImGuiCond_Always, pivot);
+			ImGui::SetNextWindowBgAlpha(flyoutStyle.windowBackgroundAlpha * alpha);
+			if (canOpen && (focusOnOpen || focusAfterMeasurement))
+				ImGui::SetNextWindowFocus();
+
+			constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+			                                   ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove |
+			                                   ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoDocking |
+			                                   ImGuiWindowFlags_NoFocusOnAppearing;
+
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+				ImVec2(std::round(flyoutStyle.windowPadding.x), std::round(flyoutStyle.windowPadding.y)));
+			ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, flyoutStyle.windowRounding);
+			ImGui::PushStyleVar(ImGuiStyleVar_Alpha, flyoutStyle.contentAlpha * alpha);
+			SKSE::stl::scope_exit restoreStyle([]() noexcept { ImGui::PopStyleVar(3); });
+
+			const bool visible = ImGui::Begin(state.windowName.c_str(), nullptr, flags | (state.measuring ? ImGuiWindowFlags_NoInputs : 0));
+			const ImVec2 mousePos = ImGui::GetIO().MousePos;
+			// Retain hover if resizing moves the flyout out from under a stationary pointer.
+			if (!state.measuring && state.lastSize.x != ImGui::GetWindowWidth() && state.flyoutHovered &&
+				ContainsPoint(state.flyoutMin, state.flyoutMax, mousePos))
+				state.resizeHoverPos = mousePos;
+			state.lastSize = ImGui::GetWindowSize();
+			state.flyoutMin = ImGui::GetWindowPos();
+			state.flyoutMax = ImVec2(state.flyoutMin.x + state.lastSize.x, state.flyoutMin.y + state.lastSize.y);
+			if (!visible) {
+				ImGui::End();
+				return false;
+			}
+			if (state.measuring) {
+				// Submit items to refresh the cached size without showing an overflowing flyout.
+				ImGui::GetCurrentWindow()->Hidden = true;
+				ImGui::BeginDisabled();
+			} else if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+				ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
+			}
+
+			restoreStyle.release();
+			return true;
+		}
+
+		void EndFlyoutImpl(FlyoutState& state)
+		{
+			if (state.measuring)
+				ImGui::EndDisabled();
+			const bool flyoutHovered = !state.measuring && ImGui::IsWindowHovered(
+															   ImGuiHoveredFlags_AllowWhenBlockedByActiveItem | ImGuiHoveredFlags_RootAndChildWindows);
+			const bool flyoutFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+			const bool dismissRequested = flyoutFocused && ImGui::IsKeyPressed(ImGuiKey_Escape, false);
+			const bool navigationActionClosed =
+				state.closing && flyoutFocused && GImGui->NavActivatePressedId != 0;
+			if (dismissRequested)
+				RequestCloseFlyout(state);
+			if ((dismissRequested || navigationActionClosed) && state.activeId != 0)
+				state.pendingFocusReturnId = state.activeId;
+
+			const ImVec2 mousePos = ImGui::GetIO().MousePos;
+			if (state.resizeHoverPos && (mousePos.x != state.resizeHoverPos->x || mousePos.y != state.resizeHoverPos->y))
+				state.resizeHoverPos.reset();
+			state.flyoutHovered = flyoutHovered || state.resizeHoverPos.has_value();
+			state.flyoutHasActiveItem = GImGui->ActiveId != 0 && GImGui->ActiveIdWindow == ImGui::GetCurrentWindow();
+			if (flyoutHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+				state.keepOpenForNavigation = false;
+			if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && flyoutHovered)
+				state.draggedFromFlyout = true;
+			else if (!ImGui::IsMouseDown(ImGuiMouseButton_Left))
+				state.draggedFromFlyout = false;
+
+			auto* window = ImGui::GetCurrentWindow();
+			const float contentHeight = window->DC.CursorMaxPos.y - window->DC.CursorStartPos.y;
+			// Fractional item spacing can truncate the last content edge during auto-fit.
+			window->DC.CursorMaxPos.y = window->DC.CursorStartPos.y + std::ceil(contentHeight);
+			ImGui::End();
+			ImGui::PopStyleVar(3);
+
+			const bool overSource = ContainsPoint(state.sourceMin, state.sourceMax, mousePos);
+			if (!dismissRequested && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !flyoutHovered && !overSource) {
+				ResetFlyout(state);
+				return;
+			}
+
+			const float deltaTime = ImGui::GetIO().DeltaTime;
+			const bool mouseDragging = ImGui::IsMouseDragging(ImGuiMouseButton_Left);
+			const bool above = state.flyoutMin.y < state.sourceMin.y;
+			const float sourceEdge = above ? state.sourceMin.y : state.sourceMax.y;
+			const float flyoutEdge = above ? state.flyoutMax.y : state.flyoutMin.y;
+			const ImVec2 bridgeMin(std::min(state.sourceMin.x, state.flyoutMin.x), std::min(sourceEdge, flyoutEdge));
+			const ImVec2 bridgeMax(std::max(state.sourceMax.x, state.flyoutMax.x), std::max(sourceEdge, flyoutEdge));
+			const bool sourceHovered = overSource || ContainsPoint(bridgeMin, bridgeMax, mousePos);
+
+			if (state.closing) {
+				state.openProgress = std::max(state.openProgress - kFlyoutSlideCloseSpeed * deltaTime, 0.0f);
+				if (state.openProgress <= 0.0f)
+					ResetFlyout(state, true);
+			} else if (state.flyoutHovered || state.flyoutHasActiveItem || (flyoutFocused && state.keepOpenForNavigation) ||
+					   sourceHovered || state.draggedFromFlyout || mouseDragging) {
+				state.closeTimer = 0.0f;
+			} else {
+				state.closeTimer += deltaTime;
+				if (state.closeTimer >= kFlyoutCloseDelay)
+					state.closing = true;
+			}
+		}
+	}
+
+	FlyoutScope::FlyoutScope(
+		FlyoutState& flyoutState, ImGuiID itemId, bool sourcePressed, const FlyoutStyle& flyoutStyle)
+	{
+		if (BeginFlyoutImpl(flyoutState, itemId, sourcePressed, flyoutStyle))
+			state = &flyoutState;
+	}
+
+	FlyoutScope::FlyoutScope(FlyoutState& flyoutState, ImGuiID itemId, bool sourcePressed,
+		const ImVec2& sourceMin, const ImVec2& sourceMax, const FlyoutStyle& flyoutStyle)
+	{
+		if (BeginFlyoutImpl(flyoutState, itemId, sourcePressed, flyoutStyle, &sourceMin, &sourceMax))
+			state = &flyoutState;
+	}
+
+	FlyoutScope::~FlyoutScope()
+	{
+		if (state)
+			EndFlyoutImpl(*state);
+	}
+
+	bool IsFlyoutWindowName(const char* name) noexcept
+	{
+		return IsUnblurredFlyoutWindowName(name) ||
+		       (name && std::string_view(name).starts_with(kBlurredFlyoutWindowPrefix));
+	}
+
+	bool IsUnblurredFlyoutWindowName(const char* name) noexcept
+	{
+		return name && std::string_view(name).starts_with(kFlyoutWindowPrefix);
+	}
+
+	void RequestCloseFlyout(FlyoutState& state) noexcept
+	{
+		if (!state.isOpen)
+			return;
+
+		state.closing = true;
+		state.closeTimer = 0.0f;
+		state.blockedHoverId = state.activeId;
+	}
+
+	void CloseFlyout(FlyoutState& state) noexcept
+	{
+		ResetFlyout(state);
+		state.pendingFocusReturnId = 0;
+	}
+
+	float GetFlyoutEasedProgress(const FlyoutState& state) noexcept
+	{
+		const float progress = std::clamp(state.openProgress, 0.0f, 1.0f);
+		return 1.0f - (1.0f - progress) * (1.0f - progress);
+	}
+
+	ImU32 GetColorChannelMarker(ColorChannel channel)
+	{
+		constexpr std::array markers{
+			IM_COL32(240, 20, 20, 255),
+			IM_COL32(20, 240, 20, 255),
+			IM_COL32(20, 20, 240, 255),
+		};
+		return markers[static_cast<size_t>(channel)];
+	}
+
+	void SetNextItemColorMarker(ColorChannel channel)
+	{
+		ImGui::SetNextItemColorMarker(GetColorChannelMarker(channel));
 	}
 }  // namespace Util
