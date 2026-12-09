@@ -664,6 +664,7 @@ void HomePageRenderer::RenderHelpPopover()
 	ImGui::TextUnformatted(MenuHeaderRenderer::GetGameVersionText().c_str());
 	ImGui::TextUnformatted(MenuHeaderRenderer::GetGpuText().c_str());
 	ImGui::TextUnformatted(MenuHeaderRenderer::GetSwapChainText().c_str());
+	ImGui::TextWrapped("%s", T("menu.help.about_fork", "Pseudo Pshaders is a fork of Community Shaders by Pseudohedron, built for virtual photography."));
 
 	ImGui::EndPopup();
 }
@@ -682,8 +683,8 @@ void HomePageRenderer::RenderHomePage()
 
 	// What CS is, straight at the top of the page
 	CenteredWrappedText(T("menu.home.intro",
-		"Community Shaders is the open-source, next-generation graphics framework for Skyrim: modern lighting, materials, "
-		"shader effects and post processing, built in the open and shaped by the community."));
+		"Pseudo Pshaders is a Community Shaders fork built for virtual photography: modern lighting, materials, "
+		"shader effects and post processing, tuned for the best possible still image in Skyrim."));
 
 	// Needs Attention always heads the page, across its full width
 	RenderAttentionCard();
