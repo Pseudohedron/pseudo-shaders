@@ -1,5 +1,8 @@
 <p align="center">
-  <img src=".github/assets/logo/pseudo-pshaders-logo.png" alt="Pseudo Pshaders logo" width="160">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo/pseudo-pshaders-logo-dark.png">
+    <img src=".github/assets/logo/pseudo-pshaders-logo.png" alt="Pseudo Pshaders logo" width="480">
+  </picture>
 </p>
 
 <h1 align="center">Pseudo Pshaders</h1>
