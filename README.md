@@ -19,15 +19,6 @@
 
 Pseudo Pshaders is a fork of [Skyrim Community Shaders](https://github.com/community-shaders/skyrim-community-shaders) maintained by [Pseudohedron](https://github.com/Pseudohedron). It is the same SKSE core plugin and shader framework, with a different goal.
 
-### Vision
-
-The central vision of Pseudo Pshaders is to support **virtual photography**: getting the best possible still image out of Skyrim. That shapes what the fork prioritises:
-
-- Image quality and physical plausibility over raw frame rate.
-- Camera, lens and post-processing control that a photographer expects.
-- Repeatable scenes, so a shot can be set up, saved and reproduced.
-- Staying close to upstream, so the fork gains Community Shaders' fixes and features by merging them.
-
 ### Relationship to Community Shaders
 
 - This fork tracks `community-shaders/skyrim-community-shaders` `dev` and merges it; it does not cherry-pick.
