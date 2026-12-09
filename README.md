@@ -64,9 +64,9 @@ Install them manually only if you want them in everywhere.
 
 ## User Requirements
 
-- [Address Library for SKSE](https://www.nexusmods.com/skyrimspecialedition/mods/32444)
+- Address Library for SKSE
     - Needed for SSE/AE
-- [SSE Engine Fixes](https://www.nexusmods.com/skyrimspecialedition/mods/17230)
+- SSE Engine Fixes
 
 ## Build Instructions
 

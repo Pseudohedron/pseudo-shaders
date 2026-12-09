@@ -551,7 +551,7 @@ namespace
 		Util::AddTooltip(T("menu.home.join_discord", "Join our Discord"));
 
 		using MenuLinks::Link;
-		constexpr std::array links = { Link::NexusMods, Link::GitHub, Link::Wiki };
+		constexpr std::array links = { Link::GitHub, Link::Wiki };
 		const Icons::GlyphRef linkIcon = Icons::TI(MenuIcons::kExternal);
 		// The row is centred under the banner
 		float rowWidth = ImGui::GetStyle().ItemSpacing.x * static_cast<float>(links.size() - 1);
