@@ -7,8 +7,8 @@ This repository is Pseudo Pshaders, a fork of Community Shaders by Pseudohedron.
 ## Fork Identity & Logo Policy
 
 -   **Keep as `CommunityShaders` (do not rename the C++ runtime identity, so users can switch to or from upstream without losing settings):** CMake `PROJECT_NAME`, DLL name, `SKSE/Plugins/CommunityShaders/`, `CommunityShaders.log`, the ImGui window ID after `###`, asset paths under `package/Interface/CommunityShaders/`, and HLSL include paths.
--   **Use "Pseudo Pshaders" for public identity:** in-game menu titles, READMEs/instructions, Nexus filenames, GitHub release names, Welcome/FAQ/About text.
--   **Link upstream explicitly** to `community-shaders/skyrim-community-shaders` (Nexus 86492); never to dead `doodlum` paths. Pseudo Pshaders' own Nexus is 180419.
+-   **Use "Pseudo Pshaders" for public identity:** in-game menu titles, READMEs/instructions, GitHub release names, Welcome/FAQ/About text.
+-   **Link upstream explicitly** to `community-shaders/skyrim-community-shaders`; never to dead `doodlum` paths.
 -   **Logo:** the Pseudo Pshaders logo lives in `.github/assets/logo/` with its own non-GPL `LICENSE`. The in-game `cs-logo.png` files (default, `Monochrome/`, `Themes/Light/`) are the Pseudo Pshaders wordmark; do not restore upstream's Community Shaders logo (non-GPL).
 
 
