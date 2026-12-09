@@ -1,12 +1,15 @@
 <p align="center">
-  <img src=".github/assets/logo/pseudo-pshaders-logo.png" alt="Pseudo Pshaders logo" width="160">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo/pseudo-pshaders-logo-dark.png">
+    <img src=".github/assets/logo/pseudo-pshaders-logo.png" alt="Pseudo Pshaders logo" width="480">
+  </picture>
 </p>
 
 <h1 align="center">Pseudo Pshaders</h1>
 
 <p align="center">A <a href="https://github.com/community-shaders/skyrim-community-shaders">Community Shaders</a> fork by Pseudohedron, built for virtual photography in Skyrim.</p>
 
-<p align="center"><a href="https://www.nexusmods.com/skyrimspecialedition/mods/180419"><b>Nexus</b></a> &nbsp;·&nbsp; <a href="https://github.com/Pseudohedron/pseudo-pshaders/releases"><b>Releases</b></a> &nbsp;·&nbsp; <a href="https://modding.wiki/en/skyrim/developers/community-shaders"><b>Community Shaders Wiki</b></a></p>
+<p align="center"><a href="https://github.com/Pseudohedron/pseudo-pshaders/releases"><b>Releases</b></a> &nbsp;·&nbsp; <a href="https://modding.wiki/en/skyrim/developers/community-shaders"><b>Community Shaders Wiki</b></a></p>
 
 <p align="center">
   <a href="https://github.com/Pseudohedron/pseudo-pshaders/releases"><img src="https://img.shields.io/github/v/release/Pseudohedron/pseudo-pshaders?style=flat-square" alt="Latest Release"></a>
@@ -17,7 +20,7 @@
 
 ## About
 
-Pseudo Pshaders is a fork of [Skyrim Community Shaders](https://github.com/community-shaders/skyrim-community-shaders) (Nexus [86492](https://www.nexusmods.com/skyrimspecialedition/mods/86492)) maintained by [Pseudohedron](https://github.com/Pseudohedron). It is the same SKSE core plugin and shader framework, with a different goal.
+Pseudo Pshaders is a fork of [Skyrim Community Shaders](https://github.com/community-shaders/skyrim-community-shaders) maintained by [Pseudohedron](https://github.com/Pseudohedron). It is the same SKSE core plugin and shader framework, with a different goal.
 
 ### Vision
 
@@ -64,9 +67,9 @@ Install them manually only if you want them in everywhere.
 
 ## User Requirements
 
-- [Address Library for SKSE](https://www.nexusmods.com/skyrimspecialedition/mods/32444)
+- Address Library for SKSE
     - Needed for SSE/AE
-- [SSE Engine Fixes](https://www.nexusmods.com/skyrimspecialedition/mods/17230)
+- SSE Engine Fixes
 
 ## Build Instructions
 

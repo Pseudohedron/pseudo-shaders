@@ -10,12 +10,11 @@ namespace MenuLinks
 		Wiki,
 		DeveloperWiki,
 		GitHub,
-		NexusMods,
 		Discord
 	};
 
 	/** @brief Every link, in the order the help popover lists them. */
-	inline constexpr std::array kAll = { Link::Wiki, Link::DeveloperWiki, Link::GitHub, Link::NexusMods, Link::Discord };
+	inline constexpr std::array kAll = { Link::Wiki, Link::DeveloperWiki, Link::GitHub, Link::Discord };
 
 	/** @brief The link's URL. */
 	const char* GetUrl(Link link);
