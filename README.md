@@ -6,13 +6,13 @@
 
 <p align="center">A <a href="https://github.com/community-shaders/skyrim-community-shaders">Community Shaders</a> fork by Pseudohedron, built for virtual photography in Skyrim.</p>
 
-<p align="center"><a href="https://github.com/Pseudohedron/pseudo-pshaders/releases"><b>Releases</b></a> &nbsp;·&nbsp; <a href="https://modding.wiki/en/skyrim/developers/community-shaders"><b>Community Shaders Wiki</b></a></p>
+<p align="center"><a href="https://github.com/Pseudohedron/pseudo-shaders/releases"><b>Releases</b></a> &nbsp;·&nbsp; <a href="https://modding.wiki/en/skyrim/developers/community-shaders"><b>Community Shaders Wiki</b></a></p>
 
 <p align="center">
-  <a href="https://github.com/Pseudohedron/pseudo-pshaders/releases"><img src="https://img.shields.io/github/v/release/Pseudohedron/pseudo-pshaders?style=flat-square" alt="Latest Release"></a>
-  <a href="./COPYING.txt"><img src="https://img.shields.io/github/license/Pseudohedron/pseudo-pshaders?style=flat-square" alt="License"></a>
-  <a href="https://github.com/Pseudohedron/pseudo-pshaders/issues"><img src="https://img.shields.io/github/issues/Pseudohedron/pseudo-pshaders?style=flat-square" alt="Open Issues"></a>
-  <a href="https://github.com/Pseudohedron/pseudo-pshaders/commits"><img src="https://img.shields.io/github/last-commit/Pseudohedron/pseudo-pshaders?style=flat-square" alt="Last Commit"></a>
+  <a href="https://github.com/Pseudohedron/pseudo-shaders/releases"><img src="https://img.shields.io/github/v/release/Pseudohedron/pseudo-shaders?style=flat-square" alt="Latest Release"></a>
+  <a href="./COPYING.txt"><img src="https://img.shields.io/github/license/Pseudohedron/pseudo-shaders?style=flat-square" alt="License"></a>
+  <a href="https://github.com/Pseudohedron/pseudo-shaders/issues"><img src="https://img.shields.io/github/issues/Pseudohedron/pseudo-shaders?style=flat-square" alt="Open Issues"></a>
+  <a href="https://github.com/Pseudohedron/pseudo-shaders/commits"><img src="https://img.shields.io/github/last-commit/Pseudohedron/pseudo-shaders?style=flat-square" alt="Last Commit"></a>
 </p>
 
 ## About
@@ -66,13 +66,13 @@ Install them manually only if you want them in everywhere.
 To clone the repository with all submodules, run the following command in your terminal:
 
 ```bash
-git clone https://github.com/Pseudohedron/pseudo-pshaders.git --recursive
-cd pseudo-pshaders
+git clone https://github.com/Pseudohedron/pseudo-shaders.git --recursive
+cd pseudo-shaders
 ```
 
 ### Visual Studio build
 
-To build the project, just open `./pseudo-pshaders` with Visual Studio's "Open Folder" feature. (Ensure you have `CMake Tools for Windows` selected when installing VS)
+To build the project, just open `./pseudo-shaders` with Visual Studio's "Open Folder" feature. (Ensure you have `CMake Tools for Windows` selected when installing VS)
 
 Follow the prompts to `Configure` and `Build` the project.
 It should generate the AIO package in the `./build/ALL/aio` folder by default.
@@ -155,13 +155,13 @@ For those who prefer to not install Visual Studio or other build dependencies on
 
 ```pwsh
 & 'C:\Program Files\Docker\Docker\DockerCli.exe' -SwitchWindowsEngine; `
-docker build -t pseudo-pshaders .
+docker build -t pseudo-shaders .
 ```
 
 3. Then run the build:
 
 ```pwsh
-docker run -it --rm -v .:C:/pseudo-pshaders pseudo-pshaders:latest
+docker run -it --rm -v .:C:/pseudo-shaders pseudo-shaders:latest
 ```
 
 4. Retrieve the generated build files from the `build/aio` folder.
@@ -172,7 +172,7 @@ docker run -it --rm -v .:C:/pseudo-pshaders pseudo-pshaders:latest
 If you run into `Access violation` build errors during step 3, you can try adding [`--isolation=process`](https://learn.microsoft.com/en-us/virtualization/windowscontainers/manage-containers/hyperv-container):
 
 ```pwsh
-docker run -it --rm --isolation=process -v .:C:/pseudo-pshaders pseudo-pshaders:latest
+docker run -it --rm --isolation=process -v .:C:/pseudo-shaders pseudo-shaders:latest
 ```
 
 ## Debugging
