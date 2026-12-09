@@ -1,25 +1,39 @@
 <p align="center">
-  <img src="package/Interface/CommunityShaders/Icons/Community%20Shaders%20Logo/cs-logo.png#gh-dark-mode-only" alt="Community Shaders logo" width="160">
+  <img src=".github/assets/logo/pseudo-pshaders-logo.png" alt="Pseudo Pshaders logo" width="160">
 </p>
 
-<h1 align="center">Skyrim Community Shaders</h1>
+<h1 align="center">Pseudo Pshaders</h1>
 
-<p align="center">SKSE core plugin for community-driven advanced graphics modifications.</p>
+<p align="center">A <a href="https://github.com/community-shaders/skyrim-community-shaders">Community Shaders</a> fork by Pseudohedron, built for virtual photography in Skyrim.</p>
 
-<p align="center"><a href="https://www.nexusmods.com/skyrimspecialedition/mods/86492"><b>Nexus</b></a> &nbsp;·&nbsp; <a href="https://modding.wiki/en/skyrim/developers/community-shaders"><b>User Wiki</b></a></p>
+<p align="center"><a href="https://www.nexusmods.com/skyrimspecialedition/mods/180419"><b>Nexus</b></a> &nbsp;·&nbsp; <a href="https://github.com/Pseudohedron/pseudo-pshaders/releases"><b>Releases</b></a> &nbsp;·&nbsp; <a href="https://modding.wiki/en/skyrim/developers/community-shaders"><b>Community Shaders Wiki</b></a></p>
 
 <p align="center">
-  <a href="https://github.com/community-shaders/skyrim-community-shaders/releases"><img src="https://img.shields.io/github/v/release/community-shaders/skyrim-community-shaders?style=flat-square" alt="Latest Release"></a>
-  <a href="https://github.com/community-shaders/skyrim-community-shaders/actions"><img src="https://img.shields.io/github/actions/workflow/status/community-shaders/skyrim-community-shaders/release-build.yaml?event=release&style=flat-square" alt="Build Status"></a>
-  <a href="./COPYING.txt"><img src="https://img.shields.io/github/license/community-shaders/skyrim-community-shaders?style=flat-square" alt="License"></a>
-  <a href="https://discord.com/invite/nkrQybAsyy"><img src="https://img.shields.io/discord/1080142797870485606?label=discord&logo=discord&logoColor=white&color=5865F2&style=flat-square" alt="Discord"></a>
-  <a href="https://github.com/community-shaders/skyrim-community-shaders/stargazers"><img src="https://img.shields.io/github/stars/community-shaders/skyrim-community-shaders?logo=github&style=flat-square" alt="Stars"></a>
-  <a href="https://github.com/community-shaders/skyrim-community-shaders/graphs/contributors"><img src="https://img.shields.io/github/contributors/community-shaders/skyrim-community-shaders?style=flat-square" alt="Contributors"></a>
-  <a href="https://github.com/community-shaders/skyrim-community-shaders/issues"><img src="https://img.shields.io/github/issues/community-shaders/skyrim-community-shaders?style=flat-square" alt="Open Issues"></a>
-  <a href="https://github.com/community-shaders/skyrim-community-shaders/commits"><img src="https://img.shields.io/github/last-commit/community-shaders/skyrim-community-shaders?style=flat-square" alt="Last Commit"></a>
-  <a href="https://coderabbit.ai"><img src="https://img.shields.io/coderabbit/prs/github/community-shaders/skyrim-community-shaders?label=CodeRabbit%20reviews&color=FF570A&style=flat-square" alt="CodeRabbit Pull Request Reviews"></a>
-  <a href="https://deepwiki.com/doodlum/skyrim-community-shaders"><img src="https://img.shields.io/badge/DeepWiki-ask-0A66C2?style=flat-square" alt="Ask DeepWiki"></a>
+  <a href="https://github.com/Pseudohedron/pseudo-pshaders/releases"><img src="https://img.shields.io/github/v/release/Pseudohedron/pseudo-pshaders?style=flat-square" alt="Latest Release"></a>
+  <a href="./COPYING.txt"><img src="https://img.shields.io/github/license/Pseudohedron/pseudo-pshaders?style=flat-square" alt="License"></a>
+  <a href="https://github.com/Pseudohedron/pseudo-pshaders/issues"><img src="https://img.shields.io/github/issues/Pseudohedron/pseudo-pshaders?style=flat-square" alt="Open Issues"></a>
+  <a href="https://github.com/Pseudohedron/pseudo-pshaders/commits"><img src="https://img.shields.io/github/last-commit/Pseudohedron/pseudo-pshaders?style=flat-square" alt="Last Commit"></a>
 </p>
+
+## About
+
+Pseudo Pshaders is a fork of [Skyrim Community Shaders](https://github.com/community-shaders/skyrim-community-shaders) (Nexus [86492](https://www.nexusmods.com/skyrimspecialedition/mods/86492)) maintained by [Pseudohedron](https://github.com/Pseudohedron). It is the same SKSE core plugin and shader framework, with a different goal.
+
+### Vision
+
+The central vision of Pseudo Pshaders is to support **virtual photography**: getting the best possible still image out of Skyrim. That shapes what the fork prioritises:
+
+- Image quality and physical plausibility over raw frame rate.
+- Camera, lens and post-processing control that a photographer expects.
+- Repeatable scenes, so a shot can be set up, saved and reproduced.
+- Staying close to upstream, so the fork gains Community Shaders' fixes and features by merging them.
+
+### Relationship to Community Shaders
+
+- This fork tracks `community-shaders/skyrim-community-shaders` `dev` and merges it; it does not cherry-pick.
+- The runtime identity stays `CommunityShaders` (DLL, `SKSE/Plugins/CommunityShaders/`, `CommunityShaders.log`), so you can switch between upstream and this fork without losing settings.
+- Report problems here first. Only report to the upstream team once you have confirmed the issue reproduces on upstream Community Shaders.
+- Credit for the framework belongs to the Community Shaders team and contributors. See [Licenses](package/SKSE/Plugins/CommunityShaders/Licenses/THIRD_PARTY.md).
 
 ## Requirements
 
@@ -61,13 +75,13 @@ Install them manually only if you want them in everywhere.
 To clone the repository with all submodules, run the following command in your terminal:
 
 ```bash
-git clone https://github.com/community-shaders/skyrim-community-shaders.git --recursive
-cd skyrim-community-shaders
+git clone https://github.com/Pseudohedron/pseudo-pshaders.git --recursive
+cd pseudo-pshaders
 ```
 
 ### Visual Studio build
 
-To build the project, just open `./skyrim-community-shaders` with Visual Studio's "Open Folder" feature. (Ensure you have `CMake Tools for Windows` selected when installing VS)
+To build the project, just open `./pseudo-pshaders` with Visual Studio's "Open Folder" feature. (Ensure you have `CMake Tools for Windows` selected when installing VS)
 
 Follow the prompts to `Configure` and `Build` the project.
 It should generate the AIO package in the `./build/ALL/aio` folder by default.
@@ -150,13 +164,13 @@ For those who prefer to not install Visual Studio or other build dependencies on
 
 ```pwsh
 & 'C:\Program Files\Docker\Docker\DockerCli.exe' -SwitchWindowsEngine; `
-docker build -t skyrim-community-shaders .
+docker build -t pseudo-pshaders .
 ```
 
 3. Then run the build:
 
 ```pwsh
-docker run -it --rm -v .:C:/skyrim-community-shaders skyrim-community-shaders:latest
+docker run -it --rm -v .:C:/pseudo-pshaders pseudo-pshaders:latest
 ```
 
 4. Retrieve the generated build files from the `build/aio` folder.
@@ -167,7 +181,7 @@ docker run -it --rm -v .:C:/skyrim-community-shaders skyrim-community-shaders:la
 If you run into `Access violation` build errors during step 3, you can try adding [`--isolation=process`](https://learn.microsoft.com/en-us/virtualization/windowscontainers/manage-containers/hyperv-container):
 
 ```pwsh
-docker run -it --rm --isolation=process -v .:C:/skyrim-community-shaders skyrim-community-shaders:latest
+docker run -it --rm --isolation=process -v .:C:/pseudo-pshaders pseudo-pshaders:latest
 ```
 
 ## Debugging
@@ -225,8 +239,9 @@ Shaders are [GPL-3.0 with exceptions](#default) unless a file carries its own li
 
 ### Icons
 
-- [Community Shaders Logo](package/Interface/CommunityShaders/Icons/Community%20Shaders%20Logo/) is not covered by the GPL-3.0 license. It is provided solely for personal use (e.g., building from source) and may only be used in unmodified form. There is no license for any other purpose or to distribute the logo. No trademark license is granted for the logo. Any use not expressly permitted is prohibited without the express written consent of the Community Shaders team.
+- The Pseudo Pshaders logo ([`.github/assets/logo/`](.github/assets/logo/) and the in-game [`cs-logo.png`](package/Interface/CommunityShaders/Icons/Community%20Shaders%20Logo/) files) is not covered by the GPL-3.0 license. It may only be used unmodified to refer to this project. See the `LICENSE` beside each.
+- The upstream Community Shaders logo is not included in this fork and must not be restored.
 
 ### Trademarks
 
-The "Community Shaders" name and logo are not licensed under the GPL-3.0. See the [Trademark Policy](TRADEMARKS.md) for what you may do without asking, what needs permission, and how to name forks. The policy does not limit your rights to the code.
+"Pseudo Pshaders" is the public name of this fork. The "Community Shaders" name and logo are not licensed under the GPL-3.0. See the [Trademark Policy](TRADEMARKS.md) for what you may do without asking, what needs permission, and how to name forks. The policy does not limit your rights to the code.
