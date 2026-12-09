@@ -1,0 +1,12 @@
+The Pseudo Pshaders logo files in this directory (cs-logo.png and
+Monochrome/cs-logo.png) and in the Light theme folder
+(SKSE/Plugins/CommunityShaders/Themes/Light/cs-logo.png) are
+transparent, cropped renderings of pseudo-pshaders-logo.png.
+
+Copyright (c) Pseudo Pshaders Contributors. All rights reserved.
+
+Unlike the rest of this repository, these files are NOT licensed under
+the GNU General Public License (see /COPYING) and are not
+trademark-licensed. They may only be used to refer to this project and
+may not be used to represent a fork or derivative of this project
+without permission.

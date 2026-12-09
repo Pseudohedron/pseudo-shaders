@@ -1,6 +1,8 @@
-# Community Shaders Contribution Guidelines
+# Pseudo Pshaders Contribution Guidelines
 
-If you would like to contribute to Community Shaders, you can do so by raising a pull request (PR) or raising an issue with an attached patch.
+Pseudo Pshaders is a fork of Community Shaders focused on virtual photography. Changes that are useful to all Community Shaders users are better sent upstream first.
+
+If you would like to contribute to Pseudo Pshaders, you can do so by raising a pull request (PR) or raising an issue with an attached patch.
 
 ## What is considered a useful contribution
 

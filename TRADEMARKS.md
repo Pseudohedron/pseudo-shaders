@@ -1,5 +1,11 @@
 # Community Shaders Trademark Policy
 
+> Pseudo Pshaders is a fork of Community Shaders by Pseudohedron and is not
+> the official project. This policy is the upstream policy and applies to the
+> "Community Shaders" name and logo. "Pseudo Pshaders" and its logo are the
+> fork's own branding; see the logo `LICENSE` in
+> [`.github/assets/logo/`](.github/assets/logo/).
+
 This policy explains how the "Community Shaders" name and logo may be used.
 
 The code in this repository is free software under the GPL-3.0 with the

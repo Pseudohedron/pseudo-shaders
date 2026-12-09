@@ -5,7 +5,9 @@ CompileFlags:
     - -DENABLE_SKYRIM_SE
     - -DENABLE_SKYRIM_VR
     - -Isrc
+    - -Iinclude
     - -Iextern/CommonLibSSE-NG/include
     - -Ibuild/ALL/vcpkg_installed/x64-windows-static-md/include
+    - -Ibuild/ALL/vcpkg_installed/x64-windows-static-md-release/include
     - -Ipackage/Shaders
   Compiler: clang-cl
