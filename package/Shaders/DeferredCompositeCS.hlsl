@@ -400,7 +400,11 @@ float4 SampleRcSkin(uint2 pixCoord, out float3 ambient)
 		float3 ssgiIlSpecular;
 		SampleSSGISpecular(dispatchID.xy, specularLobe, ssgiAo, ssgiIlSpecular, normalWS, V, roughness);
 
-		finalIrradiance = (finalIrradiance * ssgiAo);
+#	if defined(RADIANCE_CASCADES)
+		// Radiance Cascades applies its own specular occlusion below.
+		if (!rcActive)
+#	endif
+			finalIrradiance = (finalIrradiance * ssgiAo);
 
 		ssgiIlSpecular = Color::RGBToYCoCg(ssgiIlSpecular);
 		if (ssgiIlSpecular.x > 0.0) {
