@@ -30,7 +30,7 @@ struct WaterCustomization : Feature
 
 	struct Settings
 	{
-		bool Enabled = true;
+		bool Enabled = false;
 		float Brightness = 1.0f;
 		float ReflectionAmount = 1.0f;
 		float RefractionAmount = 1.0f;
