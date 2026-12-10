@@ -4,11 +4,14 @@
 #include <cmath>
 #include <filesystem>
 #include <format>
+#include <imgui_internal.h>
 
 #include "CSEditor/Browser/BrowserWidgets.h"
+#include "CSEditor/EditorWindow.h"
 #include "EditorWidgets.h"
 #include "Features/Effects11.h"
 #include "Features/Effects11/EffectManager.h"
+#include "Features/Effects11/MenuManager.h"
 #include "Features/Effects11/Overlays/PresetOverlays.h"
 #include "Features/Effects11/PresetManager.h"
 #include "Features/Effects11/SettingManager.h"
@@ -19,11 +22,13 @@
 #include "Features/RainRefraction.h"
 #include "Globals.h"
 #include "I18n/I18n.h"
+#include "IconsTabler.h"
 #include "Menu.h"
 #include "Menu/Fonts.h"
 #include "Menu/PresetsPageRenderer.h"
 #include "OverlayPanel.h"
 #include "PostProcessingMode.h"
+#include "State.h"
 #include "Utils/UI.h"
 
 #define I18N_KEY_PREFIX "feature.effects11.editor."
@@ -57,14 +62,7 @@ namespace
 	}
 
 	constexpr uint32_t kInvalidSettingID = 0xFFFFFFFF;
-	constexpr float kWindowMargin = 12.0f;
-	constexpr float kPanelWidthRatio = 0.26f;
-	constexpr float kPanelMinWidth = 340.0f;
-	constexpr float kPanelMaxWidth = 620.0f;
-	constexpr float kPanelMaxScreenShare = 0.45f;
 	constexpr float kActiveWeight = 0.001f;
-	constexpr float kInactiveAlpha = 0.45f;
-	constexpr float kWeightBarHeight = 3.0f;
 	constexpr int kPeriodCount = 8;
 	constexpr int kExteriorPeriodCount = 6;
 
@@ -76,7 +74,7 @@ namespace
 		Sky,
 		Atmosphere,
 		Camera,
-		Rain,
+		WaterAndRain,
 		Other,
 		Count
 	};
@@ -99,7 +97,6 @@ namespace
 		{ "PARTICLE", Group::Lighting },
 		{ "LIGHTSPRITE", Group::Lighting },
 		{ "FIRE", Group::Lighting },
-		{ "WATER", Group::Lighting },
 		{ "SKY", Group::Sky },
 		{ "SKYSCATTERING", Group::Sky },
 		{ "PROCEDURALSUN", Group::Sky },
@@ -110,10 +107,11 @@ namespace
 		{ "RAYS", Group::Atmosphere },
 		{ "GAMEVOLUMETRICRAYS", Group::Atmosphere },
 		{ "ADAPTATION", Group::Camera },
-		{ "DEPTHOFFIELD", Group::Camera },
 		{ "BLOOM", Group::Camera },
 		{ "LENS", Group::Camera },
-		{ "RAIN", Group::Rain },
+		{ "DEPTHOFFIELD", Group::Camera },
+		{ "WATER", Group::WaterAndRain },
+		{ "RAIN", Group::WaterAndRain },
 	};
 
 	bool IsKnownCategory(std::string_view a_category)
@@ -136,8 +134,8 @@ namespace
 			return T("feature.effects11.group.atmosphere", "Atmosphere");
 		case Group::Camera:
 			return T("feature.effects11.group.camera", "Camera");
-		case Group::Rain:
-			return T("feature.effects11.group.rain", "Rain");
+		case Group::WaterAndRain:
+			return T("feature.effects11.group.water_rain", "Water & Rain");
 		default:
 			return T("feature.effects11.group.other", "Other");
 		}
@@ -171,14 +169,12 @@ namespace
 			return { T("feature.effects11.category.lightsprite", "Light Sprites"), T("feature.effects11.category.lightsprite_desc", "Brightness of glow sprites around light sources.") };
 		if (a_category == "FIRE")
 			return { T("feature.effects11.category.fire", "Fire"), T("feature.effects11.category.fire_desc", "Brightness and contrast of fire.") };
-		if (a_category == "WATER")
-			return { T("feature.effects11.category.water", "Water"), T("feature.effects11.category.water_desc", "Water color, waves, fresnel, sun response and reflections.") };
 		if (a_category == "SKY")
 			return { T("feature.effects11.category.sky", "Sky"), T("feature.effects11.category.sky_desc", "Sky gradient, clouds, sun, moon and stars.") };
 		if (a_category == "SKYSCATTERING")
 			return { T("feature.effects11.category.skyscattering", "Sky Scattering"), T("feature.effects11.category.skyscattering_desc", "Atmospheric scattering for the sky and cloud lighting.") };
 		if (a_category == "PROCEDURALSUN")
-			return { T("feature.effects11.category.proceduralsun", "Procedural Sun"), T("feature.effects11.category.proceduralsun_desc", "Size, edge and glow of the procedural sun disk.") };
+			return { T("feature.effects11.category.proceduralsun", "Procedural Sun"), T("feature.effects11.category.proceduralsun_desc", "Sun disk size, edge softness and glow.") };
 		if (a_category == "SUNGLARE")
 			return { T("feature.effects11.category.sunglare", "Sun Glare"), T("feature.effects11.category.sunglare_desc", "Glow around the sun.") };
 		if (a_category == "CLOUDSHADOWS")
@@ -193,12 +189,14 @@ namespace
 			return { T("feature.effects11.category.gamevolumetricrays", "Game Volumetric Rays"), T("feature.effects11.category.gamevolumetricrays_desc", "Adjustments to the game's own god rays.") };
 		if (a_category == "ADAPTATION")
 			return { T("feature.effects11.category.adaptation", "Adaptation"), T("feature.effects11.category.adaptation_desc", "Eye adaptation: how fast and how far exposure follows scene brightness.") };
-		if (a_category == "DEPTHOFFIELD")
-			return { T("feature.effects11.category.depthoffield", "Depth of Field"), T("feature.effects11.category.depthoffield_desc", "How fast focus and aperture follow the scene.") };
 		if (a_category == "BLOOM")
 			return { T("feature.effects11.category.bloom", "Bloom"), T("feature.effects11.category.bloom_desc", "Overall bloom amount handed to the shaders.") };
 		if (a_category == "LENS")
 			return { T("feature.effects11.category.lens", "Lens"), T("feature.effects11.category.lens_desc", "Overall lens effect amount handed to the shaders.") };
+		if (a_category == "DEPTHOFFIELD")
+			return { T("feature.effects11.category.depthoffield", "Depth of Field"), T("feature.effects11.category.depthoffield_desc", "How quickly focus and aperture follow the scene.") };
+		if (a_category == "WATER")
+			return { T("feature.effects11.category.water", "Water"), T("feature.effects11.category.water_desc", "Waves, color, reflections and lighting of water.") };
 		if (a_category == "RAIN")
 			return { T("feature.effects11.category.rain", "Rain"), T("feature.effects11.category.rain_desc", "Motion stretch and transparency of rain drops.") };
 		return {};
@@ -264,14 +262,14 @@ namespace
 		if (a_setting.category != "EFFECT")
 			return nullptr;
 		auto& effectManager = EffectManager::GetSingleton();
-		if (a_setting.key == "EnableDepthOfField")
-			return &effectManager.enbDepthOfField;
 		if (a_setting.key == "EnableBloom")
 			return &effectManager.enbBloom;
 		if (a_setting.key == "EnableLens")
 			return &effectManager.enbLens;
 		if (a_setting.key == "EnableAdaptation")
 			return &effectManager.enbAdaptation;
+		if (a_setting.key == "EnableDepthOfField")
+			return &effectManager.enbDepthOfField;
 		if (a_setting.key == "EnablePostPassShader")
 			return &effectManager.enbEffectPostPass;
 		return nullptr;
@@ -291,10 +289,10 @@ namespace
 		const auto& ids = effectManager.ids;
 		return {
 			{ &effectManager.enbEffect, kInvalidSettingID, T("feature.effects11.editor.file_effect", "Main Effect") },
-			{ &effectManager.enbDepthOfField, ids.useDepthOfField, T("feature.effects11.editor.file_depthoffield", "Depth of Field") },
 			{ &effectManager.enbBloom, ids.useBloom, T("feature.effects11.editor.file_bloom", "Bloom") },
 			{ &effectManager.enbLens, ids.useLens, T("feature.effects11.editor.file_lens", "Lens") },
 			{ &effectManager.enbAdaptation, ids.useAdaptation, T("feature.effects11.editor.file_adaptation", "Adaptation") },
+			{ &effectManager.enbDepthOfField, ids.useDepthOfField, T("feature.effects11.editor.file_depthoffield", "Depth of Field") },
 			{ &effectManager.enbEffectPostPass, ids.usePostPass, T("feature.effects11.editor.file_postpass", "Post Pass") },
 		};
 	}
@@ -322,15 +320,15 @@ namespace
 	float PanelWidth(const ImGuiViewport* a_viewport)
 	{
 		const float scale = Util::GetUIScale();
-		const float maxWidth = (std::max)(kPanelMinWidth * scale, (std::min)(kPanelMaxWidth * scale, a_viewport->WorkSize.x * kPanelMaxScreenShare));
-		return std::clamp(a_viewport->WorkSize.x * kPanelWidthRatio, kPanelMinWidth * scale, maxWidth);
+		const float maxWidth = (std::max)(ThemeManager::Constants::EFFECTS_EDITOR_PANEL_MIN_WIDTH * scale, (std::min)(ThemeManager::Constants::EFFECTS_EDITOR_PANEL_MAX_WIDTH * scale, a_viewport->WorkSize.x * ThemeManager::Constants::EFFECTS_EDITOR_PANEL_MAX_SCREEN_SHARE));
+		return std::clamp(a_viewport->WorkSize.x * ThemeManager::Constants::EFFECTS_EDITOR_PANEL_WIDTH_RATIO, ThemeManager::Constants::EFFECTS_EDITOR_PANEL_MIN_WIDTH * scale, maxWidth);
 	}
 
 	/** @brief Places the overlay panel beside the left settings panel, half the screen tall. */
 	void SetNextOverlayPanelPlacement(bool a_reset)
 	{
 		const auto* viewport = ImGui::GetMainViewport();
-		const float margin = kWindowMargin * Util::GetUIScale();
+		const float margin = ThemeManager::Constants::EFFECTS_EDITOR_WINDOW_MARGIN * Util::GetUIScale();
 		const float width = PanelWidth(viewport);
 		const ImGuiCond cond = a_reset ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
 		ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + margin * 2.0f + width, viewport->WorkPos.y + margin), cond);
@@ -341,7 +339,7 @@ namespace
 	void SetNextPanelPlacement(bool a_rightSide, bool a_reset)
 	{
 		const auto* viewport = ImGui::GetMainViewport();
-		const float margin = kWindowMargin * Util::GetUIScale();
+		const float margin = ThemeManager::Constants::EFFECTS_EDITOR_WINDOW_MARGIN * Util::GetUIScale();
 		const float width = PanelWidth(viewport);
 		const float height = viewport->WorkSize.y - margin * 2.0f;
 		const float x = a_rightSide ? viewport->WorkPos.x + viewport->WorkSize.x - width - margin : viewport->WorkPos.x + margin;
@@ -356,7 +354,7 @@ namespace
 	bool MenuItemResetFloat(float& a_value, float a_default, int a_decimals)
 	{
 		const std::string label = std::format("{} ({})", T(TKEY("reset_default"), "Reset to default"), FormatFloat(a_default, a_decimals));
-		if (!ImGui::MenuItem(label.c_str()))
+		if (!Util::RoundedMenuItem(label.c_str()))
 			return false;
 		a_value = a_default;
 		return true;
@@ -364,11 +362,11 @@ namespace
 
 	bool MenuItemsFloatClipboard(float& a_value, float a_min, float a_max, int a_decimals)
 	{
-		if (ImGui::MenuItem(T(TKEY("copy"), "Copy")))
+		if (Util::RoundedMenuItem(T(TKEY("copy"), "Copy")))
 			Effects11UI::Clipboard::SetFloat(a_value);
 		const bool canPaste = Effects11UI::Clipboard::HasFloat();
 		const std::string paste = canPaste ? std::format("{} ({})", T(TKEY("paste"), "Paste"), FormatFloat(Effects11UI::Clipboard::GetFloat(), a_decimals)) : T(TKEY("paste"), "Paste");
-		if (!ImGui::MenuItem(paste.c_str(), nullptr, false, canPaste))
+		if (!Util::RoundedMenuItem(paste.c_str(), nullptr, false, canPaste))
 			return false;
 		a_value = std::clamp(Effects11UI::Clipboard::GetFloat(), a_min, a_max);
 		return true;
@@ -387,6 +385,10 @@ void Effects11Editor::Open(bool a_returnToMenu)
 {
 	if (!globals::features::effects11.loaded)
 		return;
+	if (auto* editor = EditorWindow::GetSingleton()) {
+		if (editor->IsInPreviewMode())
+			editor->ExitPreviewMode();
+	}
 	returnToMenu = a_returnToMenu;
 	suppressNextEscape = false;
 	popupOpenLastFrame = false;
@@ -433,8 +435,7 @@ void Effects11Editor::Draw()
 		return;
 	}
 
-	// An ESC that closes a popup or leaves a text field must not also close the editor on key release.
-	// ImGui closes popups while starting the frame, so check the state the previous frame ended with.
+	// ImGui closes popups at frame start, so retain their previous state to keep Escape from closing the editor too.
 	if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && (ImGui::GetIO().WantTextInput || popupOpenLastFrame))
 		suppressNextEscape = true;
 
@@ -469,13 +470,49 @@ void Effects11Editor::HandleShortcuts(bool& a_focusSearch)
 
 // Settings window
 
+static bool DrawExitEditorButton(bool contentsVisible)
+{
+	auto* window = ImGui::GetCurrentWindow();
+	const char* label = T(TKEY("exit_editor"), "Exit Editor");
+	const auto& style = ImGui::GetStyle();
+	const ImVec2 labelSize = ImGui::CalcTextSize(label);
+	const float width = labelSize.x + style.FramePadding.x * 2.0f;
+	if (window->DockIsActive) {
+		if (!contentsVisible)
+			return false;
+		ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - width));
+		return ImGui::SmallButton(label);
+	}
+	if (window->Hidden)
+		return false;
+
+	const ImRect title = window->TitleBarRect();
+	const float right = title.Max.x - style.FramePadding.x -
+	                    (style.WindowMenuButtonPosition == ImGuiDir_Right ? ImGui::GetFontSize() + style.ItemInnerSpacing.x : 0.0f);
+	const float top = title.Min.y + (title.GetHeight() - labelSize.y) * 0.5f;
+	const ImRect button(ImVec2(right - width, top), ImVec2(right, top + labelSize.y));
+	ImGui::PushClipRect(title.Min, title.Max, false);
+	const SKSE::stl::scope_exit popClip([] { ImGui::PopClipRect(); });
+	const ImGuiID id = window->GetID("##ExitEditor");
+	if (!ImGui::ItemAdd(button, id))
+		return false;
+	bool hovered, held;
+	const bool pressed = ImGui::ButtonBehavior(button, id, &hovered, &held);
+	const auto color = held && hovered ? ImGuiCol_ButtonActive : (hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
+	ImGui::RenderFrame(button.Min, button.Max, ImGui::GetColorU32(color), true, style.FrameRounding);
+	ImGui::RenderNavCursor(button, id);
+	ImGui::RenderTextClipped(button.Min, button.Max, label, nullptr, nullptr, ImVec2(0.5f, 0.5f), &button);
+	return pressed;
+}
+
 void Effects11Editor::DrawSettingsWindow()
 {
 	SetNextPanelPlacement(false, resetLayout);
 
-	bool keepOpen = true;
 	const std::string title = std::format("{}###Effects11Editor", T(TKEY("window_title"), "Effects 11"));
-	if (Util::BeginWithRoundedClose(title.c_str(), &keepOpen, ImGuiWindowFlags_NoScrollbar)) {
+	const bool contentsVisible = Util::BeginWithRoundedClose(title.c_str(), nullptr, ImGuiWindowFlags_NoScrollbar);
+	const bool exitEditor = DrawExitEditorButton(contentsVisible);
+	if (contentsVisible) {
 		HandleShortcuts(focusSettingsSearch);
 		if (!EffectManager::GetSingleton().IsPresetLoaded()) {
 			DrawNoPreset();
@@ -495,7 +532,7 @@ void Effects11Editor::DrawSettingsWindow()
 	}
 	ImGui::End();
 
-	if (!keepOpen)
+	if (exitEditor)
 		Close();
 }
 
@@ -588,17 +625,18 @@ void Effects11Editor::DrawToolbar()
 	Util::AddTooltip(T(TKEY("shader_panel_tip"), "Show or hide the panel with the .fx shader parameters."));
 
 	const char* saveLabel = T(TKEY("save"), "Save");
-	const char* saveTip = dirty ?
+	const bool wasDirty = HasUnsavedChanges();
+	const char* saveTip = wasDirty ?
 	                          T(TKEY("unsaved_changes_tooltip"), "There are unsaved changes. Click to save.") :
 	                          T(TKEY("save_tip"), "Write every change to enbseries.ini, the weather files and the shader .ini files.\nShortcut: Ctrl+S");
-	if (dirty) {
+	if (wasDirty) {
 		auto color = globals::menu->GetTheme().StatusPalette.Error;
 		color.w = 0.75f;
 		ImGui::PushStyleColor(ImGuiCol_Text, color);
 	}
 	if (Util::Button(saveLabel))
 		Save();
-	if (dirty)
+	if (wasDirty)
 		ImGui::PopStyleColor();
 	Util::AddTooltip(saveTip);
 
@@ -650,12 +688,6 @@ void Effects11Editor::DrawStatus()
 			Util::Text::Error("%s", text.c_str());
 			Util::AddTooltip(T(TKEY("status_failed_files_tip"), "See the Shader Parameters panel for the compiler errors."));
 		}
-		// Switching presets happens on the Presets page; this leaves the editor for it.
-		ImGui::SameLine();
-		if (const float slack = ImGui::GetContentRegionAvail().x - PresetsPageRenderer::MeasureOpenButton(); slack > 0.0f)
-			ImGui::SetCursorPosX(ImGui::GetCursorPosX() + slack);
-		PresetsPageRenderer::DrawOpenButton("##Effects11EditorOpenPresets",
-			T("feature.effects11.open_presets_tooltip", "Load and switch Effects 11 presets on the Presets page."));
 	}
 
 	// Time of day
@@ -687,7 +719,7 @@ void Effects11Editor::DrawStatus()
 		auto weatherName = [&](uint32_t a_id) -> std::string {
 			if (auto* entry = weatherManager.FindWeatherEntry(a_id))
 				return entry->fileName;
-			return I18n::GetSingleton()->Format(TKEY("weather_no_file"), { { "id", std::format("0x{:08X}", a_id) } }, "{id} (no weather file)");
+			return I18n::GetSingleton()->Format(TKEY("weather_no_file"), { { "id", std::format("0x{:06X}", a_id) } }, "{id} (no weather file)");
 		};
 		const auto current = effectManager.currentWeatherID;
 		const auto previous = effectManager.previousWeatherID;
@@ -738,16 +770,16 @@ void Effects11Editor::DrawPeriodFocusCombo()
 		preview = PeriodName(periodFocus);
 
 	if (ImGui::BeginCombo("##periodFocus", preview.c_str())) {
-		if (Util::Selectable(T(TKEY("focus_current"), "Current time of day"), periodFocus == kFocusCurrent))
+		if (Util::RoundedSelectable(T(TKEY("focus_current"), "Current time of day"), periodFocus == kFocusCurrent))
 			periodFocus = kFocusCurrent;
 		Util::AddTooltip(T(TKEY("focus_current_tip"), "Show only the periods that are blended into the image right now."));
-		if (Util::Selectable(T(TKEY("focus_all"), "All periods"), periodFocus == kFocusAll))
+		if (Util::RoundedSelectable(T(TKEY("focus_all"), "All periods"), periodFocus == kFocusAll))
 			periodFocus = kFocusAll;
 		ImGui::Separator();
 		for (int period = 0; period < kPeriodCount; ++period) {
 			const float weight = PeriodWeight(period);
 			const std::string label = weight > kActiveWeight ? std::format("{}  ({:.0f}%)", PeriodName(period), weight * 100.0f) : PeriodName(period);
-			if (Util::Selectable(label.c_str(), periodFocus == period))
+			if (Util::RoundedSelectable(label.c_str(), periodFocus == period))
 				periodFocus = period;
 		}
 		ImGui::EndCombo();
@@ -842,6 +874,8 @@ void Effects11Editor::DrawCategory(const std::string& a_category, const char* a_
 	const bool active = settingManager.IsCategoryEnabled(a_category);
 	const bool exteriorOnly = settingManager.IsCategoryExteriorOnly(a_category);
 	const bool weatherAware = settingManager.IsWeatherSystemEnabled() && settingManager.CategoryHasWeatherSupport(a_category);
+	const bool isParticle = a_category == "PARTICLE";
+	const bool handledByCS = isParticle && globals::features::effects11.settings.IgnorePresetParticles;
 	const bool handedOff = E11Handoff::IsE11SettingHandedOff(a_category);
 
 	if (!settingsFilter.empty())
@@ -852,11 +886,13 @@ void Effects11Editor::DrawCategory(const std::string& a_category, const char* a_
 	const std::string weatherTag = weatherAware ? EditTargetFile(a_category) : std::string();
 	const char* exteriorTag = exteriorOnly && IsInterior() ? T(TKEY("tag_exterior_only"), "Exterior only") : nullptr;
 	const char* offTag = active ? nullptr : T(TKEY("tag_off"), "Off");
+	const char* csTag = handledByCS ? T(TKEY("tag_handled_by_cs"), "Handled by {brand}") : nullptr;
 	const char* sceneTag = handedOff ? T(TKEY("tag_scene"), "Scene") : nullptr;
 	Effects11UI::HeaderTags({ { sceneTag, Util::Colors::GetInfo() },
 		{ weatherTag.empty() ? nullptr : weatherTag.c_str(), Util::Colors::GetInfo() },
 		{ exteriorTag, Util::Colors::GetWarning() },
-		{ offTag, Util::Colors::GetDisabled() } });
+		{ offTag, Util::Colors::GetDisabled() },
+		{ csTag, Util::Colors::GetInfo() } });
 
 	if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal) && ImGui::BeginTooltip()) {
 		ImGui::PushTextWrapPos(ImGui::GetFontSize() * Effects11UI::kTooltipWrapEm);
@@ -877,7 +913,7 @@ void Effects11Editor::DrawCategory(const std::string& a_category, const char* a_
 	if (exteriorOnly && IsInterior())
 		Util::Text::WrappedWarning("%s", T(TKEY("exterior_only_note"), "These values only apply outdoors."));
 	if (handedOff)
-		Util::Text::WrappedWarning("%s", T(TKEY("handed_off_note"), "This preset hands this feature to Community Shaders scene settings, so these values have no effect."));
+		Util::Text::WrappedWarning("%s", T(TKEY("handed_off_note"), "This preset hands this feature to {brand} scene settings, so these values have no effect."));
 	ImGui::PopTextWrapPos();
 
 	if (!active && !handedOff) {
@@ -908,12 +944,15 @@ void Effects11Editor::DrawCategory(const std::string& a_category, const char* a_
 		Util::Text::WrappedInfo("%s", fallback.c_str());
 	}
 
+	if (isParticle)
+		DrawParticleOwnershipToggle();
+
 	if (weatherAware)
 		DrawCategoryWeatherToggle(a_category);
 
 	if (Effects11UI::BeginPropertyTable("##rows")) {
 		for (const auto* setting : a_rows)
-			DrawSettingRow(*setting, active && usable && !handedOff);
+			DrawSettingRow(*setting, active && usable && !handledByCS && !handedOff);
 		Effects11UI::EndPropertyTable();
 	}
 
@@ -954,6 +993,16 @@ void Effects11Editor::DrawCategoryWeatherToggle(const std::string& a_category)
 	Util::Text::Info("%s", target.c_str());
 }
 
+void Effects11Editor::DrawParticleOwnershipToggle()
+{
+	bool overrideParticles = !globals::features::effects11.settings.IgnorePresetParticles;
+	if (ImGui::Checkbox(T(TKEY("cs_particles"), "Effect 11 Particle Override"), &overrideParticles))
+		globals::features::effects11.settings.IgnorePresetParticles = !overrideParticles;
+	Util::AddTooltip(T(TKEY("cs_particles_tip"),
+		"Applies the preset's [PARTICLE] values to smoke, mist and waterfalls.\n"
+		"Saved using Save Settings in {brand}; preset saves do not include it."));
+}
+
 void Effects11Editor::DrawWeatherFileList()
 {
 	const auto& entries = WeatherManager::GetSingleton().GetWeatherEntries();
@@ -976,27 +1025,32 @@ void Effects11Editor::DrawWeatherFileList()
 			sorted.push_back(&entry);
 		std::sort(sorted.begin(), sorted.end(), [](auto* a, auto* b) { return a->fileName < b->fileName; });
 
-		if (ImGui::BeginTable("##weatherFiles", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg)) {
+		if (ImGui::BeginTable("##weatherFiles", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_RowBg)) {
 			for (const auto* entry : sorted) {
 				const bool isCurrent = std::find(entry->weatherIDs.begin(), entry->weatherIDs.end(), current) != entry->weatherIDs.end();
 				const bool isPrevious = !isCurrent && std::find(entry->weatherIDs.begin(), entry->weatherIDs.end(), previous) != entry->weatherIDs.end();
 
 				ImGui::TableNextRow();
 				ImGui::TableSetColumnIndex(0);
+				ImGui::PushTextWrapPos(0.0f);
 				if (isCurrent)
 					Util::Text::Info("%s", entry->fileName.c_str());
 				else
 					ImGui::TextUnformatted(entry->fileName.c_str());
 				if (isCurrent || isPrevious) {
-					ImGui::SameLine();
-					Util::TextUnformattedDisabled(isCurrent ? T(TKEY("weather_current"), "(current)") : T(TKEY("weather_previous"), "(previous)"));
+					const char* tag = isCurrent ? T(TKEY("weather_current"), "(current)") : T(TKEY("weather_previous"), "(previous)");
+					SameLineIfFits(ImGui::CalcTextSize(tag).x);
+					Util::TextUnformattedDisabled(tag);
 				}
+				ImGui::PopTextWrapPos();
 
 				ImGui::TableSetColumnIndex(1);
 				std::string ids;
 				for (size_t i = 0; i < entry->weatherIDs.size(); ++i)
 					ids += std::format("{}0x{:06X}", i ? ", " : "", entry->weatherIDs[i]);
+				ImGui::PushTextWrapPos(0.0f);
 				Util::TextUnformattedDisabled(ids.c_str());
+				ImGui::PopTextWrapPos();
 			}
 			ImGui::EndTable();
 		}
@@ -1026,9 +1080,11 @@ void Effects11Editor::DrawSettingRow(const Setting& a_setting, bool a_categoryAc
 			bool changed = ImGui::Checkbox("##v", &value);
 
 			if (const auto* effect = EffectForToggle(a_setting); effect && !effect->IsFilePresent()) {
-				ImGui::SameLine();
 				const auto missing = I18n::GetSingleton()->Format(TKEY("file_not_in_preset"), { { "file", effect->GetName() } }, "{file} is not in this preset");
+				SameLineIfFits(ImGui::CalcTextSize(missing.c_str()).x);
+				ImGui::PushTextWrapPos(0.0f);
 				Util::TextUnformattedDisabled(missing.c_str());
+				ImGui::PopTextWrapPos();
 			}
 
 			if (editable) {
@@ -1037,7 +1093,7 @@ void Effects11Editor::DrawSettingRow(const Setting& a_setting, bool a_categoryAc
 				if (ImGui::BeginPopupContextItem("##ctx")) {
 					const bool defaultValue = std::get_if<bool>(&a_setting.defaultValue) && std::get<bool>(a_setting.defaultValue);
 					const auto resetLabel = std::format("{} ({})", T(TKEY("reset_default"), "Reset to default"), defaultValue ? T(TKEY("on"), "On") : T(TKEY("off"), "Off"));
-					if (ImGui::MenuItem(resetLabel.c_str())) {
+					if (Util::RoundedMenuItem(resetLabel.c_str())) {
 						value = defaultValue;
 						changed = true;
 					}
@@ -1121,7 +1177,11 @@ void Effects11Editor::DrawTimeOfDayRows(const Setting& a_setting, const char* a_
 
 		const bool inactive = !IsPeriodActive(period);
 		if (inactive)
-			ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * kInactiveAlpha);
+			ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * ThemeManager::Constants::EFFECTS_EDITOR_INACTIVE_ALPHA);
+		const SKSE::stl::scope_exit restoreAlpha([&]() noexcept {
+			if (inactive)
+				ImGui::PopStyleVar();
+		});
 		ImGui::PushID(period);
 
 		const std::string format = Effects11UI::MakeFormat(decimals, PeriodName(period));
@@ -1135,13 +1195,13 @@ void Effects11Editor::DrawTimeOfDayRows(const Setting& a_setting, const char* a_
 				Util::TextUnformattedDisabled(PeriodName(period));
 				if (defaults && MenuItemResetFloat(periodValue, defaults->values[period], decimals))
 					changed = true;
-				if (defaults && ImGui::MenuItem(T(TKEY("reset_all_periods"), "Reset all periods to default"))) {
+				if (defaults && Util::RoundedMenuItem(T(TKEY("reset_all_periods"), "Reset all periods to default"))) {
 					std::copy_n(defaults->values, kPeriodCount, value.values);
 					periodValue = value.values[period];
 					changed = true;
 				}
 				const auto setAll = I18n::GetSingleton()->Format(TKEY("set_all_periods"), { { "value", FormatFloat(periodValue, decimals) } }, "Set all periods to {value}");
-				if (ImGui::MenuItem(setAll.c_str())) {
+				if (Util::RoundedMenuItem(setAll.c_str())) {
 					std::fill_n(value.values, applicable, periodValue);
 					changed = true;
 				}
@@ -1154,8 +1214,6 @@ void Effects11Editor::DrawTimeOfDayRows(const Setting& a_setting, const char* a_
 		}
 
 		ImGui::PopID();
-		if (inactive)
-			ImGui::PopStyleVar();
 	}
 
 	if (changed) {
@@ -1178,7 +1236,7 @@ void Effects11Editor::DrawColorTimeOfDayRow(const Setting& a_setting, const char
 	const float swatch = ImGui::GetFrameHeight();
 	const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
 	const float available = ImGui::GetContentRegionAvail().x;
-	const float barHeight = kWeightBarHeight * Util::GetUIScale();
+	const float barHeight = ThemeManager::Constants::EFFECTS_EDITOR_WEIGHT_BAR_HEIGHT * Util::GetUIScale();
 	float lineWidth = 0.0f;
 	bool changed = false;
 
@@ -1192,14 +1250,18 @@ void Effects11Editor::DrawColorTimeOfDayRow(const Setting& a_setting, const char
 
 		const bool focused = IsPeriodFocused(period);
 		if (!focused)
-			ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * kInactiveAlpha);
+			ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * ThemeManager::Constants::EFFECTS_EDITOR_INACTIVE_ALPHA);
+		const SKSE::stl::scope_exit restoreAlpha([&]() noexcept {
+			if (!focused)
+				ImGui::PopStyleVar();
+		});
 		ImGui::PushID(period);
 
 		float rgb[3] = { value.values[period].x, value.values[period].y, value.values[period].z };
 		constexpr ImGuiColorEditFlags flags = ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel | ImGuiColorEditFlags_NoTooltip |
 		                                      ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_NoOptions;
 		if (ImGui::ColorEdit3("##c", rgb, flags)) {
-			value.values[period] = { rgb[0], rgb[1], rgb[2] };
+			value.values[period] = float3{ rgb[0], rgb[1], rgb[2] };
 			changed = true;
 		}
 
@@ -1223,35 +1285,33 @@ void Effects11Editor::DrawColorTimeOfDayRow(const Setting& a_setting, const char
 
 		if (a_editable && ImGui::BeginPopupContextItem("##ctx")) {
 			Util::TextUnformattedDisabled(PeriodName(period));
-			if (defaults && ImGui::MenuItem(T(TKEY("reset_default"), "Reset to default"))) {
+			if (defaults && Util::RoundedMenuItem(T(TKEY("reset_default"), "Reset to default"))) {
 				value.values[period] = defaults->values[period];
 				changed = true;
 			}
-			if (defaults && ImGui::MenuItem(T(TKEY("reset_all_periods"), "Reset all periods to default"))) {
+			if (defaults && Util::RoundedMenuItem(T(TKEY("reset_all_periods"), "Reset all periods to default"))) {
 				std::copy_n(defaults->values, kPeriodCount, value.values);
 				changed = true;
 			}
-			if (ImGui::MenuItem(T(TKEY("set_all_periods_color"), "Use this color for all periods"))) {
+			if (Util::RoundedMenuItem(T(TKEY("set_all_periods_color"), "Use this color for all periods"))) {
 				std::fill_n(value.values, applicable, value.values[period]);
 				changed = true;
 			}
 			ImGui::Separator();
-			if (ImGui::MenuItem(T(TKEY("copy"), "Copy"))) {
+			if (Util::RoundedMenuItem(T(TKEY("copy"), "Copy"))) {
 				const float copy[3] = { value.values[period].x, value.values[period].y, value.values[period].z };
 				Effects11UI::Clipboard::SetColor(copy);
 			}
-			if (ImGui::MenuItem(T(TKEY("paste"), "Paste"), nullptr, false, Effects11UI::Clipboard::HasColor())) {
+			if (Util::RoundedMenuItem(T(TKEY("paste"), "Paste"), nullptr, false, Effects11UI::Clipboard::HasColor())) {
 				float paste[3];
 				Effects11UI::Clipboard::GetColor(paste);
-				value.values[period] = { paste[0], paste[1], paste[2] };
+				value.values[period] = float3{ paste[0], paste[1], paste[2] };
 				changed = true;
 			}
 			ImGui::EndPopup();
 		}
 
 		ImGui::PopID();
-		if (!focused)
-			ImGui::PopStyleVar();
 	}
 
 	if (changed) {
@@ -1412,14 +1472,16 @@ void Effects11Editor::DrawEffectSection(Effect& a_effect, uint32_t a_enableSetti
 	if (!shaderFilter.empty())
 		ImGui::SetNextItemOpen(true, ImGuiCond_Always);
 	ImGui::SetNextItemAllowOverlap();
-	if (failed)
-		ImGui::PushStyleColor(ImGuiCol_Text, Util::Colors::GetError());
-	else if (!enabled)
-		ImGui::PushStyleColor(ImGuiCol_Text, Util::Colors::GetDisabled());
-	const bool expanded = ImGui::CollapsingHeader(std::format("{}###fx", a_friendlyName).c_str(),
-		&a_effect == &EffectManager::GetSingleton().enbEffect ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None);
-	if (failed || !enabled)
-		ImGui::PopStyleColor();
+	const bool expanded = [&] {
+		if (failed || !enabled)
+			ImGui::PushStyleColor(ImGuiCol_Text, failed ? Util::Colors::GetError() : Util::Colors::GetDisabled());
+		const SKSE::stl::scope_exit restoreColor([&]() noexcept {
+			if (failed || !enabled)
+				ImGui::PopStyleColor();
+		});
+		return ImGui::CollapsingHeader(std::format("{}###fx", a_friendlyName).c_str(),
+			&a_effect == &EffectManager::GetSingleton().enbEffect ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None);
+	}();
 
 	const float toggleWidth = hasToggle ? ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x : 0.0f;
 	const char* failedTag = failed ? T(TKEY("tag_failed"), "Failed to compile") : nullptr;
@@ -1494,6 +1556,14 @@ int Effects11Editor::CountHiddenPeriodParameters() const
 
 // Actions
 
+bool Effects11Editor::HasUnsavedChanges() const
+{
+	if (dirty)
+		return true;
+	const auto* useEffect = SettingManager::GetSingleton().GetSettingInfo("UseEffect", "GLOBAL");
+	return useEffect && !(useEffect->currentValue == useEffect->lastSavedValue);
+}
+
 bool Effects11Editor::Save()
 {
 	if (!EffectManager::GetSingleton().IsPresetLoaded())
@@ -1560,7 +1630,7 @@ void Effects11Editor::ReloadShaders()
 
 void Effects11Editor::RequestAction(PendingAction a_action)
 {
-	if (dirty) {
+	if (HasUnsavedChanges()) {
 		pendingAction = a_action;
 		return;
 	}
@@ -1617,12 +1687,21 @@ void Effects11Editor::DrawPendingActionPopup()
 
 void Effects11Editor::DrawLauncher()
 {
-	auto& effectManager = EffectManager::GetSingleton();
-	auto& settingManager = SettingManager::GetSingleton();
-	auto& menuSettings = globals::menu->GetSettings();
-	const bool presetLoaded = effectManager.IsPresetLoaded();
+	const auto& menuSettings = globals::menu->GetSettings();
 
-	if (presetLoaded)
+	// The shared selector drives UseEffect, which is saved to enbseries.ini with the rest of the preset
+	PostProcessingMode::DrawSelector();
+	const float editorButtonHeight = ImGui::GetItemRectSize().y;
+	auto& effectManager = EffectManager::GetSingleton();
+	if (effectManager.IsPresetLoaded() && PostProcessingMode::Get() != PostProcessingMode::Mode::Effects11) {
+		// Without a preset Effects 11 cannot be selected, so the editor stays open to explain how to get one.
+		Util::StatusBanner(ICON_TI_LOCK, T(TKEY("not_active_mode"), "Effects 11 is not the active mode, so its settings have no effect. Select Effects 11 above to use them."), Util::Colors::GetWarning());
+	}
+
+	ImGui::BeginGroup();
+	if (MenuManager::GetSingleton().RenderPresetSelector())
+		RefreshPresetPaths();
+	if (effectManager.IsPresetLoaded())
 		Util::Text::Success("%s", T(TKEY("preset_loaded"), "Preset loaded"));
 	else
 		Util::Text::Warning("%s", T(TKEY("no_preset_title"), "No preset loaded"));
@@ -1631,27 +1710,32 @@ void Effects11Editor::DrawLauncher()
 		RefreshPresetPaths();
 	Util::TextUnformattedDisabled(presetPaths.iniDisplay.c_str());
 	Util::AddTooltip(presetPaths.iniFull.c_str());
-	// The editor's hotkey sits at the right end of this line, above the editor button on the selector's row
-	if (!menuSettings.Effects11EditorKey.empty()) {
-		const std::string hotkey = I18n::GetSingleton()->Format(TKEY("editor_hotkey"),
-			{ { "key", Util::Input::KeyIdToString(menuSettings.Effects11EditorKey) } }, "Hotkey: {key}");
+	ImGui::EndGroup();
+
+	const char* label = T(TKEY("open_editor"), "Open Effects 11 Editor");
+	const std::string hotkey = menuSettings.Effects11EditorKey.empty() ? std::string{} :
+	                                                                     I18n::GetSingleton()->Format(TKEY("editor_hotkey"), { { "key", Util::Input::KeyIdToString(menuSettings.Effects11EditorKey) } }, "Hotkey: {key}");
+	const ImVec2 labelSize = ImGui::CalcTextSize(label);
+	ImVec2 hotkeySize{};
+	if (!hotkey.empty()) {
 		MenuFonts::FontRoleGuard subtext(Menu::FontRole::Subtext);
-		BrowserUI::RightAlign(ImGui::CalcTextSize(hotkey.c_str()).x);
-		Util::TextUnformattedDisabled(hotkey.c_str());
+		hotkeySize = ImGui::CalcTextSize(hotkey.c_str());
 	}
-
-	ImGui::Spacing();
-
-	// The shared selector drives UseEffect, which is saved to enbseries.ini with the rest of the preset
-	const bool wasEnabled = globals::features::effects11.IsPresetEnabled();
-	// The editor button sits on the selector's row
-	PostProcessingMode::SelectorAction openEditor;
-	openEditor.label = T(TKEY("open_editor"), "Open Effects 11 Editor");
-	openEditor.onClick = [this] { Open(true); };
-	PostProcessingMode::DrawSelector(std::span(&openEditor, 1));
-	dirty |= globals::features::effects11.IsPresetEnabled() != wasEnabled;
-	if (dirty) {
-		SameLineIfFits(ImGui::CalcTextSize(T(TKEY("save"), "Save")).x);
+	const float height = std::max(editorButtonHeight, labelSize.y + hotkeySize.y + ImGui::GetStyle().FramePadding.y * 2.0f);
+	const float width = std::max(labelSize.x, hotkeySize.x) + ImGui::GetStyle().FramePadding.x * 2.0f;
+	Util::SameLineIfFits(width);
+	ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - width));
+	if (Util::Button("##OpenEditor", ImVec2(width, height)))
+		Open(true);
+	const auto min = ImGui::GetItemRectMin();
+	const float y = min.y + (height - labelSize.y - hotkeySize.y) * 0.5f;
+	auto* drawList = ImGui::GetWindowDrawList();
+	drawList->AddText(ImVec2(min.x + (width - labelSize.x) * 0.5f, y), ImGui::GetColorU32(ImGuiCol_Text), label);
+	if (!hotkey.empty()) {
+		MenuFonts::FontRoleGuard subtext(Menu::FontRole::Subtext);
+		drawList->AddText(ImVec2(min.x + (width - hotkeySize.x) * 0.5f, y + labelSize.y), ImGui::GetColorU32(ImGuiCol_TextDisabled), hotkey.c_str());
+	}
+	if (HasUnsavedChanges()) {
 		auto color = globals::menu->GetTheme().StatusPalette.Error;
 		color.w = 0.75f;
 		ImGui::PushStyleColor(ImGuiCol_Text, color);
@@ -1659,32 +1743,22 @@ void Effects11Editor::DrawLauncher()
 			Save();
 		ImGui::PopStyleColor();
 		Util::AddTooltip(T(TKEY("unsaved_changes_tooltip"), "There are unsaved changes. Click to save."));
+		ImGui::SameLine();
+		if (Util::Button(T(TKEY("revert"), "Revert")))
+			RequestAction(PendingAction::Revert);
+		Util::AddTooltip(T(TKEY("revert_tip"), "Discard unsaved changes and reload every value from disk."));
 	}
+	DrawPendingActionPopup();
 
-	ImGui::Spacing();
-	ImGui::Separator();
-
-	// Without a preset Effects 11 cannot be selected, so the page stays open to explain how to get one.
-	const Util::LockedSection modeLock(presetLoaded && PostProcessingMode::Get() != PostProcessingMode::Mode::Effects11,
-		T(TKEY("not_active_mode"), "Effects 11 is not the active mode, so its settings have no effect. Select Effects 11 above to use them."));
-	ImGui::PushTextWrapPos(0.0f);
-	Util::TextUnformattedDisabled(T(TKEY("launcher_body"),
-		"The editor opens over the game, like the ENB editor, so every change shows live. "
-		"Close it or press Esc to come back here."));
-	ImGui::PopTextWrapPos();
-
-	ImGui::SeparatorText(T("menu.settings.tab_keybindings", "Keybindings"));
-	Util::InputComboWidget(T("menu.settings.effects11_editor_key", "Effects 11 Editor Key:"), menuSettings.Effects11EditorKey,
-		globals::menu->settingEffects11EditorKey, "Change##Effects11EditorKey");
-	Util::InputComboWidget(T("menu.settings.effects11_toggle_key", "Effects 11 Toggle Key:"), menuSettings.Effects11ToggleKey,
-		globals::menu->settingEffects11ToggleKey, "Change##Effects11ToggleKey");
+	DrawParticleOwnershipToggle();
 
 	if (!effectManager.enbEffect.IsFilePresent())
 		return;
 
 	ImGui::SeparatorText(T(TKEY("shader_files"), "Shader files"));
-	if (!ImGui::BeginTable("##files", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg))
+	if (!ImGui::BeginTable("##files", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_PadOuterX))
 		return;
+	auto& settingManager = SettingManager::GetSingleton();
 	for (const auto& file : GetEffectFiles()) {
 		ImGui::TableNextRow();
 		ImGui::TableSetColumnIndex(0);

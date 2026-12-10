@@ -1,6 +1,7 @@
 #include "Features/PhysicalSky.h"
 
 #include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
+#include "GpuPass.h"
 #include "I18n/I18n.h"
 #include "Util.h"
 
@@ -79,6 +80,7 @@ void LocalNdfManager::SetupResources()
 	desc.MaxAnisotropy = 1;
 	sampler = nullptr;
 	DX::ThrowIfFailed(globals::d3d::device->CreateSamplerState(&desc, sampler.put()));
+	Util::SetResourceName(sampler.get(), "PhysicalSky::LocalNdfSampler");
 	weights = eastl::make_unique<StructuredBuffer>(StructuredBufferDesc<float4>(1u, true), 1, "PhysicalSky::LocalNdfWeights");
 	weights->CreateSRV();
 	layerWeights.assign(1, float4{});
@@ -91,8 +93,9 @@ void LocalNdfManager::SetupResources()
 void LocalNdfManager::CompileShaders(Util::AsyncShaderSet& a_shaders)
 {
 	key.clear();
-	altitude = {};
-	a_shaders.Add(program, L"Data\\Shaders\\PhysicalSky\\LocalNdf.cs.hlsl");
+	altitude = float4{};
+#define SKY_LOCAL_NDF a_shaders
+#include "ShaderPrograms.def"
 }
 
 NdfTextureSet LocalNdfManager::GetTextures() const
@@ -159,11 +162,11 @@ bool LocalNdfManager::Update(const NdfSettings& settings, TextureManager& textur
 			continue;
 		}
 		Parameters data{};
-		data.centerSize = { ClampFinite(instance.center.x, -1e7f, 1e7f, 0.f), ClampFinite(instance.center.y, -1e7f, 1e7f, 0.f),
+		data.centerSize = float4{ ClampFinite(instance.center.x, -1e7f, 1e7f, 0.f), ClampFinite(instance.center.y, -1e7f, 1e7f, 0.f),
 			ClampFinite(instance.size.x, 1.f, 128000.f, 16384.f), ClampFinite(instance.size.y, 1.f, 128000.f, 16384.f) };
 		const float angle = ClampFinite(instance.rotation, -36000.f, 36000.f, 0.f) * 0.01745329252f;
-		data.rotationWeights = { std::cos(angle), std::sin(angle), modelWeight, heightWeight };
-		data.heightFeather = { ClampFinite(instance.altitude, -24000.f, 48000.f, 256.f), ClampFinite(instance.heightSpan, 1.f, 24000.f, 1792.f),
+		data.rotationWeights = float4{ std::cos(angle), std::sin(angle), modelWeight, heightWeight };
+		data.heightFeather = float4{ ClampFinite(instance.altitude, -24000.f, 48000.f, 256.f), ClampFinite(instance.heightSpan, 1.f, 24000.f, 1792.f),
 			ClampFinite(instance.feather, 0.f, std::min(data.centerSize.z, data.centerSize.w) * 0.5f, 200.f), 0.f };
 		data.hasMask = hasMask ? 1u : 0u;
 		data.modelingAlpha = instance.modelingAlpha ? 1u : 0u;
@@ -208,7 +211,7 @@ bool LocalNdfManager::Update(const NdfSettings& settings, TextureManager& textur
 	if (key == nextKey && textureRevision == textures.revision)
 		return false;
 	activeAssets.clear();
-	rect = altitude = {};
+	rect = altitude = float4{};
 	uint32_t dimension = 1;
 	effectiveTexelSize = 0.f;
 	if (!layers.empty()) {
@@ -218,8 +221,8 @@ bool LocalNdfManager::Update(const NdfSettings& settings, TextureManager& textur
 		minimum.y = std::floor(minimum.y / effectiveTexelSize) * effectiveTexelSize - effectiveTexelSize;
 		dimension = std::clamp(static_cast<uint32_t>(std::ceil(std::max(maximumPosition.x - minimum.x, maximumPosition.y - minimum.y) / effectiveTexelSize)) + 1u, 1u, 2048u);
 		const float side = dimension * effectiveTexelSize;
-		rect = { minimum.x, minimum.y, 1.f / side, 1.f / side };
-		altitude = { minAltitude <= maxAltitude ? minAltitude : 0.f, minAltitude <= maxAltitude ? maxAltitude - minAltitude : 0.f, 1.f, static_cast<float>(layers.size()) };
+		rect = float4{ minimum.x, minimum.y, 1.f / side, 1.f / side };
+		altitude = float4{ minAltitude <= maxAltitude ? minAltitude : 0.f, minAltitude <= maxAltitude ? maxAltitude - minAltitude : 0.f, 1.f, static_cast<float>(layers.size()) };
 	}
 	const auto count = static_cast<uint32_t>(std::max<size_t>(layers.size(), 1));
 	if (!height || height->desc.Width != dimension || height->desc.ArraySize != count || targets.empty()) {
@@ -235,6 +238,7 @@ bool LocalNdfManager::Update(const NdfSettings& settings, TextureManager& textur
 			for (uint32_t map = 0; map < maps.size(); ++map) {
 				D3D11_UNORDERED_ACCESS_VIEW_DESC uav{ .Format = maps[map]->desc.Format, .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2DARRAY, .Texture2DArray = { .FirstArraySlice = slice, .ArraySize = 1 } };
 				DX::ThrowIfFailed(globals::d3d::device->CreateUnorderedAccessView(maps[map]->resource.get(), &uav, targets[slice][map].put()));
+				Util::SetResourceName(targets[slice][map].get(), "PhysicalSky::LocalNdf %u Slice %u UAV", map, slice);
 			}
 		}
 	}
@@ -265,25 +269,26 @@ bool LocalNdfManager::Update(const NdfSettings& settings, TextureManager& textur
 	context->CSSetSamplers(0, 1, &samp);
 	context->CSSetConstantBuffers(1, 1, &buffer);
 	context->CSSetShader(program.get(), nullptr, 0);
-	globals::profiler->BeginPass("PhysicalSky::LocalNdf");
-	for (size_t index = 0; index < layers.size(); ++index) {
-		auto& layer = layers[index];
-		layer.data.rect = rect;
-		layer.data.altitude = altitude;
-		layer.data.dimension = dimension;
-		cb->Update(layer.data);
-		ID3D11ShaderResourceView* sources[] = { layer.sources[0], layer.sources[1], layer.sources[2] };
-		ID3D11UnorderedAccessView* outputViews[] = { targets[index][0].get(), targets[index][1].get(), targets[index][2].get() };
-		context->CSSetShaderResources(0, 3, sources);
-		context->CSSetUnorderedAccessViews(0, 3, outputViews, nullptr);
-		context->Dispatch((dimension + 7u) / 8u, (dimension + 7u) / 8u, 1);
-		ID3D11ShaderResourceView* emptySources[3] = {};
-		ID3D11UnorderedAccessView* emptyTargets[3] = {};
-		context->CSSetShaderResources(0, 3, emptySources);
-		context->CSSetUnorderedAccessViews(0, 3, emptyTargets, nullptr);
-		activeAssets.push_back(layer.asset);
+	{
+		CS_GPU_PASS("PhysicalSky::LocalNdf");
+		for (size_t index = 0; index < layers.size(); ++index) {
+			auto& layer = layers[index];
+			layer.data.rect = rect;
+			layer.data.altitude = altitude;
+			layer.data.dimension = dimension;
+			cb->Update(layer.data);
+			ID3D11ShaderResourceView* sources[] = { layer.sources[0], layer.sources[1], layer.sources[2] };
+			ID3D11UnorderedAccessView* outputViews[] = { targets[index][0].get(), targets[index][1].get(), targets[index][2].get() };
+			context->CSSetShaderResources(0, 3, sources);
+			context->CSSetUnorderedAccessViews(0, 3, outputViews, nullptr);
+			context->Dispatch((dimension + 7u) / 8u, (dimension + 7u) / 8u, 1);
+			ID3D11ShaderResourceView* emptySources[3] = {};
+			ID3D11UnorderedAccessView* emptyTargets[3] = {};
+			context->CSSetShaderResources(0, 3, emptySources);
+			context->CSSetUnorderedAccessViews(0, 3, emptyTargets, nullptr);
+			activeAssets.push_back(layer.asset);
+		}
 	}
-	globals::profiler->EndPass();
 	ID3D11ShaderResourceView* nullSources[3] = {};
 	ID3D11UnorderedAccessView* nullUavs[3] = {};
 	context->CSSetShaderResources(0, 3, nullSources);
@@ -386,8 +391,8 @@ void LocalNdfManager::DrawSettings(NdfSettings& settings, const std::string& wor
 		changed = true;
 	}
 	if (ImGui::Button(T(TKEY("local_ndf_stationary_maximum"), "Stationary maximum overlay preset"))) {
-		state.center = {};
-		state.size = { 16384.f, 16384.f };
+		state.center = float2{};
+		state.size = float2{ 16384.f, 16384.f };
 		state.rotation = 0.f;
 		state.strength = state.modelingWeight = 1.f;
 		state.heightWeight = state.feather = 0.f;

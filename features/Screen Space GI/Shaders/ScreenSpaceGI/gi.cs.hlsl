@@ -31,6 +31,8 @@
 #include "Common/GBuffer.hlsli"
 #include "Common/Math.hlsli"
 #include "Common/Spherical Harmonics/SphericalHarmonics.hlsli"
+#include "Common/VR.hlsli"
+#include "ScreenSpaceGI/StereoReproject.hlsli"
 #include "ScreenSpaceGI/common.hlsli"
 
 Texture2D<float> srcWorkingDepth : register(t0);
@@ -43,6 +45,7 @@ Texture2D<float2> srcPrevCoCg : register(t6);          // maybe half-res
 Texture2D<float4> srcPrevGISpecular : register(t7);    // maybe half-res
 Texture2D<float2> srcNormal : register(t8);
 Texture2D<unorm float> srcPrevAo : register(t9);  // maybe half-res
+Texture2D<uint> srcMode : register(t10);          // VRStereoOptimizations' per-pixel classification; unbound unless UseModeTexture
 
 RWTexture2D<unorm float> outAo : register(u0);
 RWTexture2D<float4> outY : register(u1);
@@ -90,15 +93,17 @@ void CalculateGI(
 {
 	const float2 frameScale = FrameDim * RcpTexDim;
 
-	float2 normalizedScreenPos = uv;
+	uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(uv);
+	float2 normalizedScreenPos = Stereo::ConvertFromStereoUV(uv, eyeIndex);
 
 	const float rcpNumSlices = rcp((float)NumSlices);
-	const float rcpNumSteps = rcp((float)NumSteps);
+	uint numSteps = NumSteps;
+	float rcpNumSteps = rcp((float)max(numSteps, 1u));
 
 	// if the offset is under approx pixel size (pixelTooCloseThreshold), push it out to the minimum distance
 	const float pixelTooCloseThreshold = 1.3;
 	// approx viewspace pixel size at pixCoord; approximation of NDCToViewspace( uv.xy + ViewportSize.xy, pixCenterPos.z ).xy - pixCenterPos.xy;
-	const float2 pixelDirRBViewspaceSizeAtCenterZ = viewspaceZ.xx * NDCToViewMul.xy * RCP_OUT_FRAME_DIM;
+	const float2 pixelDirRBViewspaceSizeAtCenterZ = viewspaceZ.xx * (eyeIndex == 0 ? NDCToViewMul.xy : NDCToViewMul.zw) * RCP_OUT_FRAME_DIM;
 
 	float screenspaceRadius = EffectRadius / pixelDirRBViewspaceSizeAtCenterZ.x;
 	screenspaceRadius = max(MinScreenRadius, screenspaceRadius);
@@ -107,7 +112,8 @@ void CalculateGI(
 
 	//////////////////////////////////////////////////////////////////
 
-	// Use screen-space position for noise indexing.
+	// Use mono screen-space position for noise indexing so both eyes
+	// sample the same noise for corresponding world positions.
 	uint2 noiseCoord = uint2(normalizedScreenPos * OUT_FRAME_DIM);
 	const float2 localNoise = SpatioTemporalNoise(noiseCoord, SharedData::FrameCount);
 	const float noiseSlice = localNoise.x;
@@ -115,8 +121,49 @@ void CalculateGI(
 
 	//////////////////////////////////////////////////////////////////
 
-	const float3 pixCenterPos = ScreenToViewPosition(normalizedScreenPos, viewspaceZ);
+	const float3 pixCenterPos = ScreenToViewPosition(normalizedScreenPos, viewspaceZ, eyeIndex);
 	const float3 viewVec = normalize(-pixCenterPos);
+
+#ifdef ADAPTIVE_SAMPLING
+	// Cut the per-slice step count where the depth/normal neighbourhood is flat or the
+	// surface is far away; detail (high variance) keeps the full configured count.
+	{
+		const uint2 frameMax = uint2(max(OUT_FRAME_DIM.x - 1.0, 0.0), max(OUT_FRAME_DIM.y - 1.0, 0.0));
+		const uint2 pxL = uint2(max(int(dtid.x) - 1, 0), dtid.y);
+		const uint2 pxR = uint2(min(dtid.x + 1, frameMax.x), dtid.y);
+		const uint2 pxU = uint2(dtid.x, max(int(dtid.y) - 1, 0));
+		const uint2 pxD = uint2(dtid.x, min(dtid.y + 1, frameMax.y));
+
+		const float depthL = READ_DEPTH(srcWorkingDepth, pxL);
+		const float depthR = READ_DEPTH(srcWorkingDepth, pxR);
+		const float depthU = READ_DEPTH(srcWorkingDepth, pxU);
+		const float depthD = READ_DEPTH(srcWorkingDepth, pxD);
+		const float depthScale = rcp(max(viewspaceZ, 1.0));
+		const float depthVariance = (abs(depthL - viewspaceZ) + abs(depthR - viewspaceZ) + abs(depthU - viewspaceZ) + abs(depthD - viewspaceZ)) * 0.25 * depthScale;
+
+		const float2 uvL = (pxL + 0.5) * RCP_OUT_FRAME_DIM;
+		const float2 uvR = (pxR + 0.5) * RCP_OUT_FRAME_DIM;
+		const float2 uvU = (pxU + 0.5) * RCP_OUT_FRAME_DIM;
+		const float2 uvD = (pxD + 0.5) * RCP_OUT_FRAME_DIM;
+		const float3 normalL = GBuffer::DecodeNormal(FULLRES_LOAD(srcNormal, pxL, uvL * OUT_FRAME_SCALE, samplerLinearClamp));
+		const float3 normalR = GBuffer::DecodeNormal(FULLRES_LOAD(srcNormal, pxR, uvR * OUT_FRAME_SCALE, samplerLinearClamp));
+		const float3 normalU = GBuffer::DecodeNormal(FULLRES_LOAD(srcNormal, pxU, uvU * OUT_FRAME_SCALE, samplerLinearClamp));
+		const float3 normalD = GBuffer::DecodeNormal(FULLRES_LOAD(srcNormal, pxD, uvD * OUT_FRAME_SCALE, samplerLinearClamp));
+		const float normalVariance = ((1.0 - saturate(dot(viewspaceNormal, normalL))) +
+										 (1.0 - saturate(dot(viewspaceNormal, normalR))) +
+										 (1.0 - saturate(dot(viewspaceNormal, normalU))) +
+										 (1.0 - saturate(dot(viewspaceNormal, normalD)))) *
+		                             0.25;
+
+		const float localVariance = saturate(depthVariance * 6.0 + normalVariance * 2.0);
+		const float farStepScale = lerp(1.0, 0.45, GetDepthFade(viewspaceZ));
+		const float varianceStepScale = lerp(0.55, 1.0, localVariance);
+		const float adaptiveStepScale = min(farStepScale, varianceStepScale);
+		const uint adaptiveSteps = max(1u, (uint)round((float)NumSteps * adaptiveStepScale));
+		numSteps = min(NumSteps, adaptiveSteps);
+		rcpNumSteps = rcp((float)max(numSteps, 1u));
+	}
+#endif
 
 	// flip foliage normal
 	if (dot(viewVec, pixCenterPos) > 0)
@@ -176,7 +223,7 @@ void CalculateGI(
 
 		[unroll] for (int sideSign = -1; sideSign <= 1; sideSign += 2)
 		{
-			[loop] for (uint step = 0; step < NumSteps; step++)
+			[loop] for (uint step = 0; step < numSteps; step++)
 			{
 				float s = (step + stepNoise) * rcpNumSteps;
 				s *= s;     // default 2 is fine
@@ -187,7 +234,11 @@ void CalculateGI(
 				float2 samplePxCoord = dtid + .5 + sampleOffset * sideSign;
 				float2 sampleUV = samplePxCoord * RCP_OUT_FRAME_DIM;
 
-				float2 sampleScreenPos = sampleUV;
+				// Resolve which eye owns this sample. In VR, radial steps can cross the
+				// eye boundary in the side-by-side buffer; re-decode with the correct eye.
+				// Shi, Billeter, Eisemann 2022, "Stereo-consistent screen-space ambient occlusion"
+				uint sampleEyeIndex = Stereo::GetEyeIndexFromTexCoord(sampleUV);
+				float2 sampleScreenPos = Stereo::ConvertFromStereoUV(sampleUV, sampleEyeIndex);
 				[branch] if (any(sampleScreenPos > 1.0) || any(sampleScreenPos < 0.0)) continue;
 
 				// Mip level grows with pixel-space distance from the centre.
@@ -206,9 +257,17 @@ void CalculateGI(
 
 				float SZ = srcWorkingDepth.SampleLevel(samplerPointClamp, sampleUV * frameScale, mipLevel);
 
-				// Reconstruct sample viewspace position for correct horizon angles.
-				float3 samplePos = ScreenToViewPosition(sampleScreenPos, SZ);
-				// Reject if the depth differs too much from the center pixel.
+				// Reconstruct sample in current eye's viewspace for correct horizon angles.
+				float3 samplePos = ScreenToViewPosition(sampleScreenPos, SZ, sampleEyeIndex);
+				// For cross-eye samples, reject if the depth differs too much from the
+				// center pixel -- the other eye may see a different surface due to occlusion.
+#if defined(VR)
+				if (sampleEyeIndex != eyeIndex) {
+					if (abs(SZ - viewspaceZ) > viewspaceZ * 0.1)
+						continue;
+					samplePos = FrameBuffer::WorldToView(FrameBuffer::ViewToWorld(samplePos, true, sampleEyeIndex), true, eyeIndex);
+				}
+#endif
 				float3 sampleDelta = samplePos - pixCenterPos;
 
 				float dd = dot(sampleDelta, sampleDelta);
@@ -299,7 +358,7 @@ void CalculateGI(
 #ifdef GI
 	const float radianceScale = 4.0 * Math::PI * 0.03125 * rcpNumSlices;
 
-	float3 radianceDirWS = ViewToWorldVector(radianceDirY, FrameBuffer::CameraViewInverse);
+	float3 radianceDirWS = ViewToWorldVector(radianceDirY, FrameBuffer::CameraViewInverse[eyeIndex]);
 	radianceY = SphericalHarmonics::Evaluate(radianceDirWS);
 	radianceY.x *= Color::RGBToYCoCg(radianceSum).r;  // band 0 does not depend on direction
 	radianceY *= radianceScale;
@@ -324,22 +383,45 @@ void CalculateGI(
 }
 
 [numthreads(8, 8, 1)] void main(const uint2 dtid : SV_DispatchThreadID) {
+	if (any(dtid >= uint2(OUT_FRAME_DIM)))
+		return;
+
 	const float2 frameScale = FrameDim * RcpTexDim;
 
 	uint2 pxCoord = dtid;
 
 	float2 uv = (pxCoord + .5) * RCP_OUT_FRAME_DIM;
+	uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(uv);
 
 	float viewspaceZ = READ_DEPTH(srcWorkingDepth, pxCoord);
 
 	float2 normalSample = FULLRES_LOAD(srcNormal, pxCoord, uv * OUT_FRAME_SCALE, samplerLinearClamp);
 	float3 viewspaceNormal = GBuffer::DecodeNormal(normalSample);
 
-	half2 encodedWorldNormal = GBuffer::EncodeNormal(ViewToWorldVector(viewspaceNormal, FrameBuffer::CameraViewInverse));
+	half2 encodedWorldNormal = GBuffer::EncodeNormal(ViewToWorldVector(viewspaceNormal, FrameBuffer::CameraViewInverse[eyeIndex]));
 	outPrevGeo[pxCoord] = half3(viewspaceZ, encodedWorldNormal);
 
+#ifdef STEREO_EYE0_ONLY
+	// Skip the march only for eye-1 pixels the reproject will fill exactly (in-frame +
+	// matching surface); disoccluded pixels fall through and march natively so the
+	// reproject fallback reads a real value, not a hole.
+	if (eyeIndex != 0) {
+		int2 otherPx;
+		if (GIReprojectsCleanly(uv, viewspaceZ, eyeIndex, srcWorkingDepth, frameScale, otherPx, UseModeTexture, srcMode, FrameDim)) {
+			outAo[pxCoord] = 0;
+			outY[pxCoord] = 0;
+			outCoCg[pxCoord] = 0;
+			return;
+		}
+	}
+#endif
+
 	// Move center pixel slightly towards camera to avoid imprecision artifacts due to depth buffer imprecision; offset depends on depth texture format used
+#ifdef REVERSE_Z
+	viewspaceZ *= 0.99999;
+#else
 	viewspaceZ *= 0.99920h;  // this is good for FP16 depth buffer
+#endif
 
 	float currAo = 0;
 	float4 currY = 0;
@@ -366,18 +448,29 @@ void CalculateGI(
 		// so the marginal bounding effect doesn't justify the bandwidth.
 		[branch] if (lerpFactor >= 0.15)
 		{
-			float4 yL = srcPrevY[pxCoord + int2(-1, 0)];
-			float4 yR = srcPrevY[pxCoord + int2(1, 0)];
-			float4 yU = srcPrevY[pxCoord + int2(0, -1)];
-			float4 yD = srcPrevY[pxCoord + int2(0, 1)];
-			float2 cL = srcPrevCoCg[pxCoord + int2(-1, 0)];
-			float2 cR = srcPrevCoCg[pxCoord + int2(1, 0)];
-			float2 cU = srcPrevCoCg[pxCoord + int2(0, -1)];
-			float2 cD = srcPrevCoCg[pxCoord + int2(0, 1)];
-			float aL = srcPrevAo[pxCoord + int2(-1, 0)];
-			float aR = srcPrevAo[pxCoord + int2(1, 0)];
-			float aU = srcPrevAo[pxCoord + int2(0, -1)];
-			float aD = srcPrevAo[pxCoord + int2(0, 1)];
+			int2 historyMin = int2(0, 0);
+			int2 historyMax = int2(OUT_FRAME_DIM) - 1;
+#	ifdef VR
+			const int eyeWidth = int(uint(OUT_FRAME_DIM.x) / 2u);
+			historyMin.x = int(eyeIndex) * eyeWidth;
+			historyMax.x = historyMin.x + eyeWidth - 1;
+#	endif
+			int2 historyLeft = clamp(int2(pxCoord) + int2(-1, 0), historyMin, historyMax);
+			int2 historyRight = clamp(int2(pxCoord) + int2(1, 0), historyMin, historyMax);
+			int2 historyUp = clamp(int2(pxCoord) + int2(0, -1), historyMin, historyMax);
+			int2 historyDown = clamp(int2(pxCoord) + int2(0, 1), historyMin, historyMax);
+			float4 yL = srcPrevY[historyLeft];
+			float4 yR = srcPrevY[historyRight];
+			float4 yU = srcPrevY[historyUp];
+			float4 yD = srcPrevY[historyDown];
+			float2 cL = srcPrevCoCg[historyLeft];
+			float2 cR = srcPrevCoCg[historyRight];
+			float2 cU = srcPrevCoCg[historyUp];
+			float2 cD = srcPrevCoCg[historyDown];
+			float aL = srcPrevAo[historyLeft];
+			float aR = srcPrevAo[historyRight];
+			float aU = srcPrevAo[historyUp];
+			float aD = srcPrevAo[historyDown];
 
 			float nMinAo = min(min(min(aL, aR), min(aU, aD)), currAo);
 			float nMaxAo = max(max(max(aL, aR), max(aU, aD)), currAo);

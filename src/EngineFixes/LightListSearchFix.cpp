@@ -14,7 +14,8 @@ namespace
 		static void thunk(RE::BSShaderPropertyLightData* a_this, RE::BSLight* a_light)
 		{
 			const auto& lights = a_this->lights;
-			if (a_this->lightListFence == FenceUnset && Util::ContainsPointer(reinterpret_cast<const void* const*>(lights.data()), lights.size(), a_light))
+			const bool listing = a_this->lightListFence == FenceUnset;
+			if (listing && Util::FindPointer(reinterpret_cast<const void* const*>(lights.data()), lights.size(), a_light) < lights.size())
 				return;
 			func(a_this, a_light);
 		}
@@ -24,10 +25,10 @@ namespace
 
 void LightListSearchFix::Install()
 {
-	const REL::RelocationID addLight(100990, 107777);
+	const REL::VariantID addLight(100990, 107777, 0x1354950);
 	if (!REL::verify_code(addLight.address(), AddLightPrologue)) {
 		logger::warn("[Engine Fixes] {} not applied: unexpected code at BSShaderPropertyLightData::AddLight (another mod or an unverified runtime)", GetName());
 		return;
 	}
-	stl::detour_thunk<AddLight>(addLight);
+	stl::detour_thunk<AddLight>(addLight.address());
 }

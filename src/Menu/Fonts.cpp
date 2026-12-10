@@ -4,6 +4,7 @@
 #include "../Globals.h"
 #include "../I18n/I18n.h"
 #include "../Utils/FileSystem.h"
+#include "../Utils/StringUtils.h"
 #include "../Utils/UI.h"
 #include "ThemeManager.h"
 
@@ -133,6 +134,12 @@ namespace MenuFonts
 		return GetDefaultRoleInternal(role);
 	}
 
+	ImFont* GetSectionHeadingFont()
+	{
+		const auto& atlas = GetAtlasState();
+		return atlas.sectionHeadingFont ? atlas.sectionHeadingFont : atlas.GetFont(RoleIndex(FontRole::Body));
+	}
+
 	FontRoleGuard::FontRoleGuard(FontRole role)
 	{
 		Menu* menuInstance = globals::menu;
@@ -162,6 +169,14 @@ namespace MenuFonts
 		if (pushed_) {
 			ImGui::PopFont();
 		}
+	}
+
+	void EndTabItem()
+	{
+		if (Util::IsInsidePillTabBar())
+			Util::EndPillTabItem();
+		else
+			ImGui::EndTabItem();
 	}
 
 	bool BeginTabItemWithFont(const char* label, FontRole role, ImGuiTabItemFlags flags)

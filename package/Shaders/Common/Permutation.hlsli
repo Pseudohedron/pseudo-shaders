@@ -78,14 +78,28 @@ namespace Permutation
 		static const uint IsSun = (1 << 4);
 		static const uint SuppressExternalEmittance = (1 << 5);
 		static const uint AdditiveLighting = (1 << 6);
-		static const uint IsEye = (1 << 7);
-		static const uint SourceAlphaBlend = (1 << 8);
-		static const uint NoSkyScattering = (1 << 9);
 		static const uint IsAurora = (1 << 10);
 		static const uint IsMoon = (1 << 11);
+		static const uint NoSkyScattering = (1 << 9);
 		static const uint IsSecunda = (1 << 14);
 		static const uint ProjectedTextureIsSRGB = (1 << 12);
 		static const uint GrassPBR = (1 << 13);
+		// Fork-only flags reserve the high end so upstream's next sequential flag never collides.
+		static const uint TreeBend = (1u << 28);
+		static const uint IsEye = (1u << 31);
+		static const uint IsCharacterRainSurface = (1u << 30);
+		static const uint IsHeldWeapon = (1u << 29);
+		static const uint GammaRenderTarget = (1u << 27);
+		static const uint CaptureReflectionRadiance = (1u << 26);
+		static const uint MenuItem = (1u << 20);
+		static const uint CarriedShadowLight = (1u << 19);
+#if defined(SNOW_COVER) && defined(PSHADER)
+		static const uint NoSnow = (1u << 25);
+		static const uint NoFoliageTint = (1u << 24);
+		static const uint SnowRooftop = (1u << 23);
+		static const uint SnowLODTree = (1u << 22);
+		static const uint SnowInactive = (1u << 21);
+#endif
 	}
 
 	namespace ExtraFeatureFlags
@@ -108,22 +122,50 @@ namespace Permutation
 		uint ExtraFeatureDescriptor;
 
 		float EffectRadius;
-		uint BaseTextureIsWorking;
-		uint RenderToUI;
-		float GrassCanopyHeight;  // Model-space height of the grass mesh being drawn
+		float WindIntensityOverride;
+		uint OverrideWindIntensity;
+		uint EnableGrassWindSpringBend;
+
+		float TreeWindUpperBendRange;
+		float TreeWindMaximumDisplacementPercent;
+		float TreeBendModelSensitivity;
+		float TreeLeafModelSensitivity;
+
+		float TreeTransientWindInfluence;
+		float TrunkWindBendSensitivity;
+		float TreeLeafBaseWindFlutterGain;
+		uint EnableAmbientGrassWind;
+
+		float MaterialEmissiveMultiplier;
+		float GrassWindFlutterStrength;
+		float GrassWindFlutterFrequency;
+		float GrassWindSensitivity;
+
+		float TreeWindBoundsBase;
+		float TreeWindBoundsHeight;
+		float TreeWindTrunkGustInfluence;
+		float TreeLeafGustInfluence;
+
+		float TreeTransientMaximumBendMultiplier;
+		float TreeLeafTransientWindInfluence;
+		float TreeLeafTransientFlutterMaximum;
+		float GrassWindCompressionToBend;
+
+		float4 TreeWindProbeBase;
+		float4 TreeWindProbeTop;
+		float GrassCanopyHeight;
+		float3 canopyPadding;
+
+		float4 PerDrawFeatureData[2];
 	};
 
-}
-
-// Scene encoding depends on the draw permutation, so it lives here.
-#include "Common/PreExposure.hlsli"
-
-namespace PreExposure
-{
-	// Reflection captures and menu models are lighting/UI data, not scene color.
-	float3 EncodeScene(float3 value)
+	bool IsReflectionRadianceCapture()
 	{
-		return !Permutation::RenderToUI && !(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection) ? Encode(value) : value;
+		const uint flags = ExtraFlags::InReflection | ExtraFlags::CaptureReflectionRadiance;
+		return (ExtraShaderDescriptor & flags) == flags;
 	}
+
 }
+
+#include "Common/PreExposure.hlsli"
 #endif  // __PERMUTATION_DEPENDENCY_HLSL__

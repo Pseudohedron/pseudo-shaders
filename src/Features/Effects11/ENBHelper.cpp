@@ -74,8 +74,8 @@ namespace ENBHelper
 		}
 
 		if (const auto* player = globals::game::player) {
-			// GetCurrentLocation() reads the parent cell without a null check and crashes before
-			// the player is placed in the world (e.g. at the main menu), so guard on the cell.
+			// GetCurrentLocation() derefs the parent cell with no null check and crashes
+			// before the player is placed in the world (e.g. main menu); guard on the cell.
 			if (const auto* parentCell = player->GetParentCell()) {
 				if (const auto* location = player->GetCurrentLocation()) {
 					cachedLocation.locationFormID = location->formID;
@@ -104,5 +104,9 @@ namespace ENBHelper
 			cachedLocation.worldSpaceFormID = 0;
 		}
 	}
+
+	const WeatherInfo& GetWeatherInfo() { return cachedWeather; }
+	const LocationInfo& GetLocationInfo() { return cachedLocation; }
+	const TimeInfo& GetTimeInfo() { return cachedTime; }
 
 }

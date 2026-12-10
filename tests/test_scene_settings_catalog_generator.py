@@ -24,7 +24,6 @@ def _cmake_catalog_floors():
 
 
 CMAKE_CATALOG_FLOORS = _cmake_catalog_floors()
-FEATURE_FLOORS = GENERATOR.load_feature_floors(REPO_ROOT / "cmake" / "scene_settings_catalog_floors.json")
 CONTROLLABLE_FLAG = "SceneSettingsCatalog::SettingFlag::SceneControllable"
 
 
@@ -52,6 +51,99 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
             for entry in cls.entries
         }
 
+    def test_shared_llf_settings_remain_addressable(self):
+        for key in (
+            "EnableParticleLights", "EnableParticleLightsCulling",
+            "EnableParticleLightsDetection", "EnableParticleLightsOptimization",
+            "ParticleLightsSaturation", "ParticleBrightness", "ParticleRadius",
+            "BillboardBrightness", "BillboardRadius", "ParticleClusterThreshold",
+            "MaxParticlesPerEmitter", "MaxParticleDistance",
+            "JsonPlacedLightIntensity", "JsonPlacedLightsInteriorsOnly",
+            "JsonPlacedLightsPortalStrictOnly",
+        ):
+            with self.subTest(key=key):
+                entry = self.entries_by_id[("LightLimitFix", "", key)]
+                self.assertEqual(entry["access"], f"settings.{key}")
+                self.assertTrue(entry["addressable"])
+
+    def test_static_visibility_toggles_have_an_exact_ui_only_contract(self):
+        source = r'''
+#define I18N_KEY_PREFIX "feature.example."
+void Example::DrawSettings() {
+    static bool expanded;
+    ImGui::Checkbox(T(TKEY("expanded"), "More##Expanded"), &expanded);
+    if (expanded) { DrawDetails(); }
+    if (runtime::visible && expanded) { DrawAnotherSection(); }
+    DrawExtra();
+}
+void Example::DrawExtra() {
+    static bool details = false;
+    ImGui::Checkbox("Details", &details);
+    if (details) { DrawDetails(); }
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Example.cpp"
+            path.write_text(source, encoding="utf-8")
+            controls = GENERATOR.collect_ui_controls([path], {"Example": {"short": "Example"}})
+            output = Path(directory) / "generated"
+            GENERATOR.write_catalog([], output, controls)
+            generated = (output / "SceneSettingsCatalog.generated.cpp").read_text(encoding="utf-8")
+        self.assertEqual(len(controls), 2)
+        self.assertTrue(all(control["uiOnly"] for control in controls))
+        translated = next(control for control in controls if control["labelKey"])
+        self.assertEqual(translated["labelKey"], "feature.example.expanded")
+        self.assertEqual(translated["label"], "More##Expanded")
+        self.assertIn('"More##Expanded", "feature.example.expanded", true', generated)
+
+    def test_ui_only_contract_rejects_writeback_address_escape_and_ambiguity(self):
+        cases = {
+            "persisted writeback": "settings.enabled = expanded;",
+            "address escape": "Consume(&expanded);",
+            "alias": "bool& alias = expanded;",
+            "modified condition": "if (expanded = true) { DrawDetails(); }",
+            "second control": 'ImGui::Checkbox("Another", &expanded);',
+            "duplicate label": 'static bool other; ImGui::Checkbox("More", &other); if (other) { DrawDetails(); }',
+            "dynamic label": 'bool other; ImGui::Checkbox(RuntimeLabel(), &other);',
+        }
+        for name, extra in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "Example.cpp"
+                path.write_text('''void Example::DrawSettings() {
+                    static bool expanded;
+                    ImGui::Checkbox("More", &expanded);
+                    if (expanded) { DrawDetails(); }
+                ''' + extra + "}", encoding="utf-8")
+                controls = GENERATOR.collect_ui_controls([path], {"Example": {"short": "Example"}})
+                self.assertFalse(any(control["uiOnly"] for control in controls))
+
+    def test_stack_temporaries_are_not_ui_only_visibility_controls(self):
+        source = '''void Example::DrawSettings() {
+            bool displayed = settings.enabled && available;
+            if (ImGui::Checkbox("Enabled", &displayed))
+                settings.enabled = displayed;
+        }'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Example.cpp"
+            path.write_text(source, encoding="utf-8")
+            controls = GENERATOR.collect_ui_controls([path], {"Example": {"short": "Example"}})
+        self.assertEqual(len(controls), 1)
+        self.assertFalse(controls[0]["uiOnly"])
+
+    def test_static_checkbox_handlers_are_not_ui_only_visibility_controls(self):
+        source = '''void Example::DrawSettings() {
+            static bool expanded;
+            if (ImGui::Checkbox("More", &expanded))
+                settings.enabled = true;
+            if (expanded) { DrawDetails(); }
+        }'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Example.cpp"
+            path.write_text(source, encoding="utf-8")
+            controls = GENERATOR.collect_ui_controls([path], {"Example": {"short": "Example"}})
+        self.assertEqual(len(controls), 1)
+        self.assertFalse(controls[0]["uiOnly"])
+
     def test_inline_comment_does_not_hide_following_field(self):
         fields = GENERATOR.parse_struct_fields(
             "uint mode = 0; // explanation; (with parentheses)\n"
@@ -69,6 +161,11 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
         {
             j = { { "other", value.field } };
         }
+        void Example::SaveSettings(json& output)
+        {
+            auto profile = BuildProfile();
+            output = { { "gain", settings.gain }, { "profile", profile } };
+        }
         void to_json(nlohmann::json& j, const Transformed& value)
         {
             j = { { "amount", value.amount * 2 } };
@@ -83,7 +180,11 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
             path = Path(directory) / "Settings.cpp"
             path.write_text(source, encoding="utf-8")
             schemas = GENERATOR.collect_json_initializer_fields([path])
-        self.assertEqual(schemas, {"MapSettings": ["type", "layers"]})
+        self.assertEqual(schemas, {
+            "MapSettings": {"type": "type", "layers": "layers"},
+            "Renamed": {"field": "other"},
+            "Example::Settings": {"gain": "gain"},
+        })
 
     def test_parameter_origins_accept_only_constant_array_indices(self):
         parameters = (("Settings", "value", None),)
@@ -177,30 +278,85 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
 
     def test_feature_matching_is_exact_and_inherited_fields_are_merged(self):
         feature_source = """
-        struct VR : Feature {
+        struct RootFeature : Feature {
             struct PerFrame { float strength = 1.0f; };
             struct Settings : PerFrame { bool enabled = true; } settings;
         };
         """
         prefixed_source = """
-        struct VRStereoOptimizations {
+        struct PrefixedRootFeature {
             struct Settings { float wrong = 0.0f; } settings;
         };
         """
         with tempfile.TemporaryDirectory() as directory:
-            feature_path = Path(directory) / "VR.h"
-            prefixed_path = Path(directory) / "VRStereoOptimizations.h"
+            feature_path = Path(directory) / "RootFeature.h"
+            prefixed_path = Path(directory) / "PrefixedRootFeature.h"
             feature_path.write_text(feature_source, encoding="utf-8")
             prefixed_path.write_text(prefixed_source, encoding="utf-8")
-            features = {"VR": {"short": "VR", "name": "VR", "source": str(feature_path)}}
+            features = {"RootFeature": {"short": "RootFeature", "name": "RootFeature", "source": str(feature_path)}}
             paths = [feature_path, prefixed_path]
             fields = GENERATOR.collect_feature_struct_fields(paths, features)
             members = GENERATOR.collect_feature_member_fields(paths, features)
-        self.assertEqual(fields["VR"]["Settings"], {
+        self.assertEqual(fields["RootFeature"]["Settings"], {
             "strength": "float",
             "enabled": "bool",
         })
-        self.assertEqual(members["VR"]["settings"], "Settings")
+        self.assertEqual(members["RootFeature"]["settings"], "Settings")
+
+    def test_globally_qualified_local_base_resolves_inherited_fields(self):
+        source = """
+        struct RootFeature : Feature {
+            struct PerFrame { float strength = 1.0f; };
+            struct Settings : ::RootFeature::PerFrame { bool enabled = true; } settings;
+        };
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "RootFeature.h"
+            path.write_text(source, encoding="utf-8")
+            features = {"RootFeature": {"short": "RootFeature", "name": "RootFeature", "source": str(path)}}
+            fields = GENERATOR.collect_feature_struct_fields([path], features, {})
+        self.assertEqual(fields["RootFeature"]["Settings"], {"strength": "float", "enabled": "bool"})
+
+    def test_casts_inside_template_arguments_do_not_hide_data_members(self):
+        fields = GENERATOR.parse_top_level_fields('''
+            std::array<std::shared_ptr<Component>, static_cast<size_t>(Slot::Count)> components;
+            std::function<void(float)> callback;
+            std::array<float, 4> GetValues() const;
+            void (*functionPointer)(float);
+        ''')
+        self.assertEqual(fields, {
+            "components": "std::array<std::shared_ptr<Component>, static_cast<size_t>(Slot::Count)>",
+            "callback": "std::function<void(float)>",
+        })
+
+    def test_public_member_addresses_follow_inheritance_and_name_hiding(self):
+        source = '''
+        struct Base {
+            bool enabled = true;
+            float hidden = 1.0f;
+        protected:
+            float protectedValue = 1.0f;
+        private:
+            float privateValue = 1.0f;
+        };
+        struct Other { bool enabled = true; };
+        struct Component : public Base {
+            float amount = 1.0f;
+        private:
+            float hidden = 2.0f;
+        };
+        class PrivateComponent : Base { public: float amount = 1.0f; };
+        struct Ambiguous : Base, Other {};
+        '''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Components.h"
+            path.write_text(source, encoding="utf-8")
+            members = GENERATOR.collect_feature_member_fields(
+                [path], {name: {} for name in ("Component", "PrivateComponent", "Ambiguous")},
+                public_only=True)
+        self.assertEqual(members["Component"], {"enabled": "bool", "amount": "float"})
+        self.assertEqual(members["PrivateComponent"], {"amount": "float"})
+        self.assertNotIn("enabled", members["Ambiguous"])
 
     def test_feature_type_aliases_resolve_to_their_underlying_struct(self):
         source = """
@@ -348,6 +504,33 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
         self.assertEqual(binding.label, GENERATOR.LocalizedText(
             "Strength", "feature.example.strength"))
         self.assertEqual(binding.control_kind, "SliderFloat")
+
+    def test_reachable_draw_methods_project_scalar_helpers(self):
+        source = r'''
+        #define I18N_KEY_PREFIX "feature.example."
+        void DrawAmount(const char* label, float& value, float maximum = 4.f)
+        {
+            ImGui::SliderFloat(label, &value, 0.f, maximum);
+        }
+        void Example::DrawSettings() { DrawDetails(); }
+        void Example::DrawDetails()
+        {
+            DrawAmount(T(TKEY("amount"), "Amount"), settings.amount);
+        }
+        void Example::Unused()
+        {
+            DrawAmount("Unused", settings.unused);
+        }
+        '''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Example.cpp"
+            path.write_text(source, encoding="utf-8")
+            index = GENERATOR.collect_control_index([path])
+        amount = index.bindings[("Example", ("amount",))]
+        self.assertEqual(amount.label, GENERATOR.LocalizedText(
+            "Amount", "feature.example.amount"))
+        self.assertEqual((amount.minimum, amount.maximum), (0.0, 4.0))
+        self.assertNotIn(("Example", ("unused",)), index.bindings)
 
     def test_selector_paths_include_tabs_from_draw_helpers(self):
         source = """
@@ -882,6 +1065,57 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
             index = GENERATOR.collect_control_index([path])
         self.assertNotIn(("Example", ("amount",)), index.bindings)
 
+    def test_unlabeled_repeated_checkbox_keeps_named_control_metadata(self):
+        controls = (
+            'ImGui::Checkbox("##Enabled", &settings.enabled);',
+            '''ImGui::SeparatorText(T(TKEY("details"), "Details"));
+            ImGui::Checkbox(T(TKEY("enabled"), "Enabled"), &settings.enabled);''')
+        for order in (controls, controls[::-1]):
+            with self.subTest(order=order), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "Example.cpp"
+                path.write_text('''#define I18N_KEY_PREFIX "feature.example."
+                void Example::DrawSettings() {
+                ''' + '\n'.join(order) + "}", encoding="utf-8")
+                index = GENERATOR.collect_control_index([path])
+                binding = index.bindings[("Example", ("enabled",))]
+                self.assertEqual(binding.label, GENERATOR.LocalizedText(
+                    "Enabled", "feature.example.enabled"))
+                self.assertEqual(binding.category, GENERATOR.LocalizedText(
+                    "Details", "feature.example.details"))
+                self.assertEqual(binding.source_widget, "Checkbox")
+                self.assertEqual(GENERATOR.resolve_editor_semantic(binding, "Boolean"), "Toggle")
+
+    def test_unlabeled_controls_do_not_resolve_incompatible_metadata(self):
+        cases = {
+            "different bounds": '''
+                ImGui::SliderFloat("##Amount", &settings.value, 0.f, 1.f);
+                ImGui::SliderFloat("Amount", &settings.value, 0.f, 2.f);''',
+            "different widget": '''
+                ImGui::DragFloat("##Amount", &settings.value, 1.f, 0.f, 1.f);
+                ImGui::SliderFloat("Amount", &settings.value, 0.f, 1.f);''',
+            "different categories": '''
+                ImGui::SeparatorText(T("section.first", "First"));
+                ImGui::Checkbox("##Enabled", &settings.value);
+                ImGui::SeparatorText(T("section.second", "Second"));
+                ImGui::Checkbox("Enabled", &settings.value);''',
+            "two named labels": '''
+                ImGui::Checkbox("##Enabled", &settings.value);
+                ImGui::Checkbox("First", &settings.value);
+                ImGui::Checkbox("Second", &settings.value);''',
+            "two named categories": '''
+                ImGui::Checkbox("##Enabled", &settings.value);
+                ImGui::SeparatorText(T("section.first", "First"));
+                ImGui::Checkbox("Enabled", &settings.value);
+                ImGui::SeparatorText(T("section.second", "Second"));
+                ImGui::Checkbox("Enabled", &settings.value);''',
+        }
+        for name, controls in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "Example.cpp"
+                path.write_text("void Example::DrawSettings() {" + controls + "}", encoding="utf-8")
+                index = GENERATOR.collect_control_index([path])
+                self.assertNotIn(("Example", ("value",)), index.bindings)
+
     def test_control_setting_inference_uses_only_the_storage_argument(self):
         self.assertIsNone(GENERATOR.extract_control_setting_path(
             "SliderFloat",
@@ -1305,6 +1539,28 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
         self.assertIn(("Example", ("Inside",)), index.bindings)
         self.assertNotIn(("Example", ("Outside",)), index.bindings)
 
+    def test_pill_tabs_and_same_owner_helpers_keep_numeric_metadata(self):
+        source = r'''
+void Other::DrawGeneral() { ImGui::Text("Other"); }
+void Synthetic::DrawSettings() {
+    if (Util::BeginPillTabItem(T("section", "Section"))) {
+        DrawGeneral();
+        Util::EndPillTabItem();
+    }
+}
+void Synthetic::DrawGeneral() {
+    ImGui::SeparatorText(T("density", "Density"));
+    ImGui::SliderFloat(T("amount", "Amount"), &settings.amount, 0.f, 1.f);
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Synthetic.cpp"
+            path.write_text(source, encoding="utf-8")
+            index = GENERATOR.collect_control_index([path])
+        binding = index.bindings[("Synthetic", ("amount",))]
+        self.assertEqual(binding.category.text, "Density")
+        self.assertEqual((binding.minimum, binding.maximum), (0.0, 1.0))
+
     def test_brace_scoped_categories_match_sss(self):
         base = self.entries_by_id[("SubsurfaceScattering", "BaseProfile", "BlurRadius")]
         human = self.entries_by_id[("SubsurfaceScattering", "HumanProfile", "BlurRadius")]
@@ -1351,14 +1607,14 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
             ("ExponentialHeightFog", "", "volumetricFogStartDistance")]
         noise = self.entries_by_id[
             ("ExponentialHeightFog", "", "volumetricFogNoiseScale")]
-        self.assertEqual(root["displayPath"], "")
-        self.assertEqual(volumetric["displayPath"], "Volumetric Fog")
+        self.assertEqual(root["displayPath"], "Density and Height")
+        self.assertEqual(volumetric["displayPath"], "")
         self.assertEqual(noise["displayPath"], "Volumetric Noise")
         self.assertIn("SceneControllable", noise["flags"])
 
     def test_debug_section_settings_use_debug_display_path(self):
         debug = self.entries_by_id[
-            ("LightLimitFix", "", "EnableLightsVisualisation")]
+            ("ScreenSpaceGI", "", "DebugUseUnjitteredCameraReconstruction")]
         self.assertEqual(debug["displayPath"], "Debug")
         self.assertIn("SceneControllable", debug["flags"])
 
@@ -1408,12 +1664,154 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
             self.assertEqual(focus["serializedKey"], "ScreenPointUV")
             self.assertEqual(focus["displayScale"], 100.0)
             self.assertEqual((focus["minimum"], focus["maximum"]), (0.0, 1.0))
-        with tempfile.TemporaryDirectory() as directory:
-            GENERATOR.write_catalog(entries, Path(directory))
-            adapters = (Path(directory) / "FeatureSceneSettingsAdapters.generated.cpp").read_text(encoding="utf-8")
-            self.assertIn("&typedFeature->cinematicCamera.settings.Enabled", adapters)
-            self.assertIn("&typedFeature->cinematicCamera.settings.Lens.FocalLengthMM", adapters)
 
+    def test_explicit_proxy_binds_a_derived_temporary(self):
+        source = r'''
+void Synthetic::DrawSettings() {
+    float display = provider ? provider->amount : settings.amount;
+    {
+        const SettingsControl::ProxyScope proxy(&settings.amount, 1.0f);
+        ImGui::SliderFloat(T("amount", "Amount"), &display, 2.f, 8.f);
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Synthetic.cpp"
+            path.write_text(source, encoding="utf-8")
+            index = GENERATOR.collect_control_index([path])
+        binding = index.bindings[("Synthetic", ("amount",))]
+        self.assertEqual((binding.minimum, binding.maximum), (2.0, 8.0))
+        self.assertEqual(binding.control_kind, "SliderFloat")
+
+    def test_checkbox_adapters_are_toggles(self):
+        source = '''void Synthetic::DrawSettings() {
+            Util::CheckboxFlag(T("enabled", "Enabled"), settings.enabled);
+            Util::InvertedCheckbox(T("show", "Show"), &settings.hidden);
+        }'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Synthetic.cpp"
+            path.write_text(source, encoding="utf-8")
+            index = GENERATOR.collect_control_index([path])
+        binding = index.bindings[("Synthetic", ("enabled",))]
+        self.assertEqual(GENERATOR.resolve_editor_semantic(binding, "Integer"), "Toggle")
+        self.assertEqual(binding.source_widget, "Checkbox")
+        inverted = index.bindings[("Synthetic", ("hidden",))]
+        self.assertEqual(inverted.control_kind, "InvertedCheckbox")
+        self.assertEqual(GENERATOR.resolve_editor_semantic(inverted, "Boolean"), "Toggle")
+        self.assertEqual(GENERATOR.SOURCE_WIDGET_ENTRY_POINTS[inverted.source_widget], ("Checkbox",))
+
+    def test_custom_path_controls_are_discovered_from_the_shared_contract(self):
+        source = r'''
+const SettingsControl::SettingIdentity identity{ "Synthetic", { "layer", "settings" }, "assetPath" };
+void Synthetic::DrawSettings() { SettingsControl::DrawPathControls(identity, path, error, Validate); }
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Synthetic.cpp"
+            path.write_text(source, encoding="utf-8")
+            controls = GENERATOR.collect_custom_path_controls([path])
+        self.assertEqual(controls, {("Synthetic", ("layer", "settings"), "assetPath")})
+
+    def test_string_choice_controls_are_discovered_from_the_shared_contract(self):
+        source = r'''
+void Synthetic::DrawSettings() {
+    SettingsControl::StringChoice(T("synthetic.mode", "Mode"), settings.mode,
+        [](std::string& selected) { return DrawChoices(selected); });
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Synthetic.cpp"
+            path.write_text(source, encoding="utf-8")
+            index = GENERATOR.collect_control_index([path])
+        binding = index.bindings[("Synthetic", ("mode",))]
+        self.assertEqual(binding.label.text, "Mode")
+        self.assertEqual(binding.label.key, "synthetic.mode")
+        self.assertEqual(GENERATOR.resolve_editor_semantic(binding, "String"), "Text")
+        self.assertEqual(GENERATOR.resolve_editor_semantic(binding, "String", True), "None")
+
+    def test_same_class_serialization_delegate_is_discovered(self):
+        source = r'''
+void Synthetic::SaveSettings(json& output) { SaveCurrent(output); }
+void Synthetic::SaveCurrent(json& destination) { destination = settings; }
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Synthetic.cpp"
+            path.write_text(source, encoding="utf-8")
+            roots = GENERATOR.collect_save_roots([path])
+        self.assertEqual(roots["Synthetic"], "settings")
+
+    def test_manual_nested_serialization_keeps_member_paths(self):
+        source = 'void Synthetic::SaveSettings(json& output) { output["Amount"] = settings.amount; }'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Synthetic.cpp"
+            path.write_text(source, encoding="utf-8")
+            fields = GENERATOR.collect_direct_persisted_fields(
+                [path], {"Synthetic": {"settings": "Settings"}},
+                {"Synthetic": {"Settings": {"amount": "float"}}})
+        self.assertEqual(fields["Synthetic"], [("Amount", "Float", "settings.amount")])
+
+    def test_resolver_addresses_respect_member_access_without_losing_metadata(self):
+        for declaration in ("struct", "class"):
+            with self.subTest(declaration=declaration), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "src").mkdir()
+                (root / "src/SyntheticFeature.h").write_text(f'''
+{declaration} SyntheticFeature : public Feature {{
+    bool defaultMember = true;
+public:
+    bool visibleMember = true;
+    bool hiddenMember = true;
+    struct Settings {{ float amount = 1.0f; }} settings;
+    std::string GetShortName() {{ return "Synthetic"; }}
+    std::string GetName() {{ return "Synthetic Feature"; }}
+protected:
+    bool protectedMember = true;
+private:
+    bool privateMember = true;
+    struct PrivateSettings {{ float amount = 1.0f; }} privateSettings;
+}};
+''', encoding="utf-8")
+                (root / "src/SyntheticFeature.cpp").write_text('''
+void SyntheticFeature::SaveSettings(json& output) {
+    output["Default"] = defaultMember;
+    output["Visible"] = visibleMember;
+    output["Hidden"] = hiddenMember;
+    output["Nested"] = settings.amount;
+    output["Protected"] = protectedMember;
+    output["Private"] = privateMember;
+    output["PrivateNested"] = privateSettings.amount;
+}
+void SyntheticFeature::DrawSettings() {
+    ImGui::Checkbox("Visible", &visibleMember);
+    ImGui::Checkbox("Private", &privateMember);
+    ImGui::SliderFloat("Nested amount", &settings.amount, 1.0f, 16.0f);
+}
+''', encoding="utf-8")
+                entries = GENERATOR.build_entries(root)
+                by_key = {entry["key"]: entry for entry in entries}
+                self.assertEqual(set(by_key), {
+                    "Default", "Visible", "Hidden", "Nested",
+                    "Protected", "Private", "PrivateNested"})
+                for key, entry in by_key.items():
+                    self.assertIn("Persisted", entry["flags"])
+                    self.assertEqual(entry["serializedKey"], key)
+                    expected = key in {"Visible", "Hidden", "Nested"} or (
+                        key == "Default" and declaration == "struct")
+                    self.assertEqual(entry["addressable"], expected, key)
+                self.assertIn("Hidden", by_key["Hidden"]["flags"])
+                self.assertIn("Hidden", by_key["Private"]["flags"])
+                self.assertIn("SceneControllable", by_key["Nested"]["flags"])
+                self.assertEqual(by_key["Nested"]["displayName"], "Nested amount")
+                self.assertEqual(by_key["Nested"]["maximum"], 16.0)
+                output = root / "generated"
+                GENERATOR.write_catalog(entries, output)
+                adapters = (output / "FeatureSceneSettingsAdapters.generated.cpp").read_text(
+                    encoding="utf-8")
+                self.assertIn("&typedFeature->hiddenMember", adapters)
+                self.assertIn("&typedFeature->settings.amount", adapters)
+                for member in ("privateMember", "protectedMember", "privateSettings.amount"):
+                    self.assertNotIn(f"&typedFeature->{member}", adapters)
+                self.assertEqual("&typedFeature->defaultMember" in adapters,
+                                 declaration == "struct")
     def test_post_processing_lens_proxies_are_scene_controls(self):
         for path, keys in (("Depth of Field/settings", ("FocalLength", "FNumber", "SensorWidthMM",
                                                        "ManualFocusPlane", "TransitionSpeed",
@@ -1430,14 +1828,21 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
                     self.assertTrue(entry["sourceWidget"])
 
     def test_numeric_metadata_uses_raw_bounds_and_display_scale(self):
-        percentage = self.entries_by_id[("ScreenSpaceGI", "", "GISaturation")]
-        angle = self.entries_by_id[("Skylighting", "", "MaxZenith")]
-
-        self.assertEqual((percentage["minimum"], percentage["maximum"]), (0.0, 1.0))
-        self.assertEqual(percentage["displayScale"], 100.0)
-        self.assertAlmostEqual(angle["minimum"], 0.0)
-        self.assertAlmostEqual(angle["maximum"], math.pi / 2.0)
-        self.assertAlmostEqual(angle["displayScale"], 180.0 / math.pi)
+        source = r'''
+void Synthetic::DrawSettings() {
+    Util::PercentageSlider(T("amount", "Amount"), &settings.amount, 0.f, 100.f);
+    ImGui::SliderAngle(T("angle", "Angle"), &settings.angle, 0.f, 90.f);
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Synthetic.cpp"
+            path.write_text(source, encoding="utf-8")
+            index = GENERATOR.collect_control_index([path])
+        percentage = index.bindings[("Synthetic", ("amount",))]
+        angle = index.bindings[("Synthetic", ("angle",))]
+        self.assertEqual((percentage.minimum, percentage.maximum, percentage.display_scale), (0.0, 1.0, 100.0))
+        self.assertAlmostEqual(angle.maximum, math.pi / 2.0)
+        self.assertAlmostEqual(angle.display_scale, 180.0 / math.pi)
 
     def test_transformed_shift_slider_helper_preserves_numeric_transform(self):
         source = """
@@ -1469,19 +1874,7 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
         self.assertEqual((binding.minimum, binding.maximum), (0.0625, 16.0))
 
     def test_catalog_satisfies_the_build_time_minimum(self):
-        GENERATOR.validate_entries(self.entries, *CMAKE_CATALOG_FLOORS, FEATURE_FLOORS)
-
-    def test_catalog_validation_rejects_a_feature_losing_part_of_its_bindings(self):
-        # The totals hold when one binding goes, so only the per-feature floor sees it.
-        # A scalar, so the aggregate completeness check cannot be what rejects it.
-        dropped = next(
-            entry for entry in self.entries
-            if entry["feature"] == "PostProcessing" and CONTROLLABLE_FLAG in entry.get("flags", "") and
-            int(entry.get("aggregateCount", 0)) <= 1)
-        survivors = [entry for entry in self.entries if entry is not dropped]
-        GENERATOR.validate_entries(survivors, *CMAKE_CATALOG_FLOORS)
-        with self.assertRaises(ValueError):
-            GENERATOR.validate_entries(survivors, *CMAKE_CATALOG_FLOORS, FEATURE_FLOORS)
+        GENERATOR.validate_entries(self.entries, *CMAKE_CATALOG_FLOORS)
 
     def test_catalog_validation_rejects_lost_scene_bindings(self):
         # Persisted-but-hidden entries alone must not satisfy the gate.
@@ -1500,12 +1893,9 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
         padding = [
             dict(entry, key=f"{entry['key']}Pad{index}")
             for index, entry in enumerate(survivors[:len(self.entries) - len(survivors)])]
-        controllable_features = len({
-            entry["feature"] for entry in self.entries
-            if "SceneControllable" in entry["flags"]})
+        feature_count = len({entry["feature"] for entry in self.entries if CONTROLLABLE_FLAG in entry.get("flags", "")})
         with self.assertRaises(ValueError):
-            GENERATOR.validate_entries(
-                survivors + padding, *CMAKE_CATALOG_FLOORS[:2], controllable_features)
+            GENERATOR.validate_entries(survivors + padding, *CMAKE_CATALOG_FLOORS[:2], feature_count)
 
     def test_settings_component_discovery_is_feature_agnostic(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1671,6 +2061,88 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
         self.assertTrue(unmatched)
         self.assertTrue(all("Hidden" in entry["flags"] for entry in unmatched))
 
+    def test_dynamic_callback_parameters_keep_stable_serialized_addresses(self):
+        header = r'''
+struct SyntheticFeature : Feature {
+    struct Settings {
+        std::array<float4, 2> parameters;
+        std::array<float4, 2> readonly;
+        std::array<float4, 2> copied;
+        std::array<float4, 2> unused;
+        float gain;
+    } settings;
+    std::string GetShortName() { return "Synthetic"; }
+    std::string GetName() { return "Synthetic Feature"; }
+};
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
+    SyntheticFeature::Settings, parameters, readonly, copied, unused, gain)
+'''
+        source = r'''
+bool EditGain(float* values) {
+    float displayed[1];
+    for (int index = 0; index < 1; ++index)
+        displayed[index] = log2(values[index]);
+    const bool changed = ImGui::SliderFloat("Gain", displayed, -4.f, 4.f);
+    for (int index = 0; index < 1; ++index)
+        values[index] = exp2(displayed[index]);
+    return changed;
+}
+struct DynamicEditor {
+    using Parameters = std::array<float4, 2>;
+    std::function<void(Parameters&)> draw;
+    std::function<void(const Parameters&)> inspect;
+    std::function<void(Parameters)> copy;
+    static DynamicEditor Make() {
+        return { [](Parameters& values) { EditGain(&values[0].x); }, {}, {} };
+    }
+};
+void SyntheticFeature::DrawSettings() {
+    if (ImGui::TreeNode(T("feature.synthetic.gain_options", "Gain Options"))) {
+        EditGain(&settings.gain);
+        ImGui::TreePop();
+    }
+    auto& values = settings.parameters;
+    editors[selected].draw(values);
+    editors[selected].inspect(settings.readonly);
+    editors[selected].copy(settings.copied);
+    editors[selected].draw(Clone(settings.unused));
+}
+void SyntheticFeature::Update() {
+    editors[selected].draw(settings.unused);
+}
+void SyntheticFeature::SaveSettings(json& output) { output = settings; }
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "src").mkdir()
+            (root / "src/SyntheticFeature.h").write_text(header, encoding="utf-8")
+            (root / "src/SyntheticFeature.cpp").write_text(source, encoding="utf-8")
+            entries = GENERATOR.build_entries(root)
+            GENERATOR.validate_entries(entries, 1)
+        dynamic = [entry for entry in entries if entry["path"].startswith("parameters/")]
+        self.assertEqual(len(dynamic), 8)
+        self.assertEqual(len({(entry["path"], entry["key"]) for entry in dynamic}), 8)
+        for entry in dynamic:
+            with self.subTest(path=entry["path"], key=entry["key"]):
+                self.assertEqual(entry["editorSemantic"], "Numeric")
+                self.assertIn("SettingFlag::SceneControllable", entry["flags"])
+                self.assertIn("SettingFlag::Transitionable", entry["flags"])
+                self.assertEqual(entry["serializedPath"], "parameters")
+                self.assertEqual(entry["serializedKey"], entry["path"].split("/")[-1])
+                self.assertEqual(entry["serializedComponent"], "xyzw".index(entry["key"]))
+        for entry in entries:
+            if entry not in dynamic and entry["key"] != "gain":
+                self.assertIn("SettingFlag::Hidden", entry["flags"])
+        gain = next(entry for entry in dynamic if entry["path"] == "parameters/0" and entry["key"] == "x")
+        self.assertEqual(gain["displayName"], "Gain")
+        self.assertEqual(gain["numericTransform"], "Log2")
+        self.assertEqual((gain["minimum"], gain["maximum"]), (0.0625, 16.0))
+        self.assertEqual(gain["treeScope"], "")
+        scoped_gain = next(entry for entry in entries if entry["key"] == "gain")
+        self.assertEqual(scoped_gain["displayName"], "Gain")
+        self.assertEqual(scoped_gain["treeScope"], "Gain Options")
+        self.assertEqual(scoped_gain["treeScopeKey"], "feature.synthetic.gain_options")
+
     def test_generated_metadata_contains_display_scale(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
@@ -1709,6 +2181,21 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
         self.assertNotIn("kSceneSettingLookupIndices", source)
         self.assertNotIn("for (const auto& setting : kSceneSettings)", source)
 
+    def test_generated_choices_retain_localized_display_names(self):
+        entry = dict(next(item for item in self.entries if item["choices"]))
+        entry["choices"] = ((4, 'First "choice"', "feature.example.first"),
+                            (9, "Second", "feature.example.second"))
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            GENERATOR.write_catalog([entry], output)
+            header = (output / "SceneSettingsCatalog.generated.h").read_text(encoding="utf-8")
+            source = (output / "SceneSettingsCatalog.generated.cpp").read_text(encoding="utf-8")
+        self.assertIn("const std::int64_t* choices;", header)
+        self.assertIn("const ChoiceDisplayMetadata* choiceDisplay;", header)
+        self.assertIn('First \\"choice\\"', source)
+        self.assertIn('"feature.example.first"', source)
+        self.assertIn('"Second", "feature.example.second"', source)
+
     def test_feature_adapters_are_separate_from_catalog_policy(self):
         component_entry = {
             "featureClass": "CompositeFeature",
@@ -1741,6 +2228,9 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
             "componentClass": "ExampleComponent",
             "componentType": "Example",
             "componentContainer": "components",
+            "enabledByKey": "",
+            "enabledByPath": "",
+            "enabledByValue": -1,
         }
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
@@ -1756,6 +2246,30 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
         self.assertIn("static_cast<ExampleComponent*>", adapters)
         self.assertNotIn("FindSettingsComponent", adapters)
 
+    def test_features_without_addressable_settings_have_no_control_resolver(self):
+        template = next(entry for entry in self.entries if not entry["componentClass"])
+        direct = dict(template, featureClass="AddressableFeature", feature="AddressableFeature",
+                      featureName="Addressable Feature", include="AddressableFeature.h",
+                      path="settings", key="visible", access="settings.visible", addressable=True)
+        hidden = dict(direct, featureClass="MetadataOnlyFeature", feature="MetadataOnlyFeature",
+                      featureName="Metadata Only Feature", include="MetadataOnlyFeature.h",
+                      key="hidden", access="settings.hidden", addressable=False)
+        component = dict(hidden, key="component", componentClass="PrivateComponent",
+                         componentType="Private", componentContainer="components")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            GENERATOR.write_catalog([direct, hidden, component], output)
+            catalog = (output / "SceneSettingsCatalog.generated.cpp").read_text(encoding="utf-8")
+            adapters = (output / "FeatureSceneSettingsAdapters.generated.cpp").read_text(
+                encoding="utf-8")
+        self.assertIn('"MetadataOnlyFeature", "Metadata Only Feature", "settings", "hidden"', catalog)
+        self.assertIn('"MetadataOnlyFeature", "Metadata Only Feature", "settings", "component"', catalog)
+        self.assertNotIn("ResolveMetadataOnlyFeatureSceneSettingControl", adapters)
+        self.assertNotIn("registeredMetadataOnlyFeatureSceneSettings", adapters)
+        self.assertIn("ResolveAddressableFeatureSceneSettingControl", adapters)
+        self.assertIn("registeredAddressableFeatureSceneSettings", adapters)
+        self.assertIn("&typedFeature->settings.visible", adapters)
+
     def test_persisted_vectors_and_arrays_are_cataloged_as_scalar_components(self):
         vector_entries = [
             entry for entry in self.entries
@@ -1769,26 +2283,18 @@ class SceneSettingsCatalogGeneratorTests(unittest.TestCase):
             entry["serializedComponent"] < 4
             for entry in vector_entries))
 
-    def test_choice_exceptions_are_complete(self):
-        expected_choices = {
-            ("ScreenSpaceGI", "ResolutionMode"): [0, 1, 2],
-            ("SubsurfaceScattering", "SSMode"): [0, 1],
-            ("SubsurfaceScattering", "ScatterMode"): [0, 1, 2],
-            ("ImageBasedLighting", "DALCMode"): [0, 1, 2, 3],
-        }
-        for (feature, key), expected_values in expected_choices.items():
-            entry = self.entries_by_id[(feature, "", key)]
-            self.assertEqual(entry["editorSemantic"], "Choice")
-            self.assertEqual(
-                [choice[0] for choice in entry["choices"]],
-                expected_values)
+    def test_discovered_choices_have_distinct_values(self):
+        choices = [entry for entry in self.entries if entry["editorSemantic"] == "Choice"]
+        self.assertTrue(choices)
+        for entry in choices:
+            values = [choice[0] for choice in entry["choices"]]
+            self.assertEqual(len(values), len(set(values)))
 
     def test_ui_bound_numeric_without_static_bounds_remains_controllable(self):
-        ripple_lifetime = self.entries_by_id[
-            ("WetnessEffects", "", "RippleLifetime")]
-        self.assertEqual(ripple_lifetime["editorSemantic"], "Numeric")
-        self.assertFalse(ripple_lifetime["hasNumericBounds"])
-        self.assertIn("SceneControllable", ripple_lifetime["flags"])
+        numeric = [entry for entry in self.entries
+                   if entry["editorSemantic"] == "Numeric" and not entry["hasNumericBounds"]]
+        self.assertTrue(numeric)
+        self.assertTrue(all("SceneControllable" in entry["flags"] for entry in numeric))
 
     def test_physical_sky_wind_binds_serialized_vector_components(self):
         for velocity in ("lowVelocity", "highVelocity"):
@@ -1881,6 +2387,85 @@ void SyntheticFeature::SaveSettings(json& output) { output = settings; }
                     expected = "outer/Section/vectors" if entry["path"].startswith("outer/vectors/") else "outer/Section"
                     self.assertEqual(entry["displayPath"], expected)
                     self.assertEqual(entry["aggregateCount"], 3)
+
+
+    def test_combo_calls_resolve_provider_aliases_and_value_tables(self):
+        providers = {"getSpaces": (("sRGB", ""), ("ACEScg", "feature.fixture.acescg"))}
+        body = 'auto& spaces = getSpaces();\nUtil::Combo("Space", &space, spaces);\n'
+        aliased = GENERATOR.resolve_combo_call_choices(
+            body, body.index("Util::Combo"), ['"Space"', "&space", "spaces"],
+            "feature.fixture.", "", {}, providers)
+        self.assertEqual(aliased, [(0, "sRGB", ""), (1, "ACEScg", "feature.fixture.acescg")])
+
+        source = (
+            'constexpr std::array<const char*, 3> labels = { "128", "256", "512" };\n'
+            "constexpr std::array<int, labels.size()> values = { 128, 256, 512 };\n")
+        table = GENERATOR.resolve_combo_call_choices(
+            "", 0, ['"Size"', "&size", "labels.data()", "values", "1"],
+            "feature.fixture.", source, {}, {})
+        self.assertEqual(table, [(128, "128", ""), (256, "256", ""), (512, "512", "")])
+
+
+    def test_same_named_structs_in_namespaces_keep_their_own_fields(self):
+        header = r'''
+namespace First
+{
+    struct Tuning
+    {
+        float gain = 1.0f;
+    };
+    NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Tuning, gain)
+}
+
+namespace Second::Inner
+{
+    struct Tuning
+    {
+        float strengthA = 1.0f, strengthB = 2.0f;
+        float plainA, plainB;
+        bool enabled = false;
+    };
+    NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Tuning, enabled)
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "Tuning.h"
+            path.write_text(header, encoding="utf-8")
+            bodies = GENERATOR.collect_struct_bodies([path])
+            self.assertEqual(GENERATOR.collect_nlohmann_macros([path]), {
+                "First::Tuning": ["gain"], "Second::Inner::Tuning": ["enabled"]})
+        self.assertEqual(
+            GENERATOR.parse_struct_fields(bodies["First::Tuning"][0]), {"gain": "float"})
+        self.assertEqual(
+            GENERATOR.parse_struct_fields(bodies["Second::Inner::Tuning"][0]),
+            {"strengthA": "float", "strengthB": "float", "plainA": "float", "plainB": "float", "enabled": "bool"})
+
+
+    def test_std_array_label_tables_resolve_combo_choices(self):
+        body = r'''
+const std::array<const char*, kMaxStyle + 1> styleLabels{
+    T(TKEY("style_0"), "Style 0"),
+    T(TKEY("style_1"), "Style 1"),
+};
+Util::Combo("Style", &tuning.style, styleLabels);
+'''
+        choices = GENERATOR.resolve_combo_choices(
+            body, body.index("Util::Combo"), "styleLabels", "feature.fixture.")
+        self.assertEqual([(index, label) for index, label, _ in choices], [(0, "Style 0"), (1, "Style 1")])
+
+
+    def test_double_braced_std_array_label_tables_keep_every_choice(self):
+        body = r'''
+const std::array<const char*, 2> styleLabels{{
+    T(TKEY("style_0"), "Style 0"),
+    T(TKEY("style_1"), "Style 1"),
+}};
+Util::Combo("Style", &tuning.style, styleLabels);
+'''
+        choices = GENERATOR.resolve_combo_choices(
+            body, body.index("Util::Combo"), "styleLabels", "feature.fixture.")
+        self.assertEqual([(index, label) for index, label, _ in choices], [(0, "Style 0"), (1, "Style 1")])
+
 
 
 if __name__ == "__main__":

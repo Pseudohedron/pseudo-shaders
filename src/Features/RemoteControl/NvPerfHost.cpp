@@ -31,9 +31,9 @@ namespace NvPerf::Host
 		globals::state->frameAnnotations = enabled;
 	}
 
-	std::filesystem::path LogDirectory()
+	std::filesystem::path CsvPath()
 	{
-		return Util::PathHelpers::GetLogPath().parent_path();
+		return Util::PathHelpers::GetLogPath().parent_path() / std::format("{}-NvPerf.csv", Plugin::LOG_NAME);
 	}
 
 	std::filesystem::path DataDirectory()

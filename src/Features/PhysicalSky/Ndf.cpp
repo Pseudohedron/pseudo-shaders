@@ -1,6 +1,7 @@
 #include "Features/PhysicalSky.h"
 
 #include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
+#include "GpuPass.h"
 #include "I18n/I18n.h"
 #include "State.h"
 #include "Util.h"
@@ -163,6 +164,7 @@ void NdfManager::SetupResources()
 	};
 	sampler = nullptr;
 	DX::ThrowIfFailed(globals::d3d::device->CreateSamplerState(&desc, sampler.put()));
+	Util::SetResourceName(sampler.get(), "PhysicalSky::CloudNdfSampler");
 }
 
 void NdfManager::CompileShaders(Util::AsyncShaderSet& a_shaders)
@@ -172,8 +174,8 @@ void NdfManager::CompileShaders(Util::AsyncShaderSet& a_shaders)
 	noiseInputs.fill(nullptr);
 	for (auto& resource : noiseInputResources)
 		resource = nullptr;
-	a_shaders.Add(generatorProgram, L"Data\\Shaders\\PhysicalSky\\NdfGenerate.cs.hlsl");
-	a_shaders.Add(noiseProgram, L"Data\\Shaders\\PhysicalSky\\NdfNoise.cs.hlsl");
+#define SKY_NDF a_shaders
+#include "ShaderPrograms.def"
 }
 
 const char* NdfManager::GetSettingsTypeName(const NdfSettings& settings)
@@ -249,7 +251,7 @@ static void DrawNdfLayer(const char* label, NdfNoiseLayer& layer, NdfPower power
 		layer.exponent = defaults->exponent;
 	}
 	if (!SceneWidgetInterceptor::IsArmed()) {
-		const char* slotNames[] = { "0", "1", "2", "3", T(TKEY("ndf_noise_slot_zero"), "Zero") };
+		const char* slotNames[] = { "0", "1", "2", "3", T(TKEY("ndf_noise_slot_none"), "Zero") };
 		int slot = static_cast<int>(std::min(layer.noise, 4u));
 		if (ImGui::Combo(T(TKEY("ndf_noise_slot"), "Noise slot"), &slot, slotNames, IM_ARRAYSIZE(slotNames)))
 			layer.noise = static_cast<uint32_t>(slot);
@@ -307,9 +309,7 @@ static void DrawNdfParameters(NdfGenerationParameters& parameters)
 	ImGui::SliderFloat2(T(TKEY("ndf_base_height_rg"), "Base height RG"), &parameters.baseHeight.x, 0.f, 1.f);
 	Util::HoverTip(T(TKEY("ndf_base_height_rg_tooltip"), "Normalized cloud bottom and top before height variation, as fractions of NDF Height Span above NDF Base Altitude."));
 	if (!SceneWidgetInterceptor::IsArmed()) {
-		bool fromCoverage = parameters.heightFromCoverage != 0u;
-		if (ImGui::Checkbox(T(TKEY("ndf_height_from_coverage"), "Height variation from coverage"), &fromCoverage))
-			parameters.heightFromCoverage = fromCoverage ? 1u : 0u;
+		Util::CheckboxFlag(T(TKEY("ndf_height_from_coverage"), "Height variation from coverage"), parameters.heightFromCoverage);
 		Util::HoverTip(T(TKEY("ndf_height_from_coverage_tooltip"), "Drives bottom height variation from the final coverage instead of its own noise, so base height follows cloud density rather than an independent pattern."));
 	}
 	DrawNdfLayer(T(TKEY("ndf_bottom_height_variation"), "Bottom height variation"), parameters.heightVariation, NdfPower::BeforeRemap);
@@ -494,8 +494,9 @@ bool NdfManager::UpdateNdf(const NdfSettings& settings, TextureManager& textures
 		data.contrast = FiniteClamp(data.contrast, 0.1f, 8.f, 1.f);
 		data.bias = FiniteClamp(data.bias, -1.f, 1.f, 0.f);
 		data.responseExponent = FiniteClamp(data.responseExponent, 0.1f, 8.f, 1.f);
-		data.padding = {};
+		data.padding = float2{};
 		if (!noiseValid[i] || std::memcmp(&generatedNoise[i], &data, sizeof(data)) != 0) {
+			CS_GPU_PASS("PhysicalSky::CloudNdfNoise");
 			noiseCb->Update(data);
 			auto* cb = noiseCb->CB();
 			auto* uav = noiseTextures[i]->uav.get();
@@ -562,7 +563,7 @@ bool NdfManager::UpdateNdf(const NdfSettings& settings, TextureManager& textures
 		layer->offset.x = FiniteClamp(layer->offset.x, -10000.f, 10000.f, 0.f);
 		layer->offset.y = FiniteClamp(layer->offset.y, -10000.f, 10000.f, 0.f);
 		layer->padding0 = 0.f;
-		layer->padding1 = {};
+		layer->padding1 = float2{};
 		SanitizeRange(layer->range);
 	}
 	SanitizeRange(data.bottomTypeRange);
@@ -578,7 +579,7 @@ bool NdfManager::UpdateNdf(const NdfSettings& settings, TextureManager& textures
 	data.windOffset.x = FiniteClamp(data.windOffset.x, -1e7f, 1e7f, 0.f);
 	data.windOffset.y = FiniteClamp(data.windOffset.y, -1e7f, 1e7f, 0.f);
 	data.hasLocalMask = sources[6] ? 1u : 0u;
-	data.padding = {};
+	data.padding = float3{};
 	auto previousData = generatedData;
 	previousData.preview = data.preview;
 	const bool changed = !generatedValid || sources != generatedSources || textureRevision != textures.revision || std::memcmp(&previousData, &data, sizeof(data)) != 0;
@@ -595,9 +596,10 @@ bool NdfManager::UpdateNdf(const NdfSettings& settings, TextureManager& textures
 	context->CSSetShaderResources(0, static_cast<uint32_t>(sources.size()), sources.data());
 	context->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
 	context->CSSetShader(generatorProgram.get(), nullptr, 0);
-	globals::profiler->BeginPass("PhysicalSky::CloudNdf");
-	context->Dispatch((width + 7u) >> 3, (height + 7u) >> 3, 1);
-	globals::profiler->EndPass();
+	{
+		CS_GPU_PASS("PhysicalSky::CloudNdf");
+		context->Dispatch((width + 7u) >> 3, (height + 7u) >> 3, 1);
+	}
 	ID3D11ShaderResourceView* nullSrvs[7] = {};
 	ID3D11UnorderedAccessView* nullUavs[3] = {};
 	context->CSSetShaderResources(0, 7, nullSrvs);
@@ -738,7 +740,8 @@ void MidCloudMapManager::CompileShaders(Util::AsyncShaderSet& a_shaders)
 {
 	valid = false;
 	output = nullptr;
-	a_shaders.Add(shader, L"Data\\Shaders\\PhysicalSky\\MidCloudGenerate.cs.hlsl");
+#define SKY_MID_CLOUD a_shaders
+#include "ShaderPrograms.def"
 }
 
 bool MidCloudMapManager::Update(const MidCloudSettings& settings, TextureManager& textures, const NdfManager& ndf)
@@ -762,6 +765,7 @@ bool MidCloudMapManager::Update(const MidCloudSettings& settings, TextureManager
 	const auto nextKey = nlohmann::json{ settings.weather, settings.heightPower, settings.bands.displacement }.dump();
 	if (valid && key == nextKey && textureRevision == textures.revision && noiseRevision == ndf.GetWeatherNoiseRevision())
 		return false;
+	CS_GPU_PASS("PhysicalSky::MidCloudWeatherMap");
 	auto* context = globals::d3d::context;
 	winrt::com_ptr<ID3D11SamplerState> previousSampler;
 	context->CSGetSamplers(0, 1, previousSampler.put());
@@ -841,6 +845,7 @@ void CirrusMapManager::SetupResources()
 	};
 	sampler = nullptr;
 	DX::ThrowIfFailed(globals::d3d::device->CreateSamplerState(&desc, sampler.put()));
+	Util::SetResourceName(sampler.get(), "PhysicalSky::CirrusWeatherSampler");
 }
 
 void CirrusMapManager::CompileShaders(Util::AsyncShaderSet& a_shaders)
@@ -849,7 +854,8 @@ void CirrusMapManager::CompileShaders(Util::AsyncShaderSet& a_shaders)
 	outputs = {};
 	for (auto& resource : outputResources)
 		resource = nullptr;
-	a_shaders.Add(weatherProgram, L"Data\\Shaders\\PhysicalSky\\CirrusGenerate.cs.hlsl", {}, "generateWeather");
+#define SKY_CIRRUS a_shaders
+#include "ShaderPrograms.def"
 }
 
 bool CirrusMapManager::ShadersReady(const CirrusSettings&) const
@@ -902,6 +908,7 @@ bool CirrusMapManager::Update(const CirrusSettings& settings, TextureManager& te
 		generatedValid = false;
 		return hadOutputs;
 	}
+	CS_GPU_PASS("PhysicalSky::CirrusWeatherMap");
 	auto* context = globals::d3d::context;
 	auto* cb = generationCb->CB();
 	auto* samp = sampler.get();
@@ -985,7 +992,7 @@ static bool DrawWeatherNoise(const char* label, CirrusNoiseLayer& layer, bool no
 	NdfLayerTips::Frequency();
 	changed |= ImGui::DragFloat2(T(TKEY("ndf_offset"), "Offset"), &layer.offset.x, 0.005f);
 	NdfLayerTips::Offset();
-	const char* slots[] = { "0", "1", "2", "3", T(TKEY("ndf_noise_slot_zero"), "Zero") };
+	const char* slots[] = { "0", "1", "2", "3", T(TKEY("ndf_noise_slot_none"), "Zero") };
 	int slot = static_cast<int>(std::min(layer.noise, 4u));
 	if (ImGui::Combo(T(TKEY("ndf_noise_slot"), "Noise slot"), &slot, slots, IM_ARRAYSIZE(slots))) {
 		layer.noise = static_cast<uint32_t>(slot);

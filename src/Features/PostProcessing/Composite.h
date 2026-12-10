@@ -34,6 +34,7 @@ struct Composite : public PostProcessFeature
 		float HasPhysicalFlare;
 		float HasPhysicalLens;
 	};
+	static_assert(sizeof(CompositeCB) == 48);
 	std::unique_ptr<ConstantBuffer> compositeCB = nullptr;
 	std::unique_ptr<ConstantBuffer> emptyWaveCB;
 
@@ -64,6 +65,15 @@ struct Composite : public PostProcessFeature
 		ID3D11Buffer* constants = nullptr;
 	};
 
+	struct DirectTarget
+	{
+		ID3D11Texture2D* texture = nullptr;
+		ID3D11ShaderResourceView* srv = nullptr;
+		ID3D11RenderTargetView* view = nullptr;
+	};
+	/** Game targets a fused output may be drawn into, saving one writeback copy; the first that is not the input wins. */
+	using DirectTargets = std::array<DirectTarget, 2>;
+
 	static constexpr uint ShaderIndex(uint flags, Output output) { return static_cast<uint>(output) * FLAG_COUNT + flags; }
 	static constexpr uint kShaderCount = static_cast<uint>(Output::Count) * FLAG_COUNT;
 	// Base variants are prewarmed. Fused variants compile on demand for the active effects.
@@ -82,5 +92,5 @@ struct Composite : public PostProcessFeature
 
 	virtual void Draw(TextureInfo&) override;
 	/// @brief Applies a requested output transform in the composite draw when the fused variant is ready.
-	Output Draw(TextureInfo&, ColorGrading* grading, ConversionTarget conversion);
+	Output Draw(TextureInfo&, ColorGrading* grading, ConversionTarget conversion, const DirectTargets& direct);
 };

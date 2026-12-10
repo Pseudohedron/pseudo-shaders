@@ -15,28 +15,29 @@
 #include "CSEditor/EditorWindow.h"
 #include "CSEditor/FormEditSources.h"
 #include "CSEditor/WeatherPickerWindow.h"
+#include "CSEditor/WeatherUtils.h"
 #include "Features/PerformanceOverlay.h"
+#include "Menu/CursorLoader.h"
 #include "Menu/FeatureListRenderer.h"
 #include "Menu/ThemeManager.h"
+#include "Utils/DevBenchUx.h"
 #include "imgui_internal.h"
+#include <array>
 #include <cstring>
-#include <filesystem>
 #include <format>
 #include <nlohmann/json.hpp>
-
-namespace
-{
-	constexpr const char* kJsonExtension = ".json";
-}
-
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
-	CSEditor::WeatherDetailsWindowSettings,
-	Enabled)
 
 void CSEditor::PostPostLoad()
 {
 	// Before the game loop starts, so no call site can be executing while it is rewritten.
 	EditorWindow::InstallWeatherLockHooks();
+}
+
+void CSEditor::RegisterUxActions()
+{
+	FEATURE_RENDER_QUERY("cursorState",
+		"Read the UI cursor presentation mode, verified native visibility, pointer coordinates, loading-screen fallback and visibility-counter ownership. No args; no settings are changed. Check alongside inspect profiler frameGeneration when comparing menu and loading transitions.",
+		([](const Feature*, const json&) -> json { return Util::CursorLoader::GetDiagnostics(); }));
 }
 
 void CSEditor::DataLoaded()
@@ -47,47 +48,7 @@ void CSEditor::DataLoaded()
 
 bool CSEditor::HasWidgetJsonFiles()
 {
-	if (s_checkedWidgetJsonFiles)
-		return s_hasWidgetJsonFiles;
-
-	const auto communityShaderPath = Util::PathHelpers::GetCommunityShaderPath();
-	for (const auto folderName : Widget::kSaveFolderNames) {
-		const auto widgetSettingsPath = communityShaderPath / std::filesystem::path(folderName);
-		std::error_code ec;
-		const bool isDirectory = std::filesystem::is_directory(widgetSettingsPath, ec);
-		if (ec) {
-			// A missing folder is the normal case (the user simply has no saved
-			// widgets for this category), so don't treat it as a warning.
-			if (ec != std::errc::no_such_file_or_directory)
-				logger::warn("[CSEditor] Failed to inspect widget settings path '{}': {}", widgetSettingsPath.string(), ec.message());
-			continue;
-		}
-		if (!isDirectory)
-			continue;
-
-		for (std::filesystem::directory_iterator it(widgetSettingsPath, ec), end; !ec && it != end; it.increment(ec)) {
-			std::error_code entryEc;
-			const bool isRegularFile = it->is_regular_file(entryEc);
-			if (entryEc) {
-				logger::warn("[CSEditor] Failed to inspect widget settings file '{}': {}", it->path().string(), entryEc.message());
-				continue;
-			}
-			if (isRegularFile && _stricmp(it->path().extension().string().c_str(), kJsonExtension) == 0) {
-				logger::info("[CSEditor] Detected widget settings in '{}'", widgetSettingsPath.string());
-				s_hasWidgetJsonFiles = true;
-				s_checkedWidgetJsonFiles = true;
-				return true;
-			}
-		}
-		if (ec) {
-			logger::warn("[CSEditor] Failed to scan widget settings path '{}': {}", widgetSettingsPath.string(), ec.message());
-			continue;
-		}
-	}
-
-	s_hasWidgetJsonFiles = FormEditSources::HasPackFormEdits();
-	s_checkedWidgetJsonFiles = true;
-	return s_hasWidgetJsonFiles;
+	return FormEditSources::HasEffectiveFormEdits();
 }
 
 bool CSEditor::ShouldPreloadEditorResources()
@@ -97,16 +58,12 @@ bool CSEditor::ShouldPreloadEditorResources()
 
 void CSEditor::ReloadFormEdits()
 {
-	const auto changedKeys = FormEditSources::Refresh();
-	// Lets the next Prepass build the widgets when the new pack is the first source of form edits.
-	s_checkedWidgetJsonFiles = false;
-	if (s_resourcesInitialized)
-		EditorWindow::GetSingleton()->ReloadFormEdits(changedKeys);
+	FormEditSources::ReloadActivePack();
 }
 
 void CSEditor::EnsureWeatherListLoaded()
 {
-	if (!s_dataAvailable)
+	if (!globals::state || !globals::state->startupMenuInitializationComplete.load(std::memory_order_acquire))
 		return;
 
 	LoadAllWeathers();
@@ -118,10 +75,9 @@ void CSEditor::EnsureDataLoaded()
 		return;
 
 	if (!s_resourcesInitialized) {
-		EditorWindow::GetSingleton()->SetupResources();
-		s_resourcesInitialized = true;
+		s_resourcesInitialized = EditorWindow::GetSingleton()->SetupResources();
 	}
-	LoadAllWeathers();
+	EnsureWeatherListLoaded();
 }
 
 void CSEditor::OpenEditorWindow()
@@ -194,11 +150,35 @@ void LerpDirectional(RE::BGSDirectionalAmbientLightingColors::Directional& oldCo
 void CSEditor::DrawSettings()
 {
 	EnsureWeatherListLoaded();
+	DrawLauncherButton();
+}
 
-	ImGui::BeginDisabled(!EditorWindow::CanBeOpen());
-	if (Util::Button(T(TKEY("open_editor"), "Open CS Editor"), { -1, 0 }))
+void CSEditor::DrawLauncherButton()
+{
+	const bool canOpen = loaded && EditorWindow::CanBeOpen();
+	ImGui::BeginDisabled(!canOpen);
+	ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.5f, 0.5f));
+	if (Util::Button(T(TKEY("open_editor"), "Open OS Editor"), { -1, 0 }))
 		OpenEditorWindow();
+	ImGui::PopStyleVar();
 	ImGui::EndDisabled();
+
+	if (!canOpen) {
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			if (!loaded) {
+				ImGui::Text("%s", T(TKEY("open_editor_not_loaded_tooltip"), "OS Editor is not loaded."));
+			} else if (globals::state->isLoadingMenuOpen) {
+				ImGui::Text("%s", T(TKEY("open_editor_loading_tooltip"), "OS Editor cannot be opened during a loading screen."));
+			} else {
+				ImGui::Text("%s", T(TKEY("open_editor_enter_world_tooltip"), "Enter the game world to open OS Editor."));
+			}
+		}
+	}
+}
+
+void CSEditor::GameReset()
+{
+	WeatherUtils::ResetWeatherHistory();
 }
 
 void CSEditor::Prepass()
@@ -207,6 +187,7 @@ void CSEditor::Prepass()
 		EnsureDataLoaded();
 	}
 
+	WeatherUtils::ObserveWeather(globals::game::sky);
 	EditorWindow::MaintainWeatherLock();
 }
 
@@ -256,13 +237,13 @@ void CSEditor::LerpWeather(RE::TESWeather* oldWeather, RE::TESWeather* newWeathe
 
 	//// Weather colors
 	for (size_t i = 0; i < RE::TESWeather::ColorTypes::kTotal; i++) {
-		for (size_t j = 0; j < RE::TESWeather::ColorTime::kTotal; j++) {
+		for (size_t j = 0; j < RE::TESWeather::ColorTimes::kTotal; j++) {
 			LerpColor(oldWeather->colorData[i][j], newWeather->colorData[i][j], currentWeatherPct);
 		}
 	}
 
 	//// DALC
-	for (size_t i = 0; i < RE::TESWeather::ColorTime::kTotal; i++) {
+	for (size_t i = 0; i < RE::TESWeather::ColorTimes::kTotal; i++) {
 		auto& newDALC = newWeather->directionalAmbientLightingColors[i];
 		auto& oldDALC = oldWeather->directionalAmbientLightingColors[i];
 
@@ -273,7 +254,7 @@ void CSEditor::LerpWeather(RE::TESWeather* oldWeather, RE::TESWeather* newWeathe
 
 	//// Clouds
 	for (size_t i = 0; i < RE::TESWeather::kTotalLayers; i++) {
-		for (size_t j = 0; j < RE::TESWeather::ColorTime::kTotal; j++) {
+		for (size_t j = 0; j < RE::TESWeather::ColorTimes::kTotal; j++) {
 			LerpColor(oldWeather->cloudColorData[i][j], newWeather->cloudColorData[i][j], currentWeatherPct);
 			newWeather->cloudAlpha[i][j] = std::lerp(oldWeather->cloudAlpha[i][j], newWeather->cloudAlpha[i][j], currentWeatherPct);
 		}
@@ -293,43 +274,6 @@ void CSEditor::DrawTimeControls()
 // ================================================================================
 // Weather Picker functionality (integrated from WeatherPicker feature)
 // ================================================================================
-
-void CSEditor::RenderWeatherDetailsWindow(bool* open, bool showSectionHeaders)
-{
-	if (!open || !*open)
-		return;
-
-	auto player = RE::PlayerCharacter::GetSingleton();
-	if (!player || !player->parentCell)
-		return;
-
-	// Start in the bottom-left corner so it doesn't open over the Performance Overlay (top-left).
-	// The window has no size until it has been drawn once, so keep anchoring until it reports
-	// one, then leave it where the user drags it.
-	const float scale = Util::GetUIScale();
-	static bool positioned = false;
-	if (!positioned) {
-		const float pad = ThemeManager::Constants::OVERLAY_WINDOW_POSITION * scale;
-		ImGui::SetNextWindowPos(ImVec2(pad, ImGui::GetIO().DisplaySize.y - pad), ImGuiCond_Always, ImVec2(0.0f, 1.0f));
-		if (ImGuiWindow* window = ImGui::FindWindowByName("Weather Details##Popup"); window && window->WasActive && window->Size.y > 0.0f)
-			positioned = true;
-	}
-
-	ImGui::SetNextWindowSize(ImVec2(600 * scale, 800 * scale), ImGuiCond_FirstUseEver);
-	if (Util::BeginWithRoundedClose("Weather Details##Popup", open, ImGuiWindowFlags_None)) {
-		// Enable interactive elements when a menu is open
-		auto shouldEnableInteractiveElements = []() -> bool {
-			return (Menu::GetSingleton()->ShouldSwallowInput() ||
-					(globals::game::ui && globals::game::ui->IsMenuOpen(RE::CursorMenu::MENU_NAME)));
-		};
-
-		RenderCoreWeatherDetails(shouldEnableInteractiveElements(), showSectionHeaders);
-
-		// Render weather analysis from features with collapsible headers
-		RenderFeatureWeatherAnalysis();
-	}
-	ImGui::End();
-}
 
 void CSEditor::DrawWeatherDebugWindow(bool* open)
 {
@@ -363,35 +307,7 @@ void CSEditor::DrawWeatherDebugWindow(bool* open)
 
 ImVec4 CSEditor::GetWeatherTypeColor(RE::TESWeather* weather)
 {
-	if (!weather) {
-		return Menu::GetSingleton()->GetTheme().StatusPalette.InfoColor;
-	}
-
-	const auto& theme = Menu::GetSingleton()->GetTheme();
-
-	// Priority order for weather classification colors (highest priority first)
-	static const std::vector<RE::TESWeather::WeatherDataFlag> priorityOrder = {
-		RE::TESWeather::WeatherDataFlag::kRainy,
-		RE::TESWeather::WeatherDataFlag::kSnow,
-		RE::TESWeather::WeatherDataFlag::kPermAurora,
-		RE::TESWeather::WeatherDataFlag::kAuroraFollowsSun,
-		RE::TESWeather::WeatherDataFlag::kCloudy,
-		RE::TESWeather::WeatherDataFlag::kPleasant
-	};
-
-	// Check flags in priority order
-	for (const auto& flag : priorityOrder) {
-		if (weather->data.flags.any(flag)) {
-			return GetWeatherFlagColor(flag);
-		}
-	}
-
-	// Check for unclassified/unflagged weather
-	if (weather->data.flags.underlying() == 0) {
-		return Menu::GetSingleton()->GetTheme().StatusPalette.Warning;
-	}
-
-	return theme.StatusPalette.InfoColor;  // Default blue
+	return WeatherUtils::GetWeatherTypeColor(weather);
 }
 
 // --- Helper: Display basic weather info (name, flags, percentage) ---
@@ -403,7 +319,6 @@ void CSEditor::DisplayWeatherBasicInfo(RE::TESWeather* weather, float weatherPct
 	}
 	std::string weatherText = Util::FormatWeather(weather);
 	ImGui::Bullet();
-	ImGui::SameLine();
 	bool showTooltip = CSEditor::RenderMultiColorWeatherName(weather, weatherText);
 	if (showTooltip) {
 		ImGui::BeginTooltip();
@@ -585,6 +500,7 @@ void CSEditor::DisplayWeatherInfo(RE::TESWeather* weather, float weatherPct, boo
 
 void CSEditor::SyncWeatherFilter()
 {
+	EnsureWeatherListLoaded();
 	if (s_lastWeatherFlagFilter != s_weatherFlagFilter) {
 		UpdateFilteredWeathers();
 		s_selectedWeatherIdx = -1;
@@ -600,14 +516,7 @@ void CSEditor::SelectWeather(RE::Sky* sky, int filteredIdx)
 	s_selectedWeatherIdx = filteredIdx;
 	auto selectedWeather = s_filteredWeathers[filteredIdx];
 
-	if (s_accelerateWeatherChange)
-		Util::ForceWeather(sky, selectedWeather, false);
-	else
-		sky->SetWeather(selectedWeather, true, false);
-
-	auto editorWindow = EditorWindow::GetSingleton();
-	if (editorWindow->IsWeatherLocked())
-		editorWindow->LockWeather(selectedWeather);
+	Util::EnvironmentControls::ChangeWeather(selectedWeather, s_accelerateWeatherChange);
 
 	logger::info("[CSEditor] Changed weather to: {}", Util::FormatWeather(selectedWeather));
 }
@@ -619,11 +528,7 @@ void CSEditor::ResetWeatherToDefault(RE::Sky* sky)
 
 	// A held lock redirects every engine SetWeather/ForceWeather back to the locked weather,
 	// which would swallow the reset.
-	auto editorWindow = EditorWindow::GetSingleton();
-	if (editorWindow->IsWeatherLocked())
-		editorWindow->UnlockWeather();
-
-	sky->ResetWeather();
+	Util::EnvironmentControls::ResetWeather();
 	s_selectedWeatherIdx = FindWeatherIndex(sky->defaultWeather);
 	logger::info("[CSEditor] Reset weather to default");
 }
@@ -632,9 +537,6 @@ void CSEditor::DrawWeatherTransitionBar(RE::Sky* sky, float width, bool verboseO
 {
 	if (!sky)
 		return;
-
-	if (sky->lastWeather)
-		s_cachedLastWeather = sky->lastWeather;
 
 	auto* lastWeather = sky->lastWeather;
 	const float lerpFactor = sky->currentWeatherPct;
@@ -670,9 +572,9 @@ void CSEditor::DrawWeatherTransitionBar(RE::Sky* sky, float width, bool verboseO
 	}
 }
 
-void CSEditor::DrawWeatherFilterChips()
+namespace
 {
-	struct Chip
+	struct WeatherFilterChip
 	{
 		const char* label;
 		uint32_t bit;
@@ -680,26 +582,39 @@ void CSEditor::DrawWeatherFilterChips()
 		const char* tooltip;
 	};
 
-	const auto& theme = Menu::GetSingleton()->GetTheme();
-	const Chip chips[] = {
-		{ T(TKEY("pleasant"), "Pleasant"), static_cast<uint32_t>(RE::TESWeather::WeatherDataFlag::kPleasant), GetWeatherFlagColor(RE::TESWeather::WeatherDataFlag::kPleasant), nullptr },
-		{ T(TKEY("cloudy"), "Cloudy"), static_cast<uint32_t>(RE::TESWeather::WeatherDataFlag::kCloudy), GetWeatherFlagColor(RE::TESWeather::WeatherDataFlag::kCloudy), nullptr },
-		{ T(TKEY("rainy"), "Rainy"), static_cast<uint32_t>(RE::TESWeather::WeatherDataFlag::kRainy), GetWeatherFlagColor(RE::TESWeather::WeatherDataFlag::kRainy), nullptr },
-		{ T(TKEY("snow"), "Snow"), static_cast<uint32_t>(RE::TESWeather::WeatherDataFlag::kSnow), GetWeatherFlagColor(RE::TESWeather::WeatherDataFlag::kSnow), nullptr },
-		{ T(TKEY("aurora"), "Aurora"), static_cast<uint32_t>(RE::TESWeather::WeatherDataFlag::kPermAurora), GetWeatherFlagColor(RE::TESWeather::WeatherDataFlag::kPermAurora), nullptr },
-		{ T(TKEY("aurora_sun"), "Aurora Sun"), static_cast<uint32_t>(RE::TESWeather::WeatherDataFlag::kAuroraFollowsSun), GetWeatherFlagColor(RE::TESWeather::WeatherDataFlag::kAuroraFollowsSun), nullptr },
-		{ T(TKEY("none_filter"), "None"), UNCLASSIFIED_FLAG, theme.StatusPalette.Warning, T(TKEY("none_filter_tooltip_0"), "Shows weathers that are not classified under any specific category.") },
-	};
+	std::array<WeatherFilterChip, 7> GetWeatherFilterChips(uint32_t unclassifiedFlag)
+	{
+		const auto& theme = Menu::GetSingleton()->GetTheme();
+		return { {
+			{ T(TKEY("pleasant"), "Pleasant"), static_cast<uint32_t>(RE::TESWeather::WeatherDataFlag::kPleasant), CSEditor::GetWeatherFlagColor(RE::TESWeather::WeatherDataFlag::kPleasant), nullptr },
+			{ T(TKEY("cloudy"), "Cloudy"), static_cast<uint32_t>(RE::TESWeather::WeatherDataFlag::kCloudy), CSEditor::GetWeatherFlagColor(RE::TESWeather::WeatherDataFlag::kCloudy), nullptr },
+			{ T(TKEY("rainy"), "Rainy"), static_cast<uint32_t>(RE::TESWeather::WeatherDataFlag::kRainy), CSEditor::GetWeatherFlagColor(RE::TESWeather::WeatherDataFlag::kRainy), nullptr },
+			{ T(TKEY("snow"), "Snow"), static_cast<uint32_t>(RE::TESWeather::WeatherDataFlag::kSnow), CSEditor::GetWeatherFlagColor(RE::TESWeather::WeatherDataFlag::kSnow), nullptr },
+			{ T(TKEY("aurora"), "Aurora"), static_cast<uint32_t>(RE::TESWeather::WeatherDataFlag::kPermAurora), CSEditor::GetWeatherFlagColor(RE::TESWeather::WeatherDataFlag::kPermAurora), nullptr },
+			{ T(TKEY("aurora_sun"), "Aurora Sun"), static_cast<uint32_t>(RE::TESWeather::WeatherDataFlag::kAuroraFollowsSun), CSEditor::GetWeatherFlagColor(RE::TESWeather::WeatherDataFlag::kAuroraFollowsSun), nullptr },
+			{ T(TKEY("none_filter"), "None"), unclassifiedFlag, theme.StatusPalette.Warning, T(TKEY("none_filter_tooltip_0"), "Shows weathers that are not classified under any specific category.") },
+		} };
+	}
+}
 
+float CSEditor::GetWeatherFilterWidth()
+{
+	const auto& style = ImGui::GetStyle();
+	const float scale = Util::GetUIScale();
+	float labelWidth = ImGui::CalcTextSize(T(TKEY("accelerate"), "Accelerate")).x;
+	for (const auto& chip : GetWeatherFilterChips(UNCLASSIFIED_FLAG))
+		labelWidth = std::max(labelWidth, ImGui::CalcTextSize(chip.label).x);
+	return (labelWidth + style.FramePadding.x * 2.0f + ThemeManager::Constants::CSE_PICKER_CHIP_PAD * scale) * 2.0f +
+	       ThemeManager::Constants::CSE_PICKER_CHIP_GAP * scale;
+}
+
+void CSEditor::DrawWeatherFilterChips()
+{
+	const auto chips = GetWeatherFilterChips(UNCLASSIFIED_FLAG);
 	const float scale = Util::GetUIScale();
 	const ImGuiStyle& style = ImGui::GetStyle();
 	const char* accelerateLabel = T(TKEY("accelerate"), "Accelerate");
-
-	// Uniform cell size from the widest label so the grid lines up.
-	float cellW = ImGui::CalcTextSize(accelerateLabel).x;
-	for (const auto& chip : chips)
-		cellW = std::max(cellW, ImGui::CalcTextSize(chip.label).x);
-	cellW += style.FramePadding.x * 2.0f + 6.0f * scale;
+	const float cellW = (GetWeatherFilterWidth() - ThemeManager::Constants::CSE_PICKER_CHIP_GAP * scale) * 0.5f;
 	const float cellH = ImGui::GetFrameHeight();
 
 	// One toggle: dim tint = off, bright tint + solid border = on.
@@ -715,7 +630,7 @@ void CSEditor::DrawWeatherFilterChips()
 
 		auto* dl = ImGui::GetWindowDrawList();
 		dl->AddRectFilled(min, max, ImGui::GetColorU32(ImVec4(color.x, color.y, color.z, bgAlpha)), style.FrameRounding);
-		dl->AddRect(min, max, ImGui::GetColorU32(ImVec4(color.x, color.y, color.z, borderAlpha)), style.FrameRounding);
+		dl->AddRect(min, max, ImGui::GetColorU32(ImVec4(color.x, color.y, color.z, borderAlpha)), style.FrameRounding, 0, ThemeManager::Constants::CONTROL_OUTLINE_WIDTH * scale);
 
 		const ImVec2 textSize = ImGui::CalcTextSize(label);
 		dl->AddText(ImVec2(min.x + (cellW - textSize.x) * 0.5f, min.y + (cellH - textSize.y) * 0.5f),
@@ -728,7 +643,7 @@ void CSEditor::DrawWeatherFilterChips()
 		return clicked;
 	};
 
-	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f * scale, 3.0f * scale));
+	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ThemeManager::Constants::CSE_PICKER_CHIP_GAP * scale, ThemeManager::Constants::CSE_PICKER_CHIP_GAP * scale));
 	ImGui::PushID("WeatherFilterChips");
 
 	int cell = 0;
@@ -745,9 +660,16 @@ void CSEditor::DrawWeatherFilterChips()
 	}
 
 	nextCell();
-	if (drawChip(accelerateLabel, theme.StatusPalette.Disable, s_accelerateWeatherChange,
-			T(TKEY("accelerate_weather_change_tooltip"), "When enabled, weather changes instantly")))
-		s_accelerateWeatherChange = !s_accelerateWeatherChange;
+	{
+		const auto& buttonColor = style.Colors[s_accelerateWeatherChange ? ImGuiCol_ButtonActive : ImGuiCol_Button];
+		const Util::StyledButtonWrapper buttonStyle(buttonColor, style.Colors[ImGuiCol_ButtonHovered], style.Colors[ImGuiCol_ButtonActive]);
+		ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, std::max(style.FrameBorderSize, ThemeManager::Constants::CONTROL_OUTLINE_WIDTH * scale));
+		ImGui::PushStyleVar(ImGuiStyleVar_Alpha, style.Alpha * (s_accelerateWeatherChange ? 1.0f : style.DisabledAlpha));
+		const SKSE::stl::scope_exit restoreStyle([] { ImGui::PopStyleVar(2); });
+		if (Util::Button(accelerateLabel, ImVec2(cellW, cellH)))
+			s_accelerateWeatherChange = !s_accelerateWeatherChange;
+	}
+	Util::AddTooltip(T(TKEY("accelerate_weather_change_tooltip"), "When enabled, weather changes instantly"));
 
 	ImGui::PopID();
 	ImGui::PopStyleVar();
@@ -762,13 +684,8 @@ void CSEditor::RenderWeatherInformationDisplay(RE::Sky* sky, bool showInteractiv
 		Util::DrawSectionHeader(T(TKEY("weather_information"), "Weather Information"), false, true);
 	}
 
-	// Update cache: store current lastWeather if it exists, otherwise keep the cached one
-	if (sky->lastWeather) {
-		s_cachedLastWeather = sky->lastWeather;
-	}
-
 	// Use cached last weather for display if sky->lastWeather is null
-	RE::TESWeather* displayLastWeather = sky->lastWeather ? sky->lastWeather : s_cachedLastWeather;
+	RE::TESWeather* displayLastWeather = WeatherUtils::GetLastWeather(sky);
 
 	ImGui::TextUnformatted(T(TKEY("current_weather_column"), "Current Weather"));
 	DisplayWeatherInfo(sky->currentWeather, sky->currentWeatherPct, showInteractiveElements);
@@ -789,7 +706,7 @@ void CSEditor::RenderCoreWeatherDetails(bool showInteractiveElements, bool showS
 	if (auto sky = globals::game::sky) {
 		if (sky->mode.get() == RE::Sky::Mode::kFull) {
 			if (showInteractiveElements) {
-				// Same picker as the editor's Weather Picker window (combo, filter chips, reset, transition).
+				// Use the same controls as the weather overlay.
 				WeatherPickerWindow::GetSingleton()->DrawContents();
 			}
 			RenderWeatherInformationDisplay(sky, showInteractiveElements, showSectionHeaders);
@@ -832,8 +749,8 @@ void CSEditor::UpdateFilteredWeathers()
 	for (auto weather : s_allWeathers) {
 		bool shouldInclude = false;
 
-		// Check if all filters are selected (0x7F = all 7 bits)
-		if (s_weatherFlagFilter == ALL_WEATHER_FLAGS) {
+		// No selections leave the list unfiltered.
+		if (s_weatherFlagFilter == 0 || s_weatherFlagFilter == ALL_WEATHER_FLAGS) {
 			shouldInclude = true;
 		} else {
 			// Check regular weather flags
@@ -1038,24 +955,7 @@ bool CSEditor::RenderMultiColorWeatherName(RE::TESWeather* weather, const std::s
 // Helper function to get color for a specific weather flag
 ImVec4 CSEditor::GetWeatherFlagColor(RE::TESWeather::WeatherDataFlag flag)
 {
-	const auto& theme = Menu::GetSingleton()->GetTheme();
-
-	switch (flag) {
-	case RE::TESWeather::WeatherDataFlag::kRainy:
-		return ImVec4(0.4f, 0.7f, 1.0f, 1.0f);  // Light blue for rain
-	case RE::TESWeather::WeatherDataFlag::kSnow:
-		return ImVec4(0.9f, 0.9f, 1.0f, 1.0f);  // Light blue-white for snow
-	case RE::TESWeather::WeatherDataFlag::kPermAurora:
-		return ImVec4(0.8f, 0.4f, 1.0f, 1.0f);  // Purple for aurora
-	case RE::TESWeather::WeatherDataFlag::kAuroraFollowsSun:
-		return ImVec4(0.9f, 0.6f, 1.0f, 1.0f);  // Light purple for aurora follows sun
-	case RE::TESWeather::WeatherDataFlag::kCloudy:
-		return ImVec4(0.7f, 0.7f, 0.7f, 1.0f);  // Gray for cloudy
-	case RE::TESWeather::WeatherDataFlag::kPleasant:
-		return theme.StatusPalette.SuccessColor;  // Green for pleasant
-	default:
-		return theme.StatusPalette.InfoColor;  // Default blue
-	}
+	return WeatherUtils::GetWeatherFlagColor(flag);
 }
 
 // Helper function to get color for a specific flag name
@@ -1099,27 +999,3 @@ std::string CSEditor::GetDisplayName(const RE::TESWeather* weather)
 }
 
 #undef I18N_KEY_PREFIX
-
-void CSEditor::DrawOverlay()
-{
-	auto player = RE::PlayerCharacter::GetSingleton();
-	if (!player || !player->parentCell)
-		return;
-
-	const bool overlayVisible = IsOverlayVisible();
-	static bool s_prevOverlayVisible = false;
-	// Driven by the weather picker toggle; auto-enable the window when it appears
-	if (overlayVisible) {
-		if (!s_prevOverlayVisible && !WeatherDetailsWindow.Enabled) {
-			WeatherDetailsWindow.Enabled = true;
-		}
-		bool* p_open = &WeatherDetailsWindow.Enabled;
-		RenderWeatherDetailsWindow(p_open, false);
-	}
-	s_prevOverlayVisible = overlayVisible;
-}
-
-bool CSEditor::IsOverlayVisible() const
-{
-	return globals::features::performanceOverlay.settings.ShowWeatherPicker;
-}

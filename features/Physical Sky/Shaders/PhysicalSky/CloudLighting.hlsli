@@ -18,7 +18,7 @@ float CloudLowPhase(float3 viewDir)
 /** @brief Fraction of the cloud light disc's screen neighbourhood showing sky, the same test as the sun glare. */
 float GetCloudLightScreenVisibility()
 {
-	const float4 lightCS = mul(FrameBuffer::CameraViewProj, float4(CloudDisc().xyz, 0.0));
+	const float4 lightCS = mul(FrameBuffer::CameraViewProj[0], float4(CloudDisc().xyz, 0.0));
 	if (lightCS.w <= 0.0)
 		return 1.0;
 	const float2 lightUV = lightCS.xy / lightCS.w * float2(0.5, -0.5) + 0.5;
@@ -26,7 +26,7 @@ float GetCloudLightScreenVisibility()
 	[unroll] for (uint i = 0; i < FlareOcclusion::SampleCount; i++)
 	{
 		const float2 sampleUV = lightUV + FlareOcclusion::GetSampleOffset(i);
-		visibleSamples += FrameBuffer::IsOutsideFrame(sampleUV) || TexDepth.Load(SharedData::ConvertUVToSampleCoord(sampleUV)) >= 1.0;
+		visibleSamples += FrameBuffer::IsOutsideFrame(sampleUV) || FrameBuffer::ToStandardDepth(TexDepth.Load(SharedData::ConvertUVToSampleCoord(sampleUV, 0u))) >= 1.0;
 	}
 	return FlareOcclusion::GetVisibility(visibleSamples);
 }
@@ -40,7 +40,7 @@ float ApplyCloudForwardPeakOcclusion(float phase)
 	const uint index = CloudDiskIndex();
 	const float edgeCosine = cos(SharedData::physSkyData.diskAngularRadius[index] + kPeakWidth);
 	const float peakFloor = lerp(DISK_PHASE_ISOTROPIC.x, SampleDiskPhase(edgeCosine, index).x, CloudDisc().w);
-	[branch] if (phase > peakFloor) return lerp(peakFloor, phase, GetCloudLightScreenVisibility());
+	[branch] if (phase > peakFloor) phase = lerp(peakFloor, phase, GetCloudLightScreenVisibility());
 #endif
 	return phase;
 }
@@ -290,7 +290,7 @@ float CloudMultipleScattering(float extinction, NDFInfo ndf, CloudMsProfile cali
 	const uint profileIndex = min((uint)profile, 2u);
 	float coefficient = lerp(coefficients[profileIndex], coefficients[profileIndex + 1u], profile - float(profileIndex));
 	if (referenceDepth > 4096.0)
-		coefficient *= pow(referenceDepth / 4096.0, exponent / (exponent + 1.0));
+		coefficient *= pow(abs(referenceDepth) / 4096.0, exponent / (exponent + 1.0));
 	else if (referenceDepth < 0.000244140625)
 		coefficient *= referenceDepth * 4096.0;
 	return CloudScatteringSeries(coefficient * extinction / densityScale, CloudMaterialAlbedo(ndf));
@@ -321,7 +321,7 @@ float3 ShadeCloudLighting(float3 pos, NDFInfo ndf, float extinction, float viewD
 	const float albedo = CloudMaterialAlbedo(ndf);
 	const float transportExtinction = CloudTransportExtinction(ndf);
 	const float directional = albedo * phase * exp(-opticalDepth);
-	const float3 planetPosition = pos + float3(-FrameBuffer::CameraPosAdjust.xy, info.planetRadius);
+	const float3 planetPosition = pos + float3(-FrameBuffer::CameraPosAdjust[0].xy, info.planetRadius);
 	const float3 sunlight = SampleAtmosphereLightTr(TexTransmittance, TransmittanceSampler, planetPosition, info.dirlightDir, SharedData::physSkyData.diskAngularRadius[CloudDiskIndex()]) * GetCloudDirectionalLightColor();
 	float densityGate = saturate(extinction / info.scatterDensityThreshold);
 	[branch] if (info.scatterDensityPower != 1.0)
@@ -345,7 +345,7 @@ float3 ShadeCloudLighting(float3 pos, NDFInfo ndf, float extinction, float viewD
 		const float3 worldPos = pos + float3(0, 0, VolumetricCloudBuffer[0].bottomZ);
 		sunTransmission *= TerrainShadows::GetTerrainShadow(worldPos, TransmittanceSampler);
 		[branch] if (CloudCascadeShadows != 0u && sunTransmission > 0.0)
-			sunTransmission *= AtmosphereShadow::SampleCascadeShadow(worldPos - FrameBuffer::CameraPosAdjust.xyz);
+			sunTransmission *= AtmosphereShadow::SampleCascadeShadow(worldPos - FrameBuffer::CameraPosAdjust[0].xyz);
 	}
 #endif
 	return ShadeCloudLighting(pos, ndf, extinction, viewDepth, viewOpacity, phase, opticalDepth, multipleScattering, sunTransmission);

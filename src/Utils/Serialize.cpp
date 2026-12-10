@@ -13,7 +13,10 @@ namespace
 		for (size_t i = 0; i < N; ++i) {
 			if (!j[i].is_number())
 				return false;
-			out[i] = j[i].get<float>();
+			const double value = j[i].get<double>();
+			if (!std::isfinite(value) || value < -FLT_MAX || value > FLT_MAX)
+				return false;
+			out[i] = static_cast<float>(value);
 		}
 		return true;
 	}
@@ -30,7 +33,7 @@ namespace nlohmann
 	{
 		std::array<float, 2> temp;
 		if (ReadFloatArray(j, temp))
-			v = { temp[0], temp[1] };
+			v = float2{ temp[0], temp[1] };
 	}
 
 	void to_json(json& j, const float3& v)
@@ -42,7 +45,7 @@ namespace nlohmann
 	{
 		std::array<float, 3> temp;
 		if (ReadFloatArray(j, temp))
-			v = { temp[0], temp[1], temp[2] };
+			v = float3{ temp[0], temp[1], temp[2] };
 	}
 
 	void to_json(json& j, const float4& v)
@@ -54,7 +57,7 @@ namespace nlohmann
 	{
 		std::array<float, 4> temp;
 		if (ReadFloatArray(j, temp))
-			v = { temp[0], temp[1], temp[2], temp[3] };
+			v = float4{ temp[0], temp[1], temp[2], temp[3] };
 	}
 
 	void to_json(json& j, const ImVec2& v)

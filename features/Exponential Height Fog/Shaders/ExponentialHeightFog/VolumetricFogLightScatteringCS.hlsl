@@ -7,39 +7,21 @@ Texture2D<float> ConservativeDepthTexture : register(t3);
 Texture2D<float> PrevConservativeDepthTexture : register(t4);
 RWTexture3D<float4> LightScattering : register(u0);
 
+#include "Common/Math.hlsli"
 #include "Common/Random.hlsli"
 #include "ExponentialHeightFog/VolumetricFogCSCommon.hlsli"
+
+#include "Common/ShadowSampling.hlsli"
+
 #include "IBL/IBL.hlsli"
-#if defined(TERRAIN_SHADOWS)
-#	include "TerrainShadows/TerrainShadows.hlsli"
-#endif
-#if defined(CLOUD_SHADOWS)
-#	include "CloudShadows/CloudShadows.hlsli"
-#endif
 #if defined(LIGHT_LIMIT_FIX)
 #	include "LightLimitFix/LightLimitFix.hlsli"
-
-Texture2DArray<float> EngineLocalShadowMaps : register(t5);
-cbuffer EngineLocalShadowCB : register(b1)
-{
-	LightLimitFix::LocalShadowData EngineLocalShadows[4];
-};
 #endif
 #if defined(PHYSICAL_SKY)
 #	include "PhysicalSky/Common.hlsli"
 #endif
 #define SKYLIGHTING_PROBE_REGISTER t50
 #include "Skylighting/Skylighting.hlsli"
-
-struct DirectionalShadowLightData
-{
-	column_major float4x4 ShadowProj[2];
-	column_major float4x4 InvShadowProj[2];
-	float2 EndSplitDistances;
-	float2 StartSplitDistances;
-};
-
-StructuredBuffer<DirectionalShadowLightData> DirectionalShadowLights : register(t98);
 
 // 4D PCG hash matching UE's Rand4DPCG32 (jcgt.org/published/0009/03/02/)
 uint4 Rand4DPCG32(int4 p)
@@ -76,10 +58,10 @@ bool IsFroxelBehindSceneDepth(uint3 coord)
 	return sceneDepth < frontDepth;
 }
 
-float3 ComputeHistoryVolumeUVAndDepth(float3 positionWS, out bool validHistory, out float previousViewDepth)
+float3 ComputeHistoryVolumeUVAndDepth(float3 positionWS, uint eyeIndex, out bool validHistory, out float previousViewDepth)
 {
-	float3 previousPositionWS = positionWS + FrameBuffer::CameraPosAdjust.xyz - FrameBuffer::CameraPreviousPosAdjust.xyz;
-	float4 previousClip = mul(FrameBuffer::CameraPreviousViewProjUnjittered, float4(previousPositionWS, 1.0f));
+	float3 previousPositionWS = positionWS + FrameBuffer::CameraPosAdjust[eyeIndex].xyz - FrameBuffer::CameraPreviousPosAdjust[eyeIndex].xyz;
+	float4 previousClip = mul(FrameBuffer::CameraPreviousViewProjUnjittered[eyeIndex], float4(previousPositionWS, 1.0f));
 
 	previousViewDepth = abs(previousClip.w);
 	validHistory = previousClip.w > 0.0f;
@@ -87,17 +69,26 @@ float3 ComputeHistoryVolumeUVAndDepth(float3 positionWS, out bool validHistory, 
 		return 0.0f.xxx;
 
 	float2 historyUV = previousClip.xy / previousClip.w * float2(0.5f, -0.5f) + 0.5f;
+#if defined(VR)
+	historyUV = Stereo::ConvertToStereoUV(historyUV, eyeIndex);
+#endif
 
 	float historyZ = ExponentialHeightFog::ComputeVolumetricNormalizedSlice(previousViewDepth);
 	float3 volumeUV = float3(historyUV, historyZ);
 	validHistory = !any(volumeUV < 0.0f) && !any(volumeUV >= 1.0f);
-	return saturate(volumeUV);
+	float3 texelCenter = 0.5f * VolumetricFogInvGridSize;
+#if defined(VR)
+	float eyeMin = eyeIndex == 0u ? 0.0f : 0.5f;
+	validHistory = validHistory && volumeUV.x >= eyeMin && volumeUV.x < eyeMin + 0.5f;
+	volumeUV.x = clamp(volumeUV.x, eyeMin + texelCenter.x, eyeMin + 0.5f - texelCenter.x);
+#endif
+	return clamp(volumeUV, texelCenter, 1.0f.xxx - texelCenter);
 }
 
-float3 ComputeHistoryVolumeUV(float3 positionWS, out bool validHistory)
+float3 ComputeHistoryVolumeUV(float3 positionWS, uint eyeIndex, out bool validHistory)
 {
 	float previousViewDepth;
-	return ComputeHistoryVolumeUVAndDepth(positionWS, validHistory, previousViewDepth);
+	return ComputeHistoryVolumeUVAndDepth(positionWS, eyeIndex, validHistory, previousViewDepth);
 }
 
 float2 FixupHistoryUV(float2 uv, float previousCellDepth, out bool validHistory)
@@ -143,8 +134,9 @@ float2 FixupHistoryUV(float2 uv, float previousCellDepth, out bool validHistory)
 	if (!ExponentialHeightFog::IsInsideVolumetricGrid(dispatchID))
 		return;
 
+	uint eyeIndex;
 	float viewDepth;
-	float3 centerPositionWS = ExponentialHeightFog::ComputeCellWorldPosition(dispatchID, 0.5f.xxx, viewDepth);
+	float3 centerPositionWS = ExponentialHeightFog::ComputeCellWorldPosition(dispatchID, 0.5f.xxx, eyeIndex, viewDepth);
 	if (VolumetricFogHasConservativeDepth && IsFroxelBehindSceneDepth(dispatchID)) {
 		LightScattering[dispatchID] = 0.0f.xxxx;
 		return;
@@ -156,15 +148,21 @@ float2 FixupHistoryUV(float2 uv, float previousCellDepth, out bool validHistory)
 	}
 
 	bool validHistory;
-	float3 historyUV = ComputeHistoryVolumeUV(centerPositionWS, validHistory);
+	float3 historyUV = ComputeHistoryVolumeUV(centerPositionWS, eyeIndex, validHistory);
 	if (VolumetricFogHasPrevConservativeDepth && validHistory) {
+		uint frontEyeIndex;
 		float frontDepth;
-		float3 frontPositionWS = ExponentialHeightFog::ComputeCellWorldPosition(dispatchID, float3(0.5f, 0.5f, -0.5f), frontDepth);
+		float3 frontPositionWS = ExponentialHeightFog::ComputeCellWorldPosition(dispatchID, float3(0.5f, 0.5f, -0.5f), frontEyeIndex, frontDepth);
 		bool validFrontHistory;
 		float previousFrontDepth;
-		ComputeHistoryVolumeUVAndDepth(frontPositionWS, validFrontHistory, previousFrontDepth);
+		ComputeHistoryVolumeUVAndDepth(frontPositionWS, frontEyeIndex, validFrontHistory, previousFrontDepth);
 		if (validFrontHistory) {
 			historyUV.xy = saturate(FixupHistoryUV(historyUV.xy, previousFrontDepth, validHistory));
+#if defined(VR)
+			float texelCenterX = 0.5f * VolumetricFogInvGridSize.x;
+			float eyeMin = eyeIndex == 0u ? 0.0f : 0.5f;
+			historyUV.x = clamp(historyUV.x, eyeMin + texelCenterX, eyeMin + 0.5f - texelCenterX);
+#endif
 		} else {
 			validHistory = false;
 		}
@@ -196,7 +194,11 @@ float2 FixupHistoryUV(float2 uv, float previousCellDepth, out bool validHistory)
 		float4 history = LightScatteringHistory.SampleLevel(LinearSampler, historyUV, 0);
 		// Sanitize history to prevent NaN/Inf propagation in the temporal chain
 		history = MakePositiveFinite(history);
-		scatteringAndExtinction = lerp(scatteringAndExtinction, history, historyAlpha);
+		// Reproject lighting, but keep today's extinction so weather changes cannot leave density trails.
+		float3 historyLighting = history.rgb * (scatteringAndExtinction.w / max(history.w, ExponentialHeightFog::kMinimumExtinction));
+		static const float kMinimumHistoryExtinction = 1e-8f;
+		float lightingHistoryWeight = history.w > kMinimumHistoryExtinction ? historyAlpha : 0.0f;
+		scatteringAndExtinction.rgb = lerp(scatteringAndExtinction.rgb, historyLighting, lightingHistoryWeight);
 	}
 
 	LightScattering[dispatchID] = MakePositiveFinite(scatteringAndExtinction);

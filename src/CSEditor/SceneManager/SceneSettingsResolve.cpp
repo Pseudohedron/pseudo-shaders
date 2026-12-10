@@ -55,7 +55,7 @@ static json ClampToControlRange(const SceneSettingsManager::SettingEntry& entry)
 
 void SceneSettingsManager::ResolveAndApply(bool force, bool allowLocationTransitions)
 {
-	if (resolverSuspended || sceneLayerSuspendDepth > 0)
+	if (resolverSuspended || sceneLayerSuspendDepth > 0 || replicaApplyDepth > 0)
 		return;
 	if (baselineSnapshotDeferred && !Util::AreSettingsShowingDefaults()) {
 		baselineSnapshotDeferred = false;
@@ -68,7 +68,7 @@ void SceneSettingsManager::ResolveAndApply(bool force, bool allowLocationTransit
 		TryEnsureLocationDataLoaded();
 	if (!weatherDataLoaded)
 		TryEnsureWeatherDataLoaded();
-	if (!HasActiveSceneEntriesCached()) {
+	if (!HasActiveSceneEntriesCached() && !IsContextEditPreviewActive()) {
 		applyFailures.clear();
 		// The committed context freezes while nothing is active, so the resolve that follows the
 		// next entry must not mistake the stale cell for the player having walked.
@@ -128,7 +128,6 @@ void SceneSettingsManager::ResolveAndApply(bool force, bool allowLocationTransit
 	const auto& weather = blendSnapshot.weather;
 
 	const auto transitionTime = GetPauseAwareTime();
-	// Indoors only location rules with time-of-day periods follow the hour.
 	const bool usesGameHour = !interior || !cachedLocationPeriodValues.empty();
 	const bool blendAdvanced = std::abs(weather.lerp - lastResolvedWeatherLerp) >= kBlendEpsilon ||
 	                           (usesGameHour && (lastResolvedHour < 0.0f || std::abs(hour - lastResolvedHour) >= kHourUpdateThreshold));
@@ -161,6 +160,7 @@ void SceneSettingsManager::ResolveAndApply(bool force, bool allowLocationTransit
 	for (const auto& [address, transition] : activeLocationTransitions)
 		resolved[address] = EaseLocationTransition(transition, transitionTime);
 	HoldSketchedValues(resolved);
+	ApplyContextEditPreview(resolved, interior);
 	ApplyResolvedSettings(resolved, force);
 	RetireFinishedLocationTransitions(transitionTime);
 
@@ -768,38 +768,91 @@ void SceneSettingsManager::ResolveInteriorSettings(ResolvedSettingMap& resolved)
 	OverlayAllEntries(resolved, GetEntries(SceneType::InteriorOnly), SceneType::InteriorOnly);
 }
 
+void SceneSettingsManager::ApplyContextEditPreview(ResolvedSettingMap& resolved, bool interior)
+{
+	if (!IsContextEditPreviewActive())
+		return;
+	const auto& edit = *contextEdit;
+	const auto& context = edit.context;
+	std::vector<LocationTarget> locationTargets;
+	if (context.type == SceneContextType::Location) {
+		locationTargets = GetCurrentLocationTargets();
+		const auto selected = std::ranges::find_if(locationTargets, [&](const LocationTarget& target) {
+			return GetLocationConfigKey(target.type, target.formKey) ==
+			       GetLocationConfigKey(context.locationType, context.locationFormKey);
+		});
+		if (selected == locationTargets.end())
+			return;
+		locationTargets.erase(selected + 1, locationTargets.end());
+	}
+	EnsureBaselines(edit.previewAddresses);
+	const SKSE::stl::scope_exit restoreSnapshot([this, live = blendSnapshot]() noexcept { blendSnapshot = live; });
+	if (context.period != TimeOfDayPeriod::Count) {
+		blendSnapshot.timeOfDayFactors.fill(0.0f);
+		blendSnapshot.timeOfDayFactors[static_cast<size_t>(context.period)] = 1.0f;
+	}
+	if (context.type == SceneContextType::Weather)
+		blendSnapshot.weather = { .currentWeatherId = context.weatherId, .lerp = 1.0f };
+	ResolvedSettingMap preview;
+	if (context.type == SceneContextType::Interior || (context.type == SceneContextType::Location && interior)) {
+		ResolveInteriorSettings(preview);
+	} else {
+		const auto& timeOfDayValues = BuildTimeOfDayValueGroups();
+		ResolveTimeOfDaySettings(preview, timeOfDayValues);
+		if (context.type != SceneContextType::TimeOfDay)
+			ResolveWeatherSettings(preview, timeOfDayValues);
+	}
+	if (context.type == SceneContextType::Location) {
+		ResolvedSettingMap flat;
+		PeriodSettingMap periods;
+		ResolveLocationSettings(flat, periods, locationTargets, false);
+		BlendLocationPeriodValues(preview, periods);
+		for (const auto& [address, value] : flat)
+			preview[address] = value;
+	}
+	for (const auto& address : edit.previewAddresses) {
+		if (activeLocationTransitions.erase(address) != 0)
+			locationTransitionBatchesDirty = true;
+		const auto selected = preview.find(address);
+		if (selected != preview.end())
+			resolved[address] = selected->second;
+		else if (const auto baseline = baselineSettings.find(address); baseline != baselineSettings.end())
+			resolved[address] = baseline->second;
+	}
+}
+
 void SceneSettingsManager::CollectPeriodValueGroups(
 	const std::vector<SettingEntry>& sourceEntries, bool timeOfDayEnabled, SceneType type,
-	PeriodSettingMap& values) const
+	PeriodSettingMap& values, std::map<SettingAddress, float>* transitionDurations) const
 {
-	// Shipped overwrites are the layer's defaults; the user's own entry for the same address wins.
-	for (auto source : { EntrySource::Overwrite, EntrySource::User }) {
-		for (const auto& entry : sourceEntries) {
-			const bool flat = entry.period == TimeOfDayPeriod::Count;
-			const auto periodIndex = static_cast<int>(entry.period);
-			if (entry.source != source || flat == timeOfDayEnabled || periodIndex < 0 ||
-				periodIndex > kPeriodCount || !IsEntryActive(entry))
-				continue;
-			// A flat entry stands for every period at once.
-			const int firstPeriod = flat ? 0 : periodIndex;
-			const int lastPeriod = flat ? kPeriodCount : periodIndex + 1;
-			// A tombstone clears its periods rather than filling them, so the layer beneath shows through.
-			if (entry.deleted) {
-				if (auto valuesIt = values.find(GetEntryAddress(entry)); valuesIt != values.end())
-					for (int slot = firstPeriod; slot < lastPeriod; ++slot)
-						valuesIt->second[slot].reset();
-				continue;
-			}
-			if (!IsResolvableEntry(entry, type))
-				continue;
-			const auto value = ClampToControlRange(entry);
-			if (!SceneBlend::IsBlendable(value))
-				continue;
-			auto& periodValues = values[GetEntryAddress(entry)];
-			for (int slot = firstPeriod; slot < lastPeriod; ++slot)
-				periodValues[slot].emplace(value);
+	ForEachEntryByPriority(sourceEntries, [&](const SettingEntry& entry) {
+		const bool flat = entry.period == TimeOfDayPeriod::Count;
+		const auto periodIndex = static_cast<int>(entry.period);
+		if (flat == timeOfDayEnabled || periodIndex < 0 ||
+			periodIndex > kPeriodCount || !IsEntryActive(entry))
+			return;
+		// A flat entry stands for every period at once.
+		const int firstPeriod = flat ? 0 : periodIndex;
+		const int lastPeriod = flat ? kPeriodCount : periodIndex + 1;
+		// A tombstone clears its periods rather than filling them, so the layer beneath shows through.
+		if (entry.deleted) {
+			if (auto valuesIt = values.find(GetEntryAddress(entry)); valuesIt != values.end())
+				for (int slot = firstPeriod; slot < lastPeriod; ++slot)
+					valuesIt->second[slot].reset();
+			return;
 		}
-	}
+		if (!IsResolvableEntry(entry, type))
+			return;
+		const auto value = ClampToControlRange(entry);
+		if (!SceneBlend::IsBlendable(value))
+			return;
+		const auto address = GetEntryAddress(entry);
+		if (transitionDurations)
+			RecordLocationTransitionDuration(entry, address, *transitionDurations);
+		auto& periodValues = values[address];
+		for (int slot = firstPeriod; slot < lastPeriod; ++slot)
+			periodValues[slot].emplace(value);
+	});
 }
 
 const SceneSettingsManager::PeriodSettingMap& SceneSettingsManager::BuildTimeOfDayValueGroups() const
@@ -929,10 +982,8 @@ void SceneSettingsManager::ResolveLocationLink(const std::vector<SettingEntry>& 
 				periodValues[address].fill(std::optional<json>{ std::in_place, *seed });
 			resolved.erase(flatIt);
 		}
-		if (transitionDurations && !entry.deleted)
-			RecordLocationTransitionDuration(entry, address, *transitionDurations);
 	}
-	CollectPeriodValueGroups(linkEntries, true, SceneType::Location, periodValues);
+	CollectPeriodValueGroups(linkEntries, true, SceneType::Location, periodValues, transitionDurations);
 }
 
 void SceneSettingsManager::BlendLocationPeriodValues(ResolvedSettingMap& resolved,
@@ -969,17 +1020,17 @@ void SceneSettingsManager::RecordLocationTransitionDuration(const SettingEntry& 
 		0.0f, kMaxLocationTransitionSeconds);
 }
 
-void SceneSettingsManager::OverlayEntries(ResolvedSettingMap& resolved, const std::vector<SettingEntry>& sourceEntries,
-	SceneType type, EntrySource source, std::map<SettingAddress, float>* transitionDurations) const
+void SceneSettingsManager::OverlayAllEntries(ResolvedSettingMap& resolved, const std::vector<SettingEntry>& sourceEntries,
+	SceneType type, std::map<SettingAddress, float>* transitionDurations) const
 {
-	for (const auto& entry : sourceEntries) {
+	ForEachEntryByPriority(sourceEntries, [&](const SettingEntry& entry) {
 		// Per-period entries blend through the period maps instead.
-		if (entry.source != source || entry.period != TimeOfDayPeriod::Count || !IsEntryActive(entry) ||
+		if (entry.period != TimeOfDayPeriod::Count || !IsEntryActive(entry) ||
 			!IsSettingAllowedForType(type, entry.featureShortName, entry.settingPath, entry.settingKey))
-			continue;
+			return;
 		auto address = GetEntryAddress(entry);
 		if (!baselineSettings.contains(address))
-			continue;
+			return;
 		if (transitionDurations)
 			RecordLocationTransitionDuration(entry, address, *transitionDurations);
 		// A tombstone empties the address in this layer, so whatever resolved beneath it shows through.
@@ -987,16 +1038,7 @@ void SceneSettingsManager::OverlayEntries(ResolvedSettingMap& resolved, const st
 			resolved.erase(address);
 		else
 			resolved[std::move(address)] = ClampToControlRange(entry);
-	}
-}
-
-void SceneSettingsManager::OverlayAllEntries(ResolvedSettingMap& resolved,
-	const std::vector<SettingEntry>& sourceEntries, SceneType type,
-	std::map<SettingAddress, float>* transitionDurations) const
-{
-	// Shipped overwrites are the layer's defaults; the user's own entry for the same address wins.
-	OverlayEntries(resolved, sourceEntries, type, EntrySource::Overwrite, transitionDurations);
-	OverlayEntries(resolved, sourceEntries, type, EntrySource::User, transitionDurations);
+	});
 }
 
 const json* SceneSettingsManager::GetFeatureBaseSnapshot(const std::string& featureShortName)

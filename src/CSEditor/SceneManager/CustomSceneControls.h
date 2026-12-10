@@ -1,13 +1,16 @@
 #pragma once
 
-struct LUT;
+#include "SceneSettingsManager.h"
 
-/// Scene authoring for settings whose feature UI the widget interceptor cannot bind.
+#include <filesystem>
+#include <functional>
+#include <string>
+
 namespace CustomSceneControls
 {
-	/** @brief Draws LUT Load/Clear for the armed scene context. @return false when no scene is armed, so the feature draws its own controls. */
-	bool DrawLutSceneControls(LUT& lut);
-
-	/** @brief Main-menu LUT loads bypass the widget interceptor, so report them like an intercepted edit. */
-	void RecordLutBaselineEdit(const LUT& lut);
+	/** @brief Draws validated path controls for an armed scene context. */
+	bool DrawPathSceneControls(const SceneSettingsManager::SettingIdentity& setting, std::string& path, std::string& error,
+		const std::function<std::string(const std::filesystem::path&)>& validate);
+	/** @brief Records a custom control's edited base value. */
+	void RecordBaselineEdit(const SceneSettingsManager::SettingIdentity& setting, const json& value);
 }

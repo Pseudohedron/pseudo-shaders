@@ -3,7 +3,6 @@
 #include "Common/LightingCommon.hlsli"
 
 #include "Common/BRDF.hlsli"
-#include "Common/ColorManagement.hlsli"
 #include "Common/LightDisk.hlsli"
 #include "Common/Math.hlsli"
 #if defined(TRUE_PBR)
@@ -103,6 +102,25 @@ float3 VanillaSpecular(DirectContext context, float shininess, bool specular, fl
 	return lightColorMultiplier;
 }
 
+float3 MicrofacetSpecular(DirectContext context, float3 F0, float roughness)
+{
+	const float3 N = context.worldNormal;
+	const float3 V = context.viewDir;
+	const float3 L = LightDisk::SpecularDirection(N, V, context.lightDir, context.lightDisk);
+	const float3 H = context.lightDisk.x > 0.0 ? normalize(V + L) : context.halfVector;
+
+	float NdotL = clamp(dot(N, L), EPSILON_DOT_CLAMP, 1);
+	float NdotV = saturate(abs(dot(N, V)) + EPSILON_DOT_CLAMP);
+	float NdotH = saturate(dot(N, H));
+	float VdotH = saturate(dot(V, H));
+
+	float D = BRDF::D_GGX(roughness, NdotH) * LightDisk::GGXNormalization(roughness, context.lightDisk);
+	float G = BRDF::Vis_SmithJointApprox(roughness, NdotV, NdotL);
+	float3 F = BRDF::F_Schlick(F0, VdotH);
+
+	return D * G * F * NdotL;
+}
+
 #if defined(LIGHTING) && !defined(TRUE_PBR)
 float3 EvaluateSoftLighting(DirectContext context, MaterialProperties material, float NdotL)
 {
@@ -125,8 +143,7 @@ float3 EvaluateSoftLighting(DirectContext context, MaterialProperties material, 
 }
 #endif
 
-void EvaluateLighting(DirectContext context, MaterialProperties material,
-	float3x3 tbnTr, float2 uv, float2 uv_ddx, float2 uv_ddy, out DirectLightingOutput lightingOutput)
+void EvaluateLighting(DirectContext context, MaterialProperties material, float3x3 tbnTr, float2 uv, float2 uv_ddx, float2 uv_ddy, out DirectLightingOutput lightingOutput)
 {
 	lightingOutput = (DirectLightingOutput)0;
 #if defined(TRUE_PBR)
@@ -151,8 +168,29 @@ void EvaluateLighting(DirectContext context, MaterialProperties material,
 #	endif
 	const float NdotL = dot(context.worldNormal, context.lightDir);
 	float3 diffuseLightColor = context.lightColor * context.detailedShadow;
-	lightingOutput.diffuse = (LightDisk::DiffuseCosine(NdotL, context.lightDisk) * diffuseLightColor + EvaluateSoftLighting(context, material, NdotL)) * Color::BRDFScale;
-	lightingOutput.specular = VanillaSpecular(context, material.Shininess, HasSpecular(), uv, uv_ddx, uv_ddy) * material.SpecularColor * material.Glossiness * diffuseLightColor * Color::BRDFScale;
+	lightingOutput.diffuse = LightDisk::DiffuseCosine(NdotL, context.lightDisk) * diffuseLightColor * Color::VanillaNormalization();
+#	if defined(TREE_ANIM)
+	[branch] if (SharedData::foliageLightingSettings.EnableFoliageScattering != 0)
+	{
+		lightingOutput.transmission += material.BaseColor * GetFoliageTransmission(NdotL, dot(context.viewDir, context.lightDir), context.lightDisk) * diffuseLightColor * Color::VanillaNormalization();
+	}
+#	endif
+	[branch] if (HasLightingFlag(Permutation::LightingFlags::SoftLighting | Permutation::LightingFlags::RimLighting | Permutation::LightingFlags::BackLighting))
+	{
+		lightingOutput.diffuse += EvaluateSoftLighting(context, material, NdotL) * Color::VanillaNormalization();
+	}
+
+#	if defined(VANILLA_FRESNEL)
+	if (SharedData::vanillaFresnelSettings.Enable && SharedData::vanillaFresnelSettings.EnableGGX) {
+		lightingOutput.specular = diffuseLightColor * MicrofacetSpecular(context, material.F0, material.Roughness) * Color::PBRLightingCompensation * Color::PBRLightingScale;
+
+		float2 specularBRDF = BRDF::EnvBRDF(material.Roughness, saturate(dot(context.worldNormal, context.viewDir)));
+		lightingOutput.specular *= 1 + material.F0 * (1 / (specularBRDF.x + specularBRDF.y) - 1);
+		return;
+	}
+#	endif
+
+	lightingOutput.specular = VanillaSpecular(context, material.Shininess, HasSpecular(), uv, uv_ddx, uv_ddy) * material.SpecularColor * material.Glossiness * diffuseLightColor * Color::VanillaNormalization();
 #endif
 }
 
@@ -246,25 +284,36 @@ float3 GetThinSurfaceTransmissionLighting(float3 ambientColor, float3 transmissi
 #	endif
 )
 {
-#	if defined(IBL)
-	if (SharedData::iblSettings.EnableIBL) {
-#		if defined(LIGHTING)
-		if (useStaticIBL)
-			ambientColor = ImageBasedLighting::GetStaticDiffuseIBL(transmissionNormal, iblSampler);
-		else
-#		endif
-			ambientColor = ImageBasedLighting::GetDiffuseIBL(ambientColor, -transmissionNormal, worldPosition);
-	}
-#	endif
-	transmittedAmbientColor = transmissionWeight * ambientColor;
-	float3 diffuseColor = transmittedAmbientColor;
 #	if defined(SKYLIGHTING)
 	// The ordinary diffuse helper biases downward normals upward. Subsurface needs the requested hemisphere.
 	float skylightingDiffuse = SharedData::InInterior ? 1.0f :
 	                                                    saturate(Skylighting::EvaluateDiffuse(skylightingSH, transmissionNormal, Skylighting::GetFadeOutFactor(worldPosition)) /
 																 max(vertexAO, EPSILON_DIVISION));
 	skylightingDiffuse = PBR::GetFoliageShadowVisibility(skylightingDiffuse, skyOccluderOpacity);
-	Skylighting::ApplySkylighting(diffuseColor, transmittedAmbientColor, transmissionWeight, skylightingDiffuse);
+#	endif
+#	if defined(IBL)
+	if (ImageBasedLighting::UseForDraw()) {
+#		if defined(LIGHTING)
+		if (useStaticIBL)
+			ambientColor = ImageBasedLighting::GetStaticDiffuseIBL(transmissionNormal, iblSampler);
+		else
+#		endif
+		{
+#		if defined(SKYLIGHTING) && !defined(INTERIOR)
+			ambientColor = ImageBasedLighting::GetDiffuseIBLOccluded(ambientColor, -transmissionNormal, skylightingDiffuse, worldPosition);
+#		else
+			ambientColor = ImageBasedLighting::GetDiffuseIBL(ambientColor, -transmissionNormal, worldPosition);
+#		endif
+		}
+	}
+#	endif
+	transmittedAmbientColor = transmissionWeight * ambientColor;
+	float3 diffuseColor = transmittedAmbientColor;
+#	if defined(SKYLIGHTING)
+#		if defined(IBL) && !defined(INTERIOR)
+	if (!ImageBasedLighting::UseForDraw())
+#		endif
+		Skylighting::ApplySkylighting(diffuseColor, transmittedAmbientColor, transmissionWeight, skylightingDiffuse);
 #	endif
 	return diffuseColor;
 }

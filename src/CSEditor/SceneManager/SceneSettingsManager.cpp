@@ -11,6 +11,7 @@
 #include "Utils/FileSystem.h"
 #include "Utils/Format.h"
 #include "Utils/Game.h"
+#include "Utils/MathUtils.h"
 #include "Utils/SettingsCatalog.h"
 
 #include <algorithm>
@@ -43,6 +44,7 @@ SceneSettingsManager::SceneSettingsManager()
 
 SceneSettingsManager::~SceneSettingsManager()
 {
+	contextEdit.reset();
 	if (sceneSettingsManagerSingleton == this)
 		sceneSettingsManagerSingleton = nullptr;
 }
@@ -597,7 +599,7 @@ void SceneSettingsManager::MarkEntryListUserSettingsModified(SceneType type)
 
 bool SceneSettingsManager::IsEntryActive(const SettingEntry& entry) const
 {
-	return !entry.paused;
+	return !entry.paused && !IsFeaturePaused(entry.featureShortName);
 }
 
 bool SceneSettingsManager::HasDuplicateEntry(SceneType type, const std::string& featureShortName,
@@ -748,6 +750,65 @@ bool SceneSettingsManager::HasAnySceneEntriesForFeature(const std::string& featu
 	return configuredFeatureNamesCache.contains(featureShortName);
 }
 
+bool SceneSettingsManager::HasCurrentSceneSettingsForFeature(const std::string& featureShortName) const
+{
+	if (HasActiveSettingsForFeature(featureShortName))
+		return true;
+	if (!IsFeaturePaused(featureShortName))
+		return false;
+	const auto hasResumableEntry = [&](const auto& sourceEntries, SceneType type, const PeriodicSceneConfig* config = nullptr) {
+		return std::ranges::any_of(sourceEntries, [&](const auto& entry) {
+			if (entry.featureShortName != featureShortName || entry.paused ||
+				(config && !config->IsPeriodActive(entry.period)) ||
+				!IsSettingAllowedForType(type, entry.featureShortName, entry.settingPath, entry.settingKey))
+				return false;
+			if (type == SceneType::TimeOfDay && (!SceneBlend::IsBlendable(entry.value) ||
+													(!config && (entry.period < TimeOfDayPeriod::Dawn || entry.period >= TimeOfDayPeriod::Count))))
+				return false;
+			return !IsNumericValue(entry.value) || std::isfinite(entry.value.template get<double>());
+		});
+	};
+	if (Util::IsInterior()) {
+		if (hasResumableEntry(GetEntries(SceneType::InteriorOnly), SceneType::InteriorOnly))
+			return true;
+	} else {
+		if (hasResumableEntry(GetEntries(SceneType::TimeOfDay), SceneType::TimeOfDay))
+			return true;
+		if (const auto* sky = globals::game::sky) {
+			const auto weatherLerp = Util::ClampFinite(sky->currentWeatherPct, 0.0f, 1.0f, 0.0f);
+			for (const auto weatherId : { sky->currentWeather ? sky->currentWeather->GetFormID() : 0, GetEffectivePreviousWeatherId(sky, weatherLerp) }) {
+				const auto config = weatherSceneConfigs.find(weatherId);
+				if (config != weatherSceneConfigs.end() && hasResumableEntry(config->second.entries, SceneType::TimeOfDay, &config->second))
+					return true;
+			}
+		}
+	}
+	for (const auto& target : GetCurrentLocationTargets()) {
+		const auto config = locationSceneConfigs.find(GetLocationConfigKey(target.type, target.formKey));
+		if (config != locationSceneConfigs.end() && hasResumableEntry(config->second.entries, SceneType::Location, &config->second))
+			return true;
+	}
+	return false;
+}
+
+bool SceneSettingsManager::IsFeaturePaused(const std::string& featureShortName) const
+{
+	return featurePauseStates.contains(featureShortName);
+}
+
+void SceneSettingsManager::SetFeaturePaused(const std::string& featureShortName, bool paused)
+{
+	if (paused)
+		featurePauseStates.insert(featureShortName);
+	else
+		featurePauseStates.erase(featureShortName);
+	++sceneValueRevision;
+	BumpEntryPresentationRevision();
+	activeEntryCacheDirty = true;
+	locationOverridesDirty = true;
+	ReapplyIfActive();
+}
+
 bool SceneSettingsManager::IsActiveSceneSetting(std::string_view featureShortName,
 	std::string_view settingPath, std::string_view settingKey) const
 {
@@ -762,14 +823,16 @@ bool SceneSettingsManager::IsActiveSceneSetting(const std::string& featureShortN
 	if (applied == appliedSettings.end())
 		return false;
 	const auto baseline = baselineSettings.find(address);
-	return baseline == baselineSettings.end() || !AppliedValuesEqual(applied->second, baseline->second);
+	return baseline == baselineSettings.end() || !AppliedValuesEqual(applied->second, baseline->second) ||
+	       FindWinningContext(address).has_value();
 }
 
 bool SceneSettingsManager::IsFeatureOverridingBase(const std::string& featureShortName) const
 {
 	return std::ranges::any_of(appliedSettings, [&](const auto& item) {
+		const auto baseline = baselineSettings.find(item.first);
 		return item.first.featureShortName == featureShortName &&
-		       IsActiveSceneSetting(item.first.featureShortName, item.first.settingPath, item.first.settingKey);
+		       (baseline == baselineSettings.end() || !AppliedValuesEqual(item.second, baseline->second));
 	});
 }
 
@@ -1018,6 +1081,68 @@ SceneSettingsManager::SceneLayerGuard::~SceneLayerGuard()
 	}
 }
 
+SceneSettingsManager::ReplicaSettingsGuard::ReplicaSettingsGuard(Feature& a_feature, const SceneContextId& a_context) :
+	manager(GetSingleton()), feature(a_feature), context(a_context)
+{
+	if (manager && TrySaveFeatureSettings(feature, "snapshot scene replica settings", originalSettings)) {
+		originalSceneValueRevision = manager->sceneValueRevision;
+		++manager->replicaApplyDepth;
+		active = true;
+	}
+}
+
+void SceneSettingsManager::ReplicaSettingsGuard::RestoreSettings()
+{
+	auto settings = originalSettings;
+	feature.LoadSettings(settings);
+	restored = true;
+}
+
+bool SceneSettingsManager::ReplicaSettingsGuard::Finish()
+{
+	if (!active)
+		return false;
+	json changedSettings;
+	if (!TrySaveFeatureSettings(feature, "inspect scene replica settings", changedSettings))
+		return false;
+	if (changedSettings == originalSettings) {
+		completed = true;
+		return true;
+	}
+	try {
+		RestoreSettings();
+		completed = manager->ApplyReplicaSettingsChanges(feature, context, originalSettings, changedSettings);
+		return completed;
+	} catch (const std::exception& error) {
+		logger::error("Could not route scene replica changes for {}: {}", feature.GetShortName(), error.what());
+	} catch (...) {
+		logger::error("Could not route scene replica changes for {}", feature.GetShortName());
+	}
+	return false;
+}
+
+SceneSettingsManager::ReplicaSettingsGuard::~ReplicaSettingsGuard()
+{
+	if (!active)
+		return;
+	if (!completed && !restored) {
+		try {
+			RestoreSettings();
+		} catch (...) {
+			logger::error("Could not restore scene replica settings for {}", feature.GetShortName());
+		}
+	}
+	assert(manager->replicaApplyDepth > 0);
+	if (--manager->replicaApplyDepth == 0 &&
+		(manager->resolverDirty || manager->sceneValueRevision != originalSceneValueRevision)) {
+		try {
+			manager->ReapplyIfActive();
+		} catch (...) {
+			logger::error("Could not apply scene settings after replica editing");
+		}
+	}
+}
+
 bool SceneSettingsManager::IsFeatureSceneControlled(const std::string& featureShortName) const
 {
 	return HasActiveSettingsForFeature(featureShortName);
@@ -1067,13 +1192,65 @@ void SceneSettingsManager::LoadAll()
 		DiscoverOverwrites(SceneType::TimeOfDay);
 		DiscoverPresetMetadata();
 		LoadAllUserSettings();
+		ApplyPresetPauses();
 		MarkEntriesLoaded();
 	}
 	TryEnsureLocationDataLoaded();
 }
 
+ScenePresetPauses::Key SceneSettingsManager::GetPresetPauseKey(const SettingEntry& entry)
+{
+	return { Util::PathHelpers::ToGenericUtf8(entry.sourcePath.lexically_normal()), entry.featureShortName,
+		entry.settingPath, entry.settingKey, entry.period == TimeOfDayPeriod::Count ? "Normal" : GetPeriodName(entry.period) };
+}
+
+bool SceneSettingsManager::SetPresetEntryPaused(SettingEntry& entry, bool paused, bool featureToolbar)
+{
+	if (entry.deleted || entry.sourcePath.empty() || entry.paused == paused)
+		return false;
+	const auto key = GetPresetPauseKey(entry);
+	if (featureToolbar) {
+		if (!contextEdit || !contextEdit->entries.IsActive() || contextEdit->feature != entry.featureShortName)
+			return false;
+		ScenePresetPauses::Preview(contextEdit->presetPauseChanges, presetPauses, key, paused);
+	} else {
+		ScenePresetPauses::Set(presetPauses, key, paused);
+	}
+	entry.paused = paused;
+	return true;
+}
+
+void SceneSettingsManager::ApplyPresetPauses(std::span<SettingEntry> sourceEntries) const
+{
+	const auto* changes = contextEdit && contextEdit->entries.IsActive() ? &contextEdit->presetPauseChanges : nullptr;
+	for (auto& entry : sourceEntries) {
+		if (entry.source != EntrySource::Overwrite || entry.deleted)
+			continue;
+		if (presetPauses.empty() && (!changes || changes->empty())) {
+			entry.paused = false;
+			continue;
+		}
+		const auto key = GetPresetPauseKey(entry);
+		entry.paused = presetPauses.contains(key);
+		if (changes)
+			if (const auto found = changes->find(key); found != changes->end())
+				entry.paused = found->second;
+	}
+}
+
+void SceneSettingsManager::ApplyPresetPauses()
+{
+	for (auto& [type, sourceEntries] : entries)
+		ApplyPresetPauses(sourceEntries);
+	for (auto& [weatherId, config] : weatherSceneConfigs)
+		ApplyPresetPauses(config.entries);
+	for (auto& [configKey, config] : locationSceneConfigs)
+		ApplyPresetPauses(config.entries);
+}
+
 void SceneSettingsManager::ReloadOverwrites()
 {
+	ParkContextEdit();
 	// Nothing has been discovered yet, so the first load will read the current files anyway.
 	if (!dataLoaded)
 		return;
@@ -1101,23 +1278,52 @@ void SceneSettingsManager::ReloadOverwrites()
 		DiscoverWeatherOverwrites();
 	if (locationDataLoaded)
 		DiscoverLocationOverwrites();
+	ApplyPresetPauses();
 	RefreshTimeOfDayModes();
 
 	BumpEntryPresentationRevision();
 	ReapplyIfActive();
 }
 
+bool SceneSettingsManager::ReloadSceneSettings()
+{
+	if (HasAnyPendingContextEdit())
+		return false;
+	DiscardContextEdit();
+	if (!dataLoaded)
+		return true;
+	std::error_code error;
+	const auto path = GetUserSettingsFilePath();
+	if (std::filesystem::exists(path, error)) {
+		json document;
+		if (!ReadBoundedSceneJson(path, document))
+			return false;
+	}
+	if (error)
+		return false;
+	LoadAllUserSettings();
+	if (!userSettingsDocumentWritable)
+		return false;
+	if (weatherDataLoaded)
+		LoadWeatherUserSettings();
+	if (locationDataLoaded)
+		LoadLocationUserSettings(preservedUserSettingsRoot);
+	ReloadOverwrites();
+	MarkEntriesLoaded();
+	return true;
+}
+
 void SceneSettingsManager::OnDataLoaded()
 {
 	// The render thread's next Update loads location data; loading it here as well races that thread.
-	gameDataReady = true;
+	gameDataReady.store(true, std::memory_order_release);
 }
 
 bool SceneSettingsManager::TryEnsureLocationDataLoaded()
 {
 	if (locationDataLoaded)
 		return true;
-	if (!gameDataReady || !RE::TESDataHandler::GetSingleton())
+	if (!gameDataReady.load(std::memory_order_acquire) || !RE::TESDataHandler::GetSingleton())
 		return false;
 	if (!userSettingsDocumentLoaded)
 		LoadAllUserSettings();
@@ -1126,9 +1332,12 @@ bool SceneSettingsManager::TryEnsureLocationDataLoaded()
 		DiscoverLocationOverwrites();
 		if (userSettingsDocumentLoaded && userSettingsDocumentWritable && preservedUserSettingsRoot.is_object())
 			LoadLocationUserSettings(preservedUserSettingsRoot);
+		for (auto& [key, config] : locationSceneConfigs)
+			ApplyPresetPauses(config.entries);
 		RefreshTimeOfDayModes();
 		locationDataLoaded = true;
 		locationTargetsCached = false;
+		cachedLocationCatalog.reset();
 		MarkEntriesLoaded();
 		return true;
 	} catch (const std::exception& e) {
@@ -1156,33 +1365,17 @@ void SceneSettingsManager::LoadWeatherData()
 {
 	DiscoverWeatherOverwrites();
 	LoadWeatherUserSettings();
+	for (auto& [weatherId, config] : weatherSceneConfigs)
+		ApplyPresetPauses(config.entries);
 	RefreshTimeOfDayModes();
 }
 
 json SceneSettingsManager::GetTimeOfDayPeriodFallbackValue(const json& baseValue, const std::string& featureShortName,
 	const std::vector<std::string>& settingPath, const std::string& settingKey, int periodIndex) const
 {
-	const json* value = nullptr;
-	EntrySource source = EntrySource::Overwrite;
-	const auto period = static_cast<TimeOfDayPeriod>(periodIndex);
-
-	for (const auto& entry : GetEntries(SceneType::TimeOfDay)) {
-		// A tombstone supplies nothing; skipping it here lets a weather capture fall through to base.
-		if (!IsEntryActive(entry) || entry.period != period || entry.deleted ||
-			!IsSameSetting(entry, featureShortName, settingPath, settingKey))
-			continue;
-		if (!value || (entry.source == EntrySource::User && source != EntrySource::User)) {
-			value = &entry.value;
-			source = entry.source;
-		}
-	}
-
-	if (!value)
+	if (periodIndex < 0 || periodIndex >= kPeriodCount)
 		return baseValue;
-	if (!SceneBlend::IsBlendable(*value)) {
-		logger::warn("[SceneSettings] Time of day fallback value for '{}' is not blendable",
-			GetSettingLogName(featureShortName, settingPath, settingKey));
-		return baseValue;
-	}
-	return *value;
+	const auto& values = BuildTimeOfDayValueGroups();
+	const auto found = values.find({ featureShortName, settingPath, settingKey });
+	return found != values.end() ? found->second[static_cast<size_t>(periodIndex)].value_or(baseValue) : baseValue;
 }

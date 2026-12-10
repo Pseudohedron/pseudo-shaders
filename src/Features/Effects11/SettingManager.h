@@ -4,8 +4,7 @@
 #include <shared_mutex>
 #include <string_view>
 
-/** @brief Lets the string-keyed setting maps be probed with a string_view, so the per-frame
- *  lookups made with string literals never allocate a temporary std::string. */
+/** @brief Supports allocation-free setting lookups with string views. */
 struct SettingStringHash
 {
 	using is_transparent = void;
@@ -253,8 +252,7 @@ private:
 	std::vector<std::string> categoryOrder;
 	std::unordered_map<uint32_t, std::vector<SettingValue>> weatherData;
 	std::unordered_map<uint32_t, std::vector<SettingValue>> lastSavedWeatherData;
-	// Per setting, the periods each weather actually defines (in its file or by a UI edit). The others read the live
-	// enbseries.ini value rather than the copy snapshotted when the weather file was loaded.
+	// Undefined weather periods inherit live base settings instead of the values captured during loading.
 	std::unordered_map<uint32_t, std::vector<uint8_t>> weatherDefined;
 	std::unordered_map<uint32_t, std::vector<uint8_t>> lastSavedWeatherDefined;
 

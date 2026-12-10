@@ -4,6 +4,7 @@
 #include "ColorGrading.h"
 #include "Features/LinearLighting.h"
 #include "Features/PostProcessing.h"
+#include "GpuPass.h"
 #include "HistogramAutoExposure.h"
 #include "LensFlare.h"
 #include "LocalExposure.h"
@@ -11,8 +12,8 @@
 #include "PhysicalLens.h"
 
 #include "RasterPass.h"
-
 #include "ShaderCache.h"
+
 #include "State.h"
 #include "Util.h"
 
@@ -28,12 +29,12 @@ void Composite::UpdateAutoEnabled()
 	auto* exposure = owner->GetPipelineFeature<HistogramAutoExposure>(PostProcessing::FeaturePipelineIndex::AutoExposure);
 	auto* localExposure = owner->GetPipelineFeature<LocalExposure>(PostProcessing::FeaturePipelineIndex::LocalExposure);
 
-	enabled = globals::state->preExposure != 1.0f || (bloom && bloom->enabled) || (flare && flare->enabled) || (glare && glare->enabled) || (physicalLens && physicalLens->enabled) || (exposure && exposure->IsActive()) || (localExposure && localExposure->enabled);
+	enabled = globals::state->preExposure != 1.0f || (bloom && bloom->enabled) || (flare && flare->enabled) || (glare && glare->enabled) || (physicalLens && physicalLens->IsActive()) || (exposure && exposure->IsActive()) || (localExposure && localExposure->enabled);
 }
 
 void Composite::SetupResources()
 {
-	compositeCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<CompositeCB>(), "Composite Parameters");
+	compositeCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<CompositeCB>(), "PostProcessing::Composite::Constants");
 	CompileRasterShaders();
 }
 
@@ -51,6 +52,7 @@ void Composite::ClearShaderCache()
 		}
 	}
 
+	globals::shaderCache->ClearStandaloneComputeCache(L"PostProcessing/Composite");
 	CompileRasterShaders();
 }
 
@@ -93,10 +95,10 @@ void Composite::CompileRasterShaders(uint firstFlags, uint endFlags, Output outp
 
 void Composite::Draw(TextureInfo& inout_tex)
 {
-	Draw(inout_tex, nullptr, {});
+	Draw(inout_tex, nullptr, {}, {});
 }
 
-Composite::Output Composite::Draw(TextureInfo& inout_tex, ColorGrading* grading, ConversionTarget conversion)
+Composite::Output Composite::Draw(TextureInfo& inout_tex, ColorGrading* grading, ConversionTarget conversion, const DirectTargets& direct)
 {
 	if (!owner)
 		return Output::Composite;
@@ -110,11 +112,11 @@ Composite::Output Composite::Draw(TextureInfo& inout_tex, ColorGrading* grading,
 
 	bool hasBloom = bloom && bloom->enabled && bloom->GetBloomOutput().srv;
 	bool hasFlare = flare && flare->enabled && flare->GetGhostHaloOutput().srv;
-	bool hasPhysicalFlare = physicalLens && physicalLens->enabled && physicalLens->GetOutput().srv;
-	bool hasPhysicalLens = physicalLens && physicalLens->enabled && physicalLens->GetCameraMapSRV();
-	bool hasPhysicalWave = physicalLens && physicalLens->enabled && physicalLens->GetDiffractionCB();
+	bool hasPhysicalFlare = physicalLens && physicalLens->IsActive() && physicalLens->GetOutput().srv;
+	bool hasPhysicalLens = physicalLens && physicalLens->IsActive() && physicalLens->GetCameraMapSRV();
+	bool hasPhysicalWave = physicalLens && physicalLens->IsActive() && physicalLens->GetDiffractionCB();
 	bool hasGlare = glare && glare->enabled && glare->GetGlareOutput().srv;
-	bool hasExposure = exposure && exposure->IsActive() && exposure->GetAdaptationSRV();
+	bool hasExposure = exposure && exposure->HasActiveAdaptation();
 	bool hasLocalExposure = localExposure && localExposure->enabled && localExposure->GetLogLuminanceSRV();
 	bool hasPhysical = hasPhysicalFlare || hasPhysicalLens || hasPhysicalWave;
 
@@ -144,24 +146,19 @@ Composite::Output Composite::Draw(TextureInfo& inout_tex, ColorGrading* grading,
 	const bool linear = globals::features::linearLighting.IsLinearLightingActive();
 	Output output = Output::Composite;
 	Texture2D* target = nullptr;
-	const char* passName = "PostProcessing::Composite";
 	if (linear && grading && !grading->settings.skipLUT) {
 		CompileRasterShaders(flags, flags + 1, Output::Graded);
 		if (AllShadersReady({ &compositeShaders[ShaderIndex(flags, Output::Graded)] }) && grading->PrepareDraw()) {
 			target = owner->GetColorTarget(inout_tex.tex, DXGI_FORMAT_R16G16B16A16_FLOAT);
-			if (target) {
+			if (target)
 				output = Output::Graded;
-				passName = "PostProcessing::CompositeAndColorGrading";
-			}
 		}
 	} else if (linear && conversion.format != DXGI_FORMAT_UNKNOWN && conversion.constants) {
 		CompileRasterShaders(flags, flags + 1, Output::Converted);
 		if (AllShadersReady({ &compositeShaders[ShaderIndex(flags, Output::Converted)] })) {
 			target = owner->GetColorTarget(inout_tex.tex, conversion.format);
-			if (target) {
+			if (target)
 				output = Output::Converted;
-				passName = "PostProcessing::CompositeAndConvertToTarget";
-			}
 		}
 	}
 	if (!target) {
@@ -170,15 +167,29 @@ Composite::Output Composite::Draw(TextureInfo& inout_tex, ColorGrading* grading,
 			return Output::Composite;
 	}
 
+	const DirectTarget* gameTarget = nullptr;
+	if (output != Output::Composite) {
+		for (const auto& candidate : direct) {
+			if (candidate.texture != inout_tex.tex &&
+				PostProcessingRaster::IsDirectTarget(candidate.texture, candidate.view, target->desc.Width, target->desc.Height, target->desc.Format)) {
+				gameTarget = &candidate;
+				break;
+			}
+		}
+	}
+
 	const bool applyLUT = output == Output::Graded;
 	const bool convertOutput = output == Output::Converted;
-	auto state = globals::state;
 	auto context = globals::d3d::context;
+	// Declared before the pass so grading diagnostics stay outside its profiled GPU cost.
+	const SKSE::stl::scope_exit finishGrading([&] {
+		if (applyLUT)
+			grading->FinishDraw(gameTarget ? nullptr : target);
+	});
 
-	globals::profiler->BeginPass(passName);
-	state->BeginPerfEvent("Composite");
+	CS_GPU_PASS_INDEXED(static_cast<size_t>(output), "PostProcessing::Composite", "PostProcessing::CompositeAndColorGrading", "PostProcessing::CompositeAndConvertToTarget");
 	if (applyLUT)
-		grading->UpdateConstantsAndLUT();
+		grading->UpdateConstantsAndLUT(inout_tex.gamut);
 
 	ID3D11PixelShader* shader = compositeShaders[ShaderIndex(flags, output)].get();
 
@@ -289,7 +300,7 @@ Composite::Output Composite::Draw(TextureInfo& inout_tex, ColorGrading* grading,
 			context->PSSetConstantBuffers(0, 1, &conversion.constants);
 		}
 		context->PSSetShaderResources(0, srvCount, srvs.data());
-		pass.SetTargets({ target->rtv.get() }, (float)width, (float)height);
+		pass.SetTargets({ gameTarget ? gameTarget->view : target->rtv.get() }, (float)width, (float)height);
 		pass.SetShaders(owner->GetFullscreenVS(), shader);
 		pass.Draw();
 
@@ -298,10 +309,10 @@ Composite::Output Composite::Draw(TextureInfo& inout_tex, ColorGrading* grading,
 		context->PSSetShaderResources(0, srvCount, srvs.data());
 	}
 
-	inout_tex = { target->resource.get(), target->srv.get() };
-	state->EndPerfEvent();
-	globals::profiler->EndPass();
-	if (applyLUT)
-		grading->FinishDraw(*target);
+	const auto outputGamut = applyLUT ? grading->GetDisplayGamut() : inout_tex.gamut;
+	if (gameTarget)
+		inout_tex = { gameTarget->texture, gameTarget->srv, outputGamut };
+	else
+		inout_tex = { target->resource.get(), target->srv.get(), outputGamut };
 	return output;
 }

@@ -5,7 +5,7 @@
 #ifndef TERRAIN_VARIATION_HLSLI
 #define TERRAIN_VARIATION_HLSLI
 
-#include "Common/ColorManagement.hlsli"
+#include "Common/Color.hlsli"
 #include "Common/Math.hlsli"
 #include "Common/SharedData.hlsli"
 
@@ -104,9 +104,6 @@ inline float StochasticCornerWeight(float2 skewUV, float2 cell)
 // Near c1/c2 ties, fade w2 so the discarded corner cannot pop;
 // near c0/c1 ties, disable that fade so the primary swap stays symmetric.
 // Contrast exponent is 2, so weights are squared rather than pow()'d.
-// Corners are chosen once per 2x2 quad, so each tap's UV offset is constant across the quad and
-// Sample/SampleBias get clean implicit derivatives (hardware mip and anisotropic filtering).
-// Weights stay per pixel, evaluated against the quad's corners.
 inline StochasticOffsets ComputeStochasticOffsetsScaled(float2 uv, float scale, float2 pixelPos)
 {
 	STOCHASTIC_CORNERS(uv, scale)
@@ -115,12 +112,10 @@ inline StochasticOffsets ComputeStochasticOffsetsScaled(float2 uv, float scale, 
 	float4 tapCells = Math::QuadReadTopLeft(float4(c0.cell, c1.cell), quadPixel);
 	float2 droppedCell = Math::QuadReadTopLeft(c2.cell, quadPixel);
 
-	// Equal to c0.w, c1.w, c2.w on the top-left pixel.
 	float b1 = StochasticCornerWeight(skewUV, tapCells.xy);
 	float b2 = StochasticCornerWeight(skewUV, tapCells.zw);
 	float bDropped = StochasticCornerWeight(skewUV, droppedCell);
 
-	// The fade applies to whichever tap is weaker here, which can differ from the top-left pixel.
 	float hi = max(b1, b2);
 	float lo = min(b1, b2);
 	float rankFade = smoothstep(0.0, TAP_SWAP_FADE_WIDTH, lo - bDropped);
@@ -197,7 +192,7 @@ inline float4 StochasticBlendTwoSamples(float4 s1, float4 s2, float tap1Weight, 
 }
 
 // Stochastic sampling function for Terrain LOD & LOD Mask.
-inline float4 StochasticSampleLOD(float rnd, Texture2D tex, SamplerState samp, float2 uv, out float4 sampledColor)
+inline float4 StochasticSampleLOD(float rnd, Texture2D tex, SamplerState samp, float2 uv)
 {
 	float2 cellID = floor(uv * 255437.0);
 	float2 offset1 = hashLOD(cellID) * 0.08;
@@ -207,34 +202,27 @@ inline float4 StochasticSampleLOD(float rnd, Texture2D tex, SamplerState samp, f
 	float2 jitter = float2(rnd - 0.5, frac(rnd * STOCHASTIC_LOD_PHI) - 0.5);
 	float2 j1 = (offset1 + jitter) * 0.01;
 	float2 j2 = (offset2 + float2(jitter.y, -jitter.x)) * 0.01;
-	float4 s1 = tex.SampleBias(samp, uv + j1, SharedData::MipBias);
-	float4 s2 = tex.SampleBias(samp, uv + j2, SharedData::MipBias);
-
-	sampledColor = lerp(s2, s1, STOCHASTIC_LOD_BLEND);
-	s1 = ColorManagement::DiffuseToWorking(s1);
-	s2 = ColorManagement::DiffuseToWorking(s2);
+	float4 s1 = Color::DiffuseToWorking(tex.SampleBias(samp, uv + j1, SharedData::MipBias));
+	float4 s2 = Color::DiffuseToWorking(tex.SampleBias(samp, uv + j2, SharedData::MipBias));
 
 	// Simple 2-sample blend weighted toward first sample
 	return lerp(s2, s1, STOCHASTIC_LOD_BLEND);
 }
 
-// Height-aware blend of two color taps: luminance for RGB data, alpha when available.
 inline float4 StochasticBlendColorTaps(float4 s1, float4 s2, StochasticOffsets offsets, bool colorTexture = false, bool linearInput = false)
 {
-	// Height weights belong to the source data, independent of the working gamut.
-	float h1 = lerp(dot(s1.rgb, float3(0.2125, 0.7154, 0.0721)), s1.a, step(0.001, s1.a));
-	float h2 = lerp(dot(s2.rgb, float3(0.2125, 0.7154, 0.0721)), s2.a, step(0.001, s2.a));
-
+	// Height calculation - use luminance for RGB data, alpha when available
+	float h1 = lerp(dot(s1.rgb, Color::kRec709LuminanceWeights), s1.a, step(0.001, s1.a));
+	float h2 = lerp(dot(s2.rgb, Color::kRec709LuminanceWeights), s2.a, step(0.001, s2.a));
 	if (colorTexture) {
-		s1 = ColorManagement::DiffuseToWorking(s1, linearInput);
-		s2 = ColorManagement::DiffuseToWorking(s2, linearInput);
+		s1 = Color::DiffuseToWorking(s1, linearInput);
+		s2 = Color::DiffuseToWorking(s2, linearInput);
 	}
 
 	return StochasticBlendTwoSamples(s1, s2, offsets.tap1Weight, h1, h2);
 }
 
-// Main stochastic sampling functions. Offsets are constant per 2x2 quad, so the hardware
-// derives mip and anisotropic footprint from implicit derivatives as for a plain Sample.
+// Main stochastic sampling function
 inline float4 StochasticEffect(Texture2D tex, SamplerState samp, float2 uv, StochasticOffsets offsets)
 {
 	float4 s1 = tex.Sample(samp, uv + offsets.offset1);

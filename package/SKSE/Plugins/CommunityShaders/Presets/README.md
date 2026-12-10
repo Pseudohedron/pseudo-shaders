@@ -62,12 +62,8 @@ Presets/MyModpack/
 - It is not limited by the Scene Manager black/whitelists. Any setting a feature saves to `SettingsUser.json` can be set. Only per-feature files are read, so Menu, Advanced (compiler threads, log level, ...) and other global keys cannot be shipped this way; files that name an unknown feature, an unknown setting key or a value of the wrong type are skipped and reported under Feature Issues.
 - Enabled Baseline packs are remembered in the `Presets` section of `SettingsUser.json` and re-applied every launch, so the values win over saved settings until the user changes a setting themselves (their change is kept as a delta; a change back to the pack's own value is not, so removing the pack later takes that setting with it). **Remove Baseline** stops applying the pack right away: the settings it set fall back to the layers beneath, and the user's own changes stay.
 - Per-file `_metadata` holds `version` and `description`; `"enabled": false` keeps the file from loading.
-- Files left in `CommunityShaders/Overrides/` by older versions are no longer read; move them into a pack's `Baseline/` folder.
-- Author one from **Export Overwrite** (feature header or Scene Manager): tick _Save as Baseline preset pack_ and the selected settings are written to `Presets/<Mod Name>/Baseline/<Feature>.json` with a starter manifest.
-
-## Default packs
-
-`Default Physical Sky` ships with Physical Sky and `Default Post Processing` with Post Processing. At startup, the first of these whose `requiredFeatures` are all installed is applied (made active, its Baseline enabled and its `disableAtBoot` saved) the first time it becomes available, unless another preset or an Effects 11 Legacy install (`enbseries.ini` plus an `enbseries` folder) is in use. A better default replaces a lesser one in use. Each pack is applied at most once, so turning it off sticks; the packs already seen are kept as `defaultPacksSeen` in the `Presets` section of `SettingsUser.json`.
+- Open Shaders also reads existing `CommunityShaders/Overrides/` files; new preset packs use `Baseline/`.
+- Author one from **Feature Overrides > Export Settings**, or **Export to Preset** on a feature's right-side action rail. Choose the pack name and settings to write to `Presets/<Pack Name>/Baseline/<Feature>.json` with a starter manifest. Full scene presets export from the standalone Scene Manager page.
 
 ## Discovery
 
@@ -77,4 +73,4 @@ Packs are found under both the Data (VFS) path and the Community Shaders mod's o
 
 When present, `<PackId>.json` can set name, author, version, description, tags, artwork paths (`logo` / `cover` / `screenshots`, relative to the pack folder), and backend paths (`effects11.path`, `backends`). `type` (`CS`, `E11` or `Baseline`) sets which group the pack is listed under; without it the group is inferred from the payloads found. Applying always loads every payload present. Without metadata the UI uses the folder name, ReadMe text, and inferred E11/CS Presets content and artwork.
 
-`sceneControl` (feature short name to `true`) hands features Effects 11 replaces back to Community Shaders. It is the pack's default: the user's own choice for the pack is kept in `SettingsUser.json`, and the manifest is never rewritten for it.
+`sceneControl` (feature short name to `true`) hands features Effects 11 replaces back to Community Shaders. It is the pack's default: the user's own choice for the pack is kept in `SettingsUser.json`, and the manifest is never rewritten for it. In the menu, **Control with Open Shaders** on the feature page, or in the Home page's Needs Attention list, makes the same choice. Physical Sky is not offered there, because it also needs the Post Processing pipeline.

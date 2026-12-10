@@ -1,6 +1,10 @@
 #pragma once
 
 #include "Buffer.h"
+#include "Utils/FrameLatch.h"
+#include "Utils/RainMath.h"
+
+#include <unordered_set>
 
 /** @brief Adds dynamic weather-driven wetness, puddle formation, shore wetness, and raindrop effects. */
 struct WetnessEffects : Feature
@@ -20,12 +24,12 @@ public:
 	/** @brief Returns a summary description and list of key features for the UI. */
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
 	{
-		return { T("feature.wetness_effects.description", "Adds realistic wetness effects including rain-based surface wetness, puddle formation, shore wetness, and dynamic raindrop effects for enhanced weather immersion."),
+		return { T("feature.wetness_effects.description", "Adds weather-driven environmental wetness plus model-attached water drops and trails on characters."),
 			{ T("feature.wetness_effects.key_feature_1", "Dynamic surface wetness based on weather conditions"),
 				T("feature.wetness_effects.key_feature_2", "Realistic puddle formation and shore wetness effects"),
 				T("feature.wetness_effects.key_feature_3", "Animated raindrop effects with splashes and ripples"),
 				T("feature.wetness_effects.key_feature_4", "Configurable wetness intensity and weather transitions"),
-				T("feature.wetness_effects.key_feature_5", "Support for skin wetness and material-specific responses") } };
+				T("feature.wetness_effects.key_feature_5", "Model-attached character droplets, trails, and wet-surface lighting") } };
 	};
 
 	bool HasShaderDefine(RE::BSShader::Type) override { return true; };
@@ -36,12 +40,13 @@ public:
 		float MaxRainWetness = 1.0f;
 		float MaxPuddleWetness = 1.5f;
 		float MaxShoreWetness = 1.0f;
+		float GrassWetnessRoughness = 0.12f;
 		uint ShoreRange = 32;
 		float PuddleRadius = 1.0f;
 		float PuddleMaxAngle = 0.95f;
 		float PuddleMinWetness = 0.85f;
 		float MinRainWetness = 0.65f;
-		float SkinWetness = 0.95f;
+		float HairWetness = 0.5f;
 		float WeatherTransitionSpeed = 3.0f;
 
 		// Raindrop fx settings
@@ -61,6 +66,20 @@ public:
 		float RippleRadius = 1.f;
 		float RippleBreadth = .5f;
 		float RippleLifetime = .5f;
+
+		uint EnableCharacterRainSpots = true;
+		float CharacterSpotDensity = 1.0f;
+		float CharacterSpotRadius = 0.75f;
+		float CharacterSpotStrength = 1.0f;
+		float CharacterSpotRoughness = 0.1f;
+		float CharacterSpotNormalStrength = 0.75f;
+		uint CharacterSpotDebug = 0u;
+		float CharacterCoatIntensity = 5.0f;
+		float CharacterWetSheen = 0.55f;
+		float CharacterRainActivityMultiplier = 2.5f;
+		// Used by CPU wetness decay; retained here to preserve the mirrored settings layout.
+		float CharacterDryTime = 10.0f;
+		uint EnableWeaponRainDrops = true;
 		float WallRainDensity = 1.0f;
 		float WallRainDropSize = 1.0f;
 		float WallRainSpeed = 1.0f;
@@ -68,9 +87,23 @@ public:
 		float WallRainNormalStrength = 2.0f;
 		float WallRainWetness = 1.0f;
 		float WallRainDarkening = 0.65f;
-		uint EnableWallRain = true;
+		uint EnableWallRain = false;
 		float WallRainTrailLength = 1.0f;
 	};
+
+	/** @brief Stable debug-mode ordering shared by the character-rain UI and frame upload. */
+	enum class CharacterDebugMode : std::uint32_t
+	{
+		Shading,
+		Combined,
+		Settled,
+		Impacts,
+		Flow,
+		Surfaces,
+		Weapons,
+		Count
+	};
+	static_assert(sizeof(Settings) == 196);
 
 	struct alignas(16) PerFrame
 	{
@@ -80,11 +113,14 @@ public:
 		float Wetness;
 		float PuddleWetness;
 		Settings settings;
+		float CharacterImpactIntensity;
+		float CharacterRetainedWetness;
+		float2 CharacterStatePadding;
+		float TailPadding[3]{};
 	};
 	STATIC_ASSERT_ALIGNAS_16(PerFrame);
-	static_assert(sizeof(Settings) == 144);
 	static_assert(offsetof(PerFrame, settings) == 80);
-	static_assert(sizeof(PerFrame) == 224);
+	static_assert(sizeof(PerFrame) == 304);
 
 	struct DebugSettings
 	{
@@ -120,16 +156,26 @@ public:
 	static constexpr ClimatePreset defaultPreset = ClimatePreset::NordicStandard;
 	ClimatePreset climatePreset = defaultPreset;
 
-	/** @brief Builds the per-frame constant buffer data including weather state and settings. */
-	PerFrame GetCommonBufferData() const;
+	struct RainAnalysis
+	{
+		Util::Rain::RainStrength strength = Util::Rain::RainStrength::None;
+		bool thunderstorm = false;
+	};
 
-	/** @brief Advances the rain animation clock; runs once per frame, however often the feature buffer is rebuilt. */
-	virtual void Reset() override;
+	/**
+	 * @brief Builds the per-frame constant buffer data including weather state and settings.
+	 * Animation and retained-wetness state advance at most once per rendered frame, however often this is called.
+	 */
+	PerFrame GetCommonBufferData(RainAnalysis* rainAnalysis = nullptr) const;
 
 	/** @brief Updates wetness state and binds the per-frame constant buffer. */
 	virtual void Prepass() override;
 	/** @brief Detects Splashes of Storms mod presence for compatibility handling. */
 	virtual void PostPostLoad() override;
+	/** @brief Registers character geometry listeners and calibrates rain density after data loading. */
+	virtual void DataLoaded() override;
+	/** @brief Queues actors already loaded with the current save. */
+	virtual void GameLoaded() override;
 
 	/** @brief Draws the ImGui settings panel for wetness effects configuration. */
 	virtual void DrawSettings() override;
@@ -141,24 +187,11 @@ public:
 
 	virtual void RestoreDefaultSettings() override;
 
+	virtual bool SupportsVR() override { return true; };
+
 	/** @brief Returns the weather analysis configuration for the debug weather analysis panel. */
-	virtual WeatherAnalysisConfig GetWeatherAnalysisConfig() const override
-	{
-		return WeatherAnalysisConfig("Rain & Wetness Analysis", [this]() {
-			this->DrawWeatherAnalysis();
-		});
-	}
+	virtual WeatherAnalysisConfig GetWeatherAnalysisConfig() const override;
 
-	// Constants and utilities for rain intensity calculations
-	static constexpr float MAX_RAIN_PARTICLE_DENSITY = 3.0f;
-
-	/**
-	 * @brief Extracts rain intensity from the active precipitation geometry and weather.
-	 * @param precipObject The precipitation particle geometry.
-	 * @param weather The current weather form.
-	 * @return Normalized rain intensity in the range [0, 1].
-	 */
-	static float GetRainIntensity(RE::NiPointer<RE::BSGeometry> precipObject, RE::TESWeather* weather);
 	/**
 	 * @brief Calculates the precipitation rate in mm/hr from raindrop shader parameters.
 	 * @param raindropChance Probability of a raindrop spawning per grid cell per interval.
@@ -187,19 +220,36 @@ public:
 	bool DoesCurrentSettingsMatchPreset(ClimatePreset preset) const;
 	/** @brief Detects which climate preset matches the current settings, if any. */
 	void DetectCurrentPreset();
+	/** @brief Returns whether render-pass geometry needs character rain surface classification. */
+	bool ShouldClassifyCharacterRainSurfaces() const
+	{
+		return loaded && classifyCharacterRainSurfaces;
+	}
 
 private:
+	/** @brief Collects authored densities from rain weathers in loaded climate and region weather lists. */
+	void CalibrateRainDensity();
+
+	/** @brief Draws the environment wetness settings. */
+	void DrawEnvironmentWetnessSettings();
+
+	/** @brief Draws the character rain spot and wetness settings. */
+	void DrawCharacterRainSettings();
+
+	/** @brief Restores character rain settings to their default values. */
+	void RestoreCharacterRainDefaults();
+
+	/** @brief Updates character rain parameters for the current frame. */
+	void UpdateCharacterRainData(PerFrame& a_data) const;
+
+	/** @brief Draws the weather analysis debug interface. */
 	void DrawWeatherAnalysis() const;
 
-	size_t rainTimer = 0;  // microseconds; size_t for precision
+	mutable float characterSurfaceWetness = 0.0f;
+	mutable bool classifyCharacterRainSurfaces = false;
+	mutable Util::FrameLatch characterWetnessFrame;
+	mutable Util::FrameLatch rainTimerFrame;
+	Util::Rain::DensityRange regularRainDensity;
+	std::unordered_set<RE::FormID> regularRainWeathers;
 	bool splashesOfStormsLoaded = false;
-
-	// Weather wetness calculation result for debug display
-	struct WeatherWetnessResult
-	{
-		float wetness = 0.0f;
-		float puddleWetness = 0.0f;
-	};
-
-	WeatherWetnessResult CalculateWeatherWetness(RE::TESWeather* weather, float weatherPct, bool isCurrentWeather) const;
 };

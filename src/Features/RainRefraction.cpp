@@ -2,10 +2,6 @@
 
 #include <DirectXTex.h>
 
-#include "Effects11.h"
-#include "Effects11/EffectManager.h"
-#include "Effects11/SettingManager.h"
-
 #include "I18n/I18n.h"
 #include "Menu.h"
 #include "ShaderCache.h"
@@ -16,11 +12,16 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	RainRefraction::Settings,
 	Enable,
 	MotionStretch,
-	MotionTransparency)
+	MotionTransparency,
+	WindInfluence,
+	CurtainStrength,
+	CurtainScale,
+	WindResponseSeconds)
 
 namespace
 {
 	constexpr auto kDefaultRaindropsPath = L"Data\\Shaders\\RainRefraction\\Raindrops.png";
+	constexpr uint32_t kRainRenderPass = 0x5C00006A;
 
 	/** @brief Loads a raindrop normal map (RGB normal, A coverage) as a mipmapped BC7 texture named a_name. */
 	RainRefraction::RaindropTexture LoadRaindropTexture(const std::filesystem::path& a_path, const char* a_name)
@@ -93,24 +94,49 @@ namespace
 
 void RainRefraction::DrawSettings()
 {
-	const Util::LockedSection enbLock(IsManagedByENB(),
-		T("common.settings_managed_by_enb", "This setting is managed by Effects 11."));
+	const auto drawUserOwned = [&]() {
+		ImGui::SliderFloat(T(TKEY("wind_influence"), "Wind Influence"), &settings.WindInfluence, 0.0f, kMaxWindInfluence, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("wind_influence_tooltip"), "How strongly gusts and transient wind from the Wind feature push and slant the rain.\n0 keeps the vanilla uniform wind; applies to vanilla and refractive rain alike."));
+		}
+		ImGui::SliderFloat(T(TKEY("curtain_strength"), "Curtain Strength"), &settings.CurtainStrength, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("curtain_strength_tooltip"), "Thins the rain into world-anchored sheets and clusters that drift with the wind.\n0 keeps the uniform vanilla field; higher values leave clearer gaps between the sheets."));
+		}
+		if (globals::state->IsDeveloperMode()) {
+			ImGui::SliderFloat(T(TKEY("curtain_scale"), "Curtain Scale"), &settings.CurtainScale, kMinCurtainScale, kMaxCurtainScale, "%.0f", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T(TKEY("curtain_scale_tooltip"), "Size of the rain sheets in game units."));
+			}
+		}
+		ImGui::SliderFloat(T(TKEY("wind_response"), "Wind Response Time"), &settings.WindResponseSeconds, 0.0f, kMaxWindResponseSeconds, "%.2f s", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("wind_response_tooltip"), "How long the rain takes to follow a change in the wind, as raindrops have inertia.\n0 follows the wind instantly."));
+		}
+	};
 
-	if (!defaultRaindrops.status.empty())
-		Util::Text::WrappedWarning("%s", defaultRaindrops.status.c_str());
+	{
+		const auto* lockReason = Feature::FindSettingsLockReason(GetShortName());
+		const Util::LockedSection enbLock(lockReason != nullptr, lockReason);
 
-	ImGui::Checkbox(T(TKEY("enable"), "Enable"), &settings.Enable);
-	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("enable_tooltip"), "Renders rain as refractive drops. Requires Dynamic Cubemaps."));
+		if (!defaultRaindrops.status.empty())
+			Util::Text::WrappedWarning("%s", defaultRaindrops.status.c_str());
+
+		ImGui::Checkbox(T(TKEY("enable"), "Enable"), &settings.Enable);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("enable_tooltip"), "Renders rain as refractive drops. Requires Dynamic Cubemaps."));
+		}
+		ImGui::SliderFloat(T(TKEY("motion_stretch"), "Motion Stretch"), &settings.MotionStretch, kMinMotionStretch, kMaxMotionStretch, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("motion_stretch_tooltip"), "How far drops stretch along their fall velocity.\nLow values give round drops, 1 = vanilla streak length, higher values stretch further."));
+		}
+		ImGui::SliderFloat(T(TKEY("motion_transparency"), "Motion Transparency"), &settings.MotionTransparency, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("motion_transparency_tooltip"), "Fades the drops; higher values make rain more transparent."));
+		}
 	}
-	ImGui::SliderFloat(T(TKEY("motion_stretch"), "Motion Stretch"), &settings.MotionStretch, kMinMotionStretch, kMaxMotionStretch, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("motion_stretch_tooltip"), "How far drops stretch along their fall velocity.\nLow values give round drops, 1 = vanilla streak length, higher values stretch further."));
-	}
-	ImGui::SliderFloat(T(TKEY("motion_transparency"), "Motion Transparency"), &settings.MotionTransparency, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("motion_transparency_tooltip"), "Fades the drops; higher values make rain more transparent."));
-	}
+	ImGui::SeparatorText(T("feature.wind.name", "Wind"));
+	drawUserOwned();
 }
 
 #undef I18N_KEY_PREFIX
@@ -120,6 +146,10 @@ void RainRefraction::LoadSettings(json& o_json)
 	settings = o_json;
 	settings.MotionStretch = std::clamp(settings.MotionStretch, kMinMotionStretch, kMaxMotionStretch);
 	settings.MotionTransparency = std::clamp(settings.MotionTransparency, 0.0f, 1.0f);
+	settings.WindInfluence = std::clamp(settings.WindInfluence, 0.0f, kMaxWindInfluence);
+	settings.CurtainStrength = std::clamp(settings.CurtainStrength, 0.0f, 1.0f);
+	settings.CurtainScale = std::clamp(settings.CurtainScale, kMinCurtainScale, kMaxCurtainScale);
+	settings.WindResponseSeconds = std::clamp(settings.WindResponseSeconds, 0.0f, kMaxWindResponseSeconds);
 }
 
 void RainRefraction::SaveSettings(json& o_json)
@@ -157,10 +187,14 @@ void RainRefraction::LoadPresetRaindrops(const std::filesystem::path& a_presetPa
 	presetRaindrops = LoadRaindropTexture(a_presetPath / "enbraindrops.png", "RainRefraction::PresetRaindrops");
 }
 
+void RainRefraction::SetPresetResolver(PresetResolver a_resolver)
+{
+	presetResolver = std::move(a_resolver);
+}
+
 bool RainRefraction::IsManagedByENB() const
 {
-	const auto& effects11 = globals::features::effects11;
-	return effects11.loaded && effects11.enableEffect;
+	return presetManaged;
 }
 
 ID3D11ShaderResourceView* RainRefraction::GetRaindropSRV() const
@@ -172,11 +206,6 @@ ID3D11ShaderResourceView* RainRefraction::GetRaindropSRV() const
 
 RainRefraction::PerFrame RainRefraction::GetCommonBufferData()
 {
-	// Effects 11 resolves its active state and time of day on first use each frame
-	auto& effects11 = globals::features::effects11;
-	if (effects11.loaded)
-		effects11.CheckCommonData();
-
 	if (!perFrameCacheChecker.IsNewFrame())
 		return perFrameCache;
 
@@ -186,19 +215,32 @@ RainRefraction::PerFrame RainRefraction::GetCommonBufferData()
 		.MotionTransparency = settings.MotionTransparency
 	};
 
-	if (IsManagedByENB()) {
-		auto& settingManager = SettingManager::GetSingleton();
-		data.Enable = settingManager.GetValue<bool>(EffectManager::GetSingleton().ids.enableRain);
-		data.MotionStretch = settingManager.GetInterpolatedTimeOfDayValue("MotionStretch", "RAIN");
-		data.MotionTransparency = settingManager.GetInterpolatedTimeOfDayValue("MotionTransparency", "RAIN");
-	}
+	const auto preset = presetResolver ? presetResolver() : std::nullopt;
+	presetManaged = preset.has_value();
+	if (preset)
+		data = *preset;
 	data.Enable = data.Enable && GetRaindropSRV() && alphaBlendState;
+	data.WindInfluence = settings.WindInfluence;
+	data.WindResponseSeconds = settings.WindResponseSeconds;
+	data.FallSpeed = GetWeatherFallSpeed();
+	data.CurtainStrength = settings.CurtainStrength;
+	data.CurtainScale = settings.CurtainScale;
 	const auto& footprint = IsManagedByENB() && presetRaindrops.srv ? presetRaindrops.footprint : defaultRaindrops.footprint;
 	data.TextureBounds = float4{ footprint.uvBounds[0], footprint.uvBounds[1], footprint.uvBounds[2], footprint.uvBounds[3] };
 	data.TextureRadiusScale = float2{ footprint.radiusScale[0], footprint.radiusScale[1] };
 
 	perFrameCache = data;
 	return data;
+}
+
+float RainRefraction::GetWeatherFallSpeed() const
+{
+	const auto* sky = globals::game::sky;
+	const auto* weather = sky ? sky->currentWeather : nullptr;
+	if (!weather || !weather->precipitationData)
+		return kFallbackRainFallSpeed;
+	const float gravity = weather->precipitationData->GetSettingValue(RE::BGSShaderParticleGeometryData::DataID::kGravityVelocity).f;
+	return std::isfinite(gravity) && gravity >= kMinRainFallSpeed ? gravity : kFallbackRainFallSpeed;
 }
 
 bool RainRefraction::IsRefractiveRainPass()
@@ -218,11 +260,105 @@ void RainRefraction::ModifyParticle()
 	auto context = globals::d3d::context;
 	ID3D11Buffer* cbs[] = { globals::state->sharedDataCB->CB(), globals::state->featureDataCB->CB() };
 	context->VSSetConstantBuffers(5, 2, cbs);
-	if (!perFrameCache.Enable)
-		return;
+	if (IsRefractiveRainPass()) {
+		ID3D11ShaderResourceView* srv = GetRaindropSRV();
+		context->PSSetShaderResources(80, 1, &srv);
+		CaptureSceneColor();
+	}
+	BindRenderSpace(Util::ConvertToDynamic(globals::state->screenSize), { 1, 1 }, false);
+}
 
-	ID3D11ShaderResourceView* srv = GetRaindropSRV();
-	context->PSSetShaderResources(80, 1, &srv);
+bool RainRefraction::CaptureSceneColor()
+{
+	if (sceneFrame == globals::state->frameCount)
+		return true;
+	if (sceneCopyFailed || drawDataFailed)
+		return false;
+	auto* source = Util::AsReal(globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGET::kMAIN].texture);
+	if (!source)
+		return false;
+	D3D11_TEXTURE2D_DESC desc{};
+	source->GetDesc(&desc);
+	if (desc.SampleDesc.Count != 1)
+		return false;
+	try {
+		if (!sceneColor || sceneColor->desc.Width != desc.Width || sceneColor->desc.Height != desc.Height || sceneColor->desc.Format != desc.Format) {
+			desc.MipLevels = 1;
+			desc.ArraySize = 1;
+			desc.Usage = D3D11_USAGE_DEFAULT;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			desc.CPUAccessFlags = 0;
+			desc.MiscFlags = 0;
+			auto next = std::make_unique<Texture2D>(desc, "RainRefraction::SceneColor");
+			next->CreateSRV({ .Format = desc.Format, .ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D, .Texture2D = { .MipLevels = 1 } });
+			sceneColor = std::move(next);
+		}
+		CS_GPU_PASS("RainRefraction::CaptureScene");
+		auto* context = globals::d3d::context;
+		ID3D11ShaderResourceView* nullSRV = nullptr;
+		context->PSSetShaderResources(81, 1, &nullSRV);
+		const auto renderSize = Util::ConvertToDynamic(globals::state->screenSize);
+		const D3D11_BOX region{ 0, 0, 0, std::min(desc.Width, static_cast<UINT>(std::round(renderSize.x))), std::min(desc.Height, static_cast<UINT>(std::round(renderSize.y))), 1 };
+		context->CopySubresourceRegion(sceneColor->resource.get(), 0, 0, 0, 0, source, 0, &region);
+		sceneFrame = globals::state->frameCount;
+		return true;
+	} catch (const std::exception& error) {
+		logger::error("[Rain Refraction] Scene refraction unavailable: {}", error.what());
+		sceneCopyFailed = true;
+		return false;
+	}
+}
+
+bool RainRefraction::BindRenderSpace(float2 a_rasterSize, float2 a_sourceScale, bool a_testDepth)
+{
+	auto* context = globals::d3d::context;
+	ID3D11Buffer* cb = nullptr;
+	ID3D11ShaderResourceView* srv = nullptr;
+	if (!drawDataFailed) {
+		try {
+			const DrawData next{ a_sourceScale, a_rasterSize, a_testDepth, sceneFrame == globals::state->frameCount };
+			const auto index = a_testDepth ? 1u : 0u;
+			auto& buffer = drawCB[index];
+			if (!buffer) {
+				buffer = std::make_unique<ConstantBuffer>(ConstantBufferDesc<DrawData>(), a_testDepth ? "RainRefraction::DisplayDrawData" : "RainRefraction::DrawData");
+				buffer->Update(next);
+			} else if (std::memcmp(&next, &drawData[index], sizeof(next)) != 0) {
+				buffer->Update(next);
+			}
+			drawData[index] = next;
+			cb = buffer->CB();
+			srv = next.sceneAvailable ? sceneColor->srv.get() : nullptr;
+		} catch (const std::exception& error) {
+			logger::error("[Rain Refraction] Rain draw data unavailable: {}", error.what());
+			drawDataFailed = true;
+		}
+	}
+	context->VSSetConstantBuffers(7, 1, &cb);
+	context->PSSetConstantBuffers(7, 1, &cb);
+	context->PSSetShaderResources(81, 1, &srv);
+	if (!cb)
+		context->PSSetShaderResources(82, 1, &srv);
+	return cb != nullptr;
+}
+
+void RainRefraction::ClearShaderCache()
+{
+	sceneColor.reset();
+	drawCB = {};
+	drawData = {};
+	sceneFrame = UINT32_MAX;
+	sceneCopyFailed = false;
+	drawDataFailed = false;
+}
+
+std::function<void()> RainRefraction::OnRenderPassBegin(const RE::BSRenderPass* a_pass)
+{
+	if (!a_pass || !a_pass->shader || a_pass->shader->shaderType.get() != RE::BSShader::Type::Particle ||
+		a_pass->passEnum != kRainRenderPass || particlePass)
+		return nullptr;
+	[[maybe_unused]] static const bool registered = GpuPassCapabilities::Register("RainRefraction::Particles");
+	particlePass.emplace("RainRefraction::Particles", GpuPassSpan::Spanning);
+	return [this]() { particlePass.reset(); };
 }
 
 void RainRefraction::ParticleShaderHacks()

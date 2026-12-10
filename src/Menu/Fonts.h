@@ -19,6 +19,8 @@ namespace MenuFonts
 	void NormalizeFontRoles(Menu::ThemeSettings& theme, bool themeProvidedFontRoles);
 	const FontRoleSettings& GetDefaultRole(FontRole role);
 	std::string BuildFontSignature(const Menu::ThemeSettings& theme, float baseFontSize);
+	/** @brief Returns a semibold variant of the theme's Body font at the same size. */
+	[[nodiscard]] ImFont* GetSectionHeadingFont();
 
 	/**
 	 * @brief RAII guard for pushing/popping an arbitrary ImGui font.
@@ -76,6 +78,9 @@ namespace MenuFonts
 	 * @return true if the tab is selected and visible, false otherwise
 	 */
 	bool BeginTabItemWithFont(const char* label, FontRole role, ImGuiTabItemFlags flags = ImGuiTabItemFlags_None);
+
+	/** @brief Ends the current pill or standard tab item. */
+	void EndTabItem();
 
 	/**
 	 * @brief Loads catalog fonts into the current ImGui atlas for selector previews.

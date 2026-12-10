@@ -34,9 +34,47 @@ void DeveloperTools::Load()
 	globals::features::renderDoc.Load();
 }
 
-void DeveloperTools::DataLoaded()
+void DeveloperTools::PostPostLoad()
 {
-	globals::features::remoteControl.DataLoaded();
+	globals::features::remoteControl.PostPostLoad();
+}
+
+void DeveloperTools::SetupResources()
+{
+	globals::features::renderDoc.SetupResources();
+}
+
+void DeveloperTools::MigrateLegacySettings(json& config) const
+{
+	const auto legacy = config.find("RenderDoc");
+	if (legacy == config.end() || !legacy->is_object())
+		return;
+	auto& tools = config["Developer Tools"];
+	if (!tools.is_object())
+		tools = json::object();
+	if (!tools.contains("RenderDoc"))
+		tools["RenderDoc"] = *legacy;
+	config.erase("RenderDoc");
+}
+
+std::span<const Util::Settings::RestartFieldInfo> DeveloperTools::GetRestartRequiredFields() const
+{
+	return globals::features::renderDoc.GetRestartRequiredFields();
+}
+
+const void* DeveloperTools::GetBootValue(std::string_view key) const
+{
+	return globals::features::renderDoc.GetBootValue(key);
+}
+
+const void* DeveloperTools::GetSettingsBlob() const
+{
+	return globals::features::renderDoc.GetSettingsBlob();
+}
+
+size_t DeveloperTools::GetSettingsBlobSize() const
+{
+	return globals::features::renderDoc.GetSettingsBlobSize();
 }
 
 void DeveloperTools::SaveSettings(json& o_json)
@@ -70,10 +108,10 @@ std::vector<Feature::SettingSearchEntry> DeveloperTools::GetSettingsSearchEntrie
 	};
 	// The RenderDoc card draws Capture Frames only while capture is enabled and RenderDoc is loaded.
 	const auto& renderDoc = globals::features::renderDoc;
-	if (renderDoc.enableRenderDocCapture && renderDoc.IsAvailable())
+	if (renderDoc.IsCaptureEnabled() && renderDoc.IsAvailable())
 		entries.push_back({ "capture_frames", T("feature.renderdoc.capture_frames", "Capture Frames"), "RenderDoc Capture Frames", select(Tool::RenderDoc) });
 	entries.push_back({ "nsight", T(TKEY("nsight"), "Nsight Perf"), "NvPerf GPU counters", select(Tool::NsightPerf) });
-	entries.push_back({ "devbench", T(TKEY("devbench"), "devbench"), T(TKEY("devbench_blurb"), "Drive Community Shaders from AI assistants over MCP and REST."), select(Tool::DevBench) });
+	entries.push_back({ "devbench", T(TKEY("devbench"), "devbench"), T(TKEY("devbench_blurb"), "Drive {brand} from AI assistants over MCP and REST."), select(Tool::DevBench) });
 	return entries;
 }
 
@@ -88,7 +126,7 @@ void DeveloperTools::DrawSettings()
 	auto& renderDoc = globals::features::renderDoc;
 	auto& remoteControl = globals::features::remoteControl;
 
-	ImGui::TextWrapped("%s", T(TKEY("intro"), "Tools for capturing, profiling and remotely driving Community Shaders. Pick a tool to open its settings."));
+	ImGui::TextWrapped("%s", T(TKEY("intro"), "Tools for capturing, profiling and remotely driving {brand}. Pick a tool to open its settings."));
 	ImGui::Spacing();
 
 	// RenderDoc: the status line's action moves it to the next state, or captures once it is running
@@ -98,7 +136,7 @@ void DeveloperTools::DrawSettings()
 	renderDocCard.title = T(TKEY("renderdoc"), "RenderDoc");
 	renderDocCard.description = T(TKEY("renderdoc_blurb"), "Frame captures for debugging rendering issues.");
 	const std::string captureLabel = std::format("{} (F12)", T(TKEY("renderdoc_capture"), "Capture frame"));
-	const bool renderDocActive = renderDoc.IsAvailable() && renderDoc.enableRenderDocCapture;
+	const bool renderDocActive = renderDoc.IsAvailable() && renderDoc.IsCaptureEnabled();
 	if (renderDocActive) {
 		renderDocCard.status = T(TKEY("renderdoc_active"), "Capture active");
 		renderDocCard.statusColor = palette.SuccessColor;
@@ -109,7 +147,7 @@ void DeveloperTools::DrawSettings()
 		renderDocCard.statusColor = palette.Warning;
 		renderDocCard.action = T(TKEY("renderdoc_keep_on"), "Keep enabled");
 		renderDocCard.actionTooltip = T(TKEY("renderdoc_keep_on_tooltip"), "Leave capture on, so nothing changes at the next start.");
-	} else if (renderDoc.enableRenderDocCapture) {
+	} else if (renderDoc.IsCaptureEnabled()) {
 		renderDocCard.status = T(TKEY("renderdoc_restart_enable"), "Restart to enable");
 		renderDocCard.statusColor = palette.RestartNeeded;
 		renderDocCard.action = T(TKEY("renderdoc_keep_off"), "Keep disabled");
@@ -155,7 +193,7 @@ void DeveloperTools::DrawSettings()
 	auto& devbenchCard = cards[static_cast<size_t>(Tool::DevBench)];
 	devbenchCard.icon = ICON_TI_ROBOT;
 	devbenchCard.title = T(TKEY("devbench"), "devbench");
-	devbenchCard.description = T(TKEY("devbench_blurb"), "Drive Community Shaders from AI assistants over MCP and REST.");
+	devbenchCard.description = T(TKEY("devbench_blurb"), "Drive {brand} from AI assistants over MCP and REST.");
 	const bool devbenchPresent = RemoteControl::IsDevBenchHostPresent();
 	const int devbenchPort = devbenchPresent ? RemoteControl::GetDevBenchPort() : 0;
 	const std::string devbenchConnected = devbenchPort > 0 ?
@@ -215,7 +253,7 @@ void DeveloperTools::DrawSettings()
 			if (renderDocActive) {
 				renderDoc.CaptureNow();
 			} else {
-				renderDoc.SetCaptureEnabled(!renderDoc.enableRenderDocCapture);
+				renderDoc.SetCaptureEnabled(!renderDoc.IsCaptureEnabled());
 				globals::state->InvalidateEditsUnderBaselines(this);
 				globals::state->CheckFeatureSettingsChanged(this);
 			}

@@ -1,13 +1,15 @@
 #include "Camera.h"
 
-#include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
+#include "Utils/SettingsControl.h"
 
 #include "Features/PostProcessing.h"
+#include "GpuPass.h"
 #include "I18n/I18n.h"
 #include "RasterPass.h"
 #include "ShaderCache.h"
 #include "State.h"
 #include "Util.h"
+#include "Utils/Game.h"
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	Camera::Settings,
@@ -29,7 +31,7 @@ void Camera::DrawSettings()
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::TextUnformatted(T("feature.post_processing.camera.lens_distortion_tooltip", "Positive values create barrel distortion; negative values create pincushion distortion. The mapping crops inward to avoid clamped edges."));
 
-	const auto* cam = owner ? owner->GetActivePhysicalCameraState() : nullptr;
+	const auto* cam = owner && !globals::game::isVR ? owner->GetActivePhysicalCameraState() : nullptr;
 	float lensFOV = settings.LensFOV;
 	if (cam)
 		lensFOV = cam->HorizontalFOVDeg;
@@ -38,11 +40,11 @@ void Camera::DrawSettings()
 		DrawCameraControlledNote(T("feature.post_processing.camera.physical_fov_controlled", "Projection FOV is currently controlled by Cinematic Camera."));
 	ImGui::BeginDisabled(cam != nullptr);
 	{
-		const SceneWidgetInterceptor::ProxyScope proxy(&settings.LensFOV, 1.0f);
+		const SettingsControl::ProxyScope proxy(&settings.LensFOV, 1.0f);
 		ImGui::SliderFloat(T("feature.post_processing.camera.lens_fov", "Projection FOV"), &lensFOV, 20.0f, 160.0f, "%.1f °");
 	}
 	ImGui::EndDisabled();
-	if (!cam && !SceneWidgetInterceptor::IsArmed())
+	if (!cam && !SettingsControl::IsReplicating())
 		settings.LensFOV = lensFOV;
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::TextUnformatted(T("feature.post_processing.camera.lens_fov_tooltip", "Horizontal FOV used to scale lens distortion. Follows Cinematic Camera while it is active."));
@@ -138,20 +140,12 @@ void Camera::SetupResources()
 void Camera::ClearShaderCache()
 {
 	BumpShaderGeneration();
-	const auto shaderPtrs = std::array{
-		&cameraPS,
-		&finishPS
-	};
-
 	{
 		std::lock_guard lock(shaderMutex);
-		for (auto shader : shaderPtrs)
-			if ((*shader)) {
-				(*shader)->Release();
-				shader->detach();
-			}
+		Util::ClearShaders<ID3D11PixelShader>({ cameraPS, finishPS });
 	}
 
+	globals::shaderCache->ClearStandaloneComputeCache(L"PostProcessing/Camera");
 	CompileRasterShaders();
 }
 
@@ -178,13 +172,14 @@ void Camera::Draw(TextureInfo& inout_tex)
 	if (!texOutput)
 		return;
 
-	globals::profiler->BeginPass("PostProcessing::Camera");
+	CS_GPU_PASS("PostProcessing::Camera");
 	auto context = globals::d3d::context;
 	float2 res = { (float)texOutput->desc.Width, (float)texOutput->desc.Height };
 	res = Util::ConvertToDynamic(res);
-	const float aspect = res.x / res.y;
+	const float eyeWidth = Util::EyeWidth(res.x);
+	const float aspect = eyeWidth / res.y;
 	const float cornerRadius = sqrt(aspect * aspect * 0.25f + 0.25f);
-	const auto* cam = owner ? owner->GetActivePhysicalCameraState() : nullptr;
+	const auto* cam = owner && !globals::game::isVR ? owner->GetActivePhysicalCameraState() : nullptr;
 	const float lensFOV = std::clamp(cam ? cam->HorizontalFOVDeg : settings.LensFOV, 20.0f, 160.0f);
 
 	CameraCB data = {
@@ -233,5 +228,4 @@ void Camera::Draw(TextureInfo& inout_tex)
 	}
 
 	inout_tex = { texOutput->resource.get(), texOutput->srv.get() };
-	globals::profiler->EndPass();
 }

@@ -112,7 +112,6 @@ void ReferenceEffectWidget::SaveSettings()
 	js["faceTarget"] = settings.faceTarget;
 	js["attachToCamera"] = settings.attachToCamera;
 	js["inheritRotation"] = settings.inheritRotation;
-	originalSettings = settings;
 }
 
 void ReferenceEffectWidget::ApplyChanges()

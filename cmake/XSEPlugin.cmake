@@ -18,7 +18,13 @@ configure_file(
 )
 
 configure_file(
-    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/version.rc.in
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildInfo.h.in
+    ${CMAKE_CURRENT_BINARY_DIR}/cmake/BuildInfo.h
+    @ONLY
+)
+
+configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/Version.rc.in
     ${CMAKE_CURRENT_BINARY_DIR}/cmake/version.rc
     @ONLY
 )
@@ -27,6 +33,7 @@ target_sources(
     "${PROJECT_NAME}"
     PRIVATE
         ${CMAKE_CURRENT_BINARY_DIR}/cmake/Plugin.h
+        ${CMAKE_CURRENT_BINARY_DIR}/cmake/BuildInfo.h
         ${CMAKE_CURRENT_BINARY_DIR}/cmake/version.rc
 )
 
@@ -107,6 +114,15 @@ if(MSVC)
         )
     endif()
 
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        string(
+            REPLACE "/fp:fast"
+            "/fp:precise"
+            SC_RELEASE_OPTS
+            "${SC_RELEASE_OPTS}"
+        )
+    endif()
+
     # Shipping: /Zi + /GL. Dev: /Z7 (no mspdbsrv PDB-lock contention across
     # parallel compiles). PR/CI: no compile-time debug info; the linker's
     # /DEBUG below still emits a public-symbols-only PDB.
@@ -144,6 +160,34 @@ if(MSVC)
             /Zc:wchar_t
             /wd4200 # nonstandard extension used : zero-sized array in struct/union
     )
+
+    if(CMAKE_HOST_UNIX OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        # clang-cl rejects some /Zc: flags above; /WX would otherwise
+        # hard-error on them.
+        target_compile_options(
+            "${PROJECT_NAME}"
+            PRIVATE -Wno-unused-command-line-argument
+        )
+
+        # cxx_std_23 doesn't reach _MSVC_LANG under this clang-cl, so MSVC
+        # STL's C++23 gates (e.g. std::to_underlying) stay closed without it.
+        target_compile_definitions("${PROJECT_NAME}" PRIVATE _MSVC_LANG=202302L)
+
+        # This LLVM's __cpuid rejects stb_image.h's SSE2 call form.
+        # STBI_NO_SIMD (stb_image.h's own escape hatch) falls back to scalar.
+        target_compile_definitions("${PROJECT_NAME}" PRIVATE STBI_NO_SIMD)
+
+        # /WX off: this preset proves the toolchain compiles, not that every
+        # warning matches native CI's compiler. /W4 keeps warnings visible.
+        target_compile_options("${PROJECT_NAME}" PRIVATE /WX-)
+    endif()
+
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND NOT CMAKE_HOST_UNIX)
+        target_compile_options(
+            "${PROJECT_NAME}"
+            PRIVATE -msse4.1 $<$<COMPILE_LANGUAGE:CXX>:-clang:-std=c++2c>
+        )
+    endif()
 
     # /MP (multi-process compilation) only for MSBuild; Ninja handles parallelism itself
     if(CMAKE_GENERATOR MATCHES "Visual Studio")
@@ -223,6 +267,7 @@ endif()
 
 set(CMAKE_MAP_IMPORTED_CONFIG_DEBUG Release)
 find_package(spdlog CONFIG REQUIRED)
+find_package(fmt CONFIG REQUIRED)
 
 target_include_directories(
     ${PROJECT_NAME}
@@ -231,3 +276,4 @@ target_include_directories(
 )
 
 target_link_libraries(${PROJECT_NAME} PUBLIC CommonLibSSE::CommonLibSSE)
+target_link_libraries(${PROJECT_NAME} PRIVATE fmt::fmt)

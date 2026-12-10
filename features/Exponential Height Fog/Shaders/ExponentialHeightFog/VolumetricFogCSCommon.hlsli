@@ -2,24 +2,26 @@
 #define __EXPONENTIAL_HEIGHT_FOG_VOLUMETRIC_CS_COMMON_HLSLI__
 
 #include "Common/FrameBuffer.hlsli"
+#include "Common/ReverseZ.hlsli"
+#include "Common/VR.hlsli"
 
 cbuffer VolumetricFogCB : register(b0)
 {
-	uint4 VolumetricFogGridSizeAndFlags;         // near volume
-	float4 VolumetricFogInvGridSizeAndNearFade;  // near volume
-	float4 VolumetricFogGridZParams;             // near volume
-	row_major float4x4 VolumetricFogClipToWorld;
+	uint4 VolumetricFogGridSizeAndFlags;
+	float4 VolumetricFogInvGridSizeAndNearFade;
+	float4 VolumetricFogGridZParams;
+	row_major float4x4 VolumetricFogClipToWorld[2];
 	float4 VolumetricFogFrameJitterOffsets[16];
 	float4 VolumetricFogHistoryParameters;
 	float4 VolumetricFogJitterParameters;
-	uint4 VolumetricFogFarGridSizeAndFlags;  // far volume (quarter lattice)
+	uint4 VolumetricFogFarGridSizeAndFlags;
 	float4 VolumetricFogFarInvGridSizeAndNearFade;
 	float4 VolumetricFogFarGridZParams;
-	float4 VolumetricFogFarRange;  // x = far volume start depth, y = far volume end depth, zw = unused
+	float4 VolumetricFogFarRange;
+	float4 VolumetricFogMistShapeParameters;
 };
 
 #if defined(VOLUMETRIC_FOG_FAR_GRID)
-// The far volume variant reads its own grid parameters from the same constant buffer.
 #	define VOLUMETRIC_FOG_FLAGS VolumetricFogFarGridSizeAndFlags.w
 #	define VOLUMETRIC_FOG_GRID_SIZE VolumetricFogFarGridSizeAndFlags.xyz
 #	define VOLUMETRIC_FOG_INV_GRID_SIZE VolumetricFogFarInvGridSizeAndNearFade.xyz
@@ -44,14 +46,14 @@ cbuffer VolumetricFogCB : register(b0)
 #define VolumetricFogHasSkylighting ((VOLUMETRIC_FOG_FLAGS & 8u) != 0u)
 #define VolumetricFogHasPrevConservativeDepth ((VOLUMETRIC_FOG_FLAGS & 16u) != 0u)
 #define VolumetricFogHasLocalLights ((VOLUMETRIC_FOG_FLAGS & 32u) != 0u)
-#define VolumetricFogHasLocalShadowCache ((VOLUMETRIC_FOG_FLAGS & 64u) != 0u)
-#define VolumetricFogHasEngineLocalShadows ((VOLUMETRIC_FOG_FLAGS & 128u) != 0u)
+#define VolumetricFogHasLocalShadows ((VOLUMETRIC_FOG_FLAGS & 64u) != 0u)
 #define VolumetricFogInvGridSize VOLUMETRIC_FOG_INV_GRID_SIZE
 #define VolumetricFogNearFadeInDistanceInv VOLUMETRIC_FOG_NEAR_FADE_INV
 #define VolumetricFogHistoryWeight VOLUMETRIC_FOG_HISTORY_WEIGHT
 #define VolumetricFogHistoryMissSampleCount max(1u, min(16u, (uint)(VolumetricFogHistoryParameters.y + 0.5f)))
 #define VolumetricFogSampleJitterMultiplier VolumetricFogJitterParameters.x
 #define VolumetricFogStateFrameIndexMod8 ((uint)(VolumetricFogJitterParameters.y + 0.5f))
+#define VolumetricFogMistDriftOffset VolumetricFogJitterParameters.zw
 #include "ExponentialHeightFog/VolumetricFogCommon.hlsli"
 
 namespace ExponentialHeightFog
@@ -61,15 +63,17 @@ namespace ExponentialHeightFog
 		return all(coord < VolumetricFogGridSize);
 	}
 
-	float3 ComputeCellWorldPosition(uint3 coord, float3 cellOffset, out float viewDepth)
+	float3 ComputeCellWorldPosition(uint3 coord, float3 cellOffset, out uint eyeIndex, out float viewDepth)
 	{
 		float2 volumeUV = (float2(coord.xy) + cellOffset.xy) * VolumetricFogInvGridSize.xy;
+		eyeIndex = Stereo::GetEyeIndexFromTexCoord((float2(coord.xy) + 0.5f) * VolumetricFogInvGridSize.xy);
+		float2 eyeUV = Stereo::ConvertFromStereoUV(volumeUV, eyeIndex);
 
 		viewDepth = ComputeVolumetricSliceDepth(max(float(coord.z) + cellOffset.z, 0.0f));
 
-		float2 ndc = volumeUV * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
-		float deviceZ = (SharedData::CameraData.x - SharedData::CameraData.w / viewDepth) / SharedData::CameraData.z;
-		float4 worldPosition = mul(VolumetricFogClipToWorld, float4(ndc, deviceZ, 1.0f));
+		float2 ndc = eyeUV * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
+		float deviceZ = FrameBuffer::ToNativeDepth((SharedData::CameraData.x - SharedData::CameraData.w / viewDepth) / SharedData::CameraData.z);
+		float4 worldPosition = mul(VolumetricFogClipToWorld[eyeIndex], float4(ndc, deviceZ, 1.0f));
 		return worldPosition.xyz / worldPosition.w;
 	}
 }

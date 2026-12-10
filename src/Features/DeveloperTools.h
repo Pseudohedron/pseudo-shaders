@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Feature.h"
+#include "Utils/BootSnapshot.h"
 
 #include <string>
 #include <string_view>
@@ -8,7 +9,7 @@
 #include <vector>
 
 /**
- * @brief Developer Tools: one menu entry for RenderDoc capture, Nsight Perf GPU counters and the devbench bridge.
+ * @brief Owns the lifecycle and settings for RenderDoc, Nsight Perf and the devbench bridge.
  *
  * The tools themselves live in the RenderDoc and RemoteControl components (globals::features::renderDoc /
  * remoteControl); this feature owns their lifecycle, settings and UI.
@@ -25,16 +26,24 @@ struct DeveloperTools : Feature
 	std::string GetShortName() override { return "DeveloperTools"; }
 	std::string_view GetCategory() const override { return FeatureCategories::kUtility; }
 	bool IsCore() const override { return true; }
+	bool IsInMenu() const override { return true; }
+	bool SupportsVR() override { return true; }
 	std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
 	{
-		return { T("feature.developer_tools.description", "Graphics debugging and profiling tools for Community Shaders development."),
+		return { T("feature.developer_tools.description", "Graphics debugging and profiling tools for {brand} development."),
 			{ T("feature.developer_tools.key_feature_1", "RenderDoc frame capture with automatic capture comments"),
 				T("feature.developer_tools.key_feature_2", "Nsight Perf GPU counters per render pass (NVIDIA)"),
-				T("feature.developer_tools.key_feature_3", "devbench bridge for driving Community Shaders over MCP and REST") } };
+				T("feature.developer_tools.key_feature_3", "devbench bridge for driving {brand} over MCP and REST") } };
 	}
 
 	void Load() override;
-	void DataLoaded() override;
+	void PostPostLoad() override;
+	void SetupResources() override;
+	void MigrateLegacySettings(json& config) const override;
+	std::span<const Util::Settings::RestartFieldInfo> GetRestartRequiredFields() const override;
+	const void* GetBootValue(std::string_view key) const override;
+	const void* GetSettingsBlob() const override;
+	size_t GetSettingsBlobSize() const override;
 
 	std::vector<SettingSearchEntry> GetSettingsSearchEntries() override;
 	void DrawSettings() override;

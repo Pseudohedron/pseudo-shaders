@@ -86,7 +86,7 @@ float3 GetTonemapFactorReinhard(float3 luminance, bool isHDR = false)
 float3 GetTonemapFactorHejlBurgessDawson(float3 luminance, bool isHDR = false)
 {
 	float3 tmp = max(0, luminance - 0.004);
-	float3 color = TransferFunctions::Gamma22ToLinear(((tmp * 6.2 + 0.5) * tmp) / (tmp * (tmp * 6.2 + 1.7) + 0.06));
+	float3 color = Color::SrgbToLinear(((tmp * 6.2 + 0.5) * tmp) / (tmp * (tmp * 6.2 + 1.7) + 0.06));
 
 	if (isHDR)  // branch before shoulder (f''(x) = 0)
 	{
@@ -97,6 +97,59 @@ float3 GetTonemapFactorHejlBurgessDawson(float3 luminance, bool isHDR = false)
 }
 
 #	include "Common/DisplayMapping.hlsli"
+
+#	if defined(BLEND) && defined(CS_UTILITY)
+float3 SampleVanillaBloomEnhanced(float2 uv)
+{
+	float3 center = ImageTex.Sample(ImageSampler, uv).xyz;
+	float3 bloom = center;
+
+	if (SharedData::bloomSettings.Enabled) {
+		uint bloomWidth = 1;
+		uint bloomHeight = 1;
+		ImageTex.GetDimensions(bloomWidth, bloomHeight);
+		// Normalized 5x5 separable Gaussian kernel. The outer cardinal samples are one Halo Radius from the center.
+		static const uint BLOOM_GAUSSIAN_KERNEL_SIZE = 5;
+		static const uint BLOOM_GAUSSIAN_KERNEL_CENTER = 2;
+		static const float BLOOM_GAUSSIAN_RADIUS_SCALE = 0.5;
+		static const float BLOOM_GAUSSIAN_WEIGHT_OUTER = 0.0625;
+		static const float BLOOM_GAUSSIAN_WEIGHT_INNER = 0.25;
+		static const float BLOOM_GAUSSIAN_WEIGHT_CENTER = 0.375;
+		static const float BLOOM_GAUSSIAN_WEIGHTS[BLOOM_GAUSSIAN_KERNEL_SIZE] = {
+			BLOOM_GAUSSIAN_WEIGHT_OUTER,
+			BLOOM_GAUSSIAN_WEIGHT_INNER,
+			BLOOM_GAUSSIAN_WEIGHT_CENTER,
+			BLOOM_GAUSSIAN_WEIGHT_INNER,
+			BLOOM_GAUSSIAN_WEIGHT_OUTER
+		};
+		float2 sampleStep = (SharedData::bloomSettings.HaloRadius * BLOOM_GAUSSIAN_RADIUS_SCALE) / max(float2(bloomWidth, bloomHeight), float2(1.0, 1.0));
+		uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(uv);
+		float3 wide = 0.0;
+
+		[unroll] for (uint y = 0; y < BLOOM_GAUSSIAN_KERNEL_SIZE; ++y)
+		{
+			[unroll] for (uint x = 0; x < BLOOM_GAUSSIAN_KERNEL_SIZE; ++x)
+			{
+				float weight = BLOOM_GAUSSIAN_WEIGHTS[x] * BLOOM_GAUSSIAN_WEIGHTS[y];
+				if (x == BLOOM_GAUSSIAN_KERNEL_CENTER && y == BLOOM_GAUSSIAN_KERNEL_CENTER) {
+					wide += center * weight;
+				} else {
+					float2 offset = (float2(x, y) - float(BLOOM_GAUSSIAN_KERNEL_CENTER)) * sampleStep;
+					float2 sampleUV = Stereo::ClampToEyeUV(uv + offset, eyeIndex);
+					wide += ImageTex.Sample(ImageSampler, sampleUV).xyz * weight;
+				}
+			}
+		}
+
+		bloom = lerp(center, wide, SharedData::bloomSettings.HaloSpread);
+		float luminance = Color::RGBToLuminance(bloom);
+		bloom = lerp(luminance.xxx, bloom, SharedData::bloomSettings.BloomSaturation);
+		bloom = Color::ApplyLinearSrgbTint(bloom, SharedData::bloomSettings.BloomTint) * SharedData::bloomSettings.EnhancementIntensity;
+	}
+
+	return bloom;
+}
+#	endif
 
 PS_OUTPUT main(PS_INPUT input)
 {
@@ -136,13 +189,6 @@ PS_OUTPUT main(PS_INPUT input)
 
 	float3 inputColor = BlendTex.Sample(BlendSampler, uv).xyz;
 
-#		if defined(ENABLE_LL)
-	if (Permutation::RenderToUI || SharedData::linearLightingSettings.isMainOrLoadingMenu) {
-		psout.Color = float4(inputColor, 1.0);
-		return psout;
-	}
-#		endif
-
 	float4 hdrShared = SharedData::HDRData;
 	bool isHDR = hdrShared.x > 0.5;
 	float menuSceneEncoding = hdrShared.w;
@@ -151,9 +197,16 @@ PS_OUTPUT main(PS_INPUT input)
 		isHDR = false;
 
 #		if defined(POSTPROCESS)
-	if (SharedData::TonemapOwner == SharedData::TonemapOwnerPostProcessing) {
-		if (!isHDR) {
-			inputColor = TransferFunctions::LinearToGamma22(inputColor);
+	// Post Processing owns the frame, so the vanilla bloom may have been skipped.
+	const bool postProcessingFallback = SharedData::TonemapOwner == SharedData::TonemapOwnerPostProcessingFallback;
+#		else
+	const bool postProcessingFallback = false;
+#		endif
+
+#		if defined(POSTPROCESS)
+	if (SharedData::postProcessingSettings.DisableVanillaTonemapping && !postProcessingFallback) {
+		if (!isHDR && menuSceneEncoding <= MENU_SCENE_ISHDR_BYPASS_THRESHOLD) {
+			inputColor = Color::LinearToSrgb(inputColor);
 		}
 
 		psout.Color = float4(inputColor, 1.0);
@@ -162,27 +215,44 @@ PS_OUTPUT main(PS_INPUT input)
 	}
 #		endif
 
-#		if defined(POSTPROCESS)
-	const bool postProcessingFallback = SharedData::TonemapOwner == SharedData::TonemapOwnerPostProcessingFallback;
-	if (postProcessingFallback) {
-		// Post Processing owns the frame, so the vanilla bloom may have been skipped.
+	if (postProcessingFallback)
 		inputColor = PreExposure::Decode(inputColor);
-#			if defined(ENABLE_ACESCG)
+
+	if (ENABLE_ACEScg)
 		inputColor = AP1TosRGB(inputColor);
-#			endif
-	}
-#		else
-	const bool postProcessingFallback = false;
-#		endif
 
 	float3 bloomColor = 0;
 	if (!postProcessingFallback) {
 		if (Flags.x > 0.5) {
+#		if defined(CS_UTILITY)
+			bloomColor = SampleVanillaBloomEnhanced(uv);
+#		else
 			bloomColor = ImageTex.Sample(ImageSampler, uv).xyz;
+#		endif
 		} else {
+#		if defined(CS_UTILITY)
+			bloomColor = SampleVanillaBloomEnhanced(input.TexCoord.xy);
+#		else
 			bloomColor = ImageTex.Sample(ImageSampler, input.TexCoord.xy).xyz;
+#		endif
 		}
 	}
+
+#		if defined(CS_UTILITY)
+	if (SharedData::bloomSettings.Enabled) {
+		float bloomLuminance = Color::RGBToLuminance(bloomColor);
+		float glowThreshold = min(SharedData::bloomSettings.CompressionThreshold, SharedData::bloomSettings.CompressionCeiling);
+		float glowCeiling = SharedData::bloomSettings.CompressionCeiling;
+		float bloomExcess = max(0.0, bloomLuminance - glowThreshold);
+		float softRange = max(glowCeiling - glowThreshold, EPSILON_DIVISION);
+		float compressedBloomLuminance = glowCeiling > 0.0 ? (bloomLuminance <= glowThreshold ? bloomLuminance : glowThreshold + bloomExcess / (1.0 + bloomExcess / softRange)) : 0.0;
+		float bloomScale = compressedBloomLuminance / max(bloomLuminance, EPSILON_DIVISION);
+		bloomColor *= bloomScale;
+	}
+#		endif
+
+	if (ENABLE_ACEScg)
+		bloomColor = AP1TosRGB(bloomColor);
 
 	float2 avgValue = AvgTex.Sample(AvgSampler, input.TexCoord.xy).xy;
 
@@ -200,7 +270,7 @@ PS_OUTPUT main(PS_INPUT input)
 	}
 	else
 	{
-		float maxCol = Color::RGBToLuminance(inputColor);
+		float maxCol = Color::RGBToLuminance(inputColor, sRGB_2_XYZ_MAT[1]);
 		float mappedMax = GetTonemapFactorReinhard(maxCol, isHDR).x;
 		float3 compressedHuePreserving = maxCol > 0.0 ? inputColor * (mappedMax / maxCol) : 0.0;
 		blendedColor = compressedHuePreserving;
@@ -208,10 +278,11 @@ PS_OUTPUT main(PS_INPUT input)
 		// bloom intensity against this shoulder don't get blown-out highlights. HDR keeps the
 		// soft-saturation form (1 - exp2(-x)) which bleeds bloom into specular peaks intentionally.
 		float3 bloomMask = isHDR ? saturate(Param.x - (1.0 - exp2(-blendedColor))) : saturate(Param.x - blendedColor);
-		blendedColor += bloomMask * bloomColor;
+		float3 bloomContribution = bloomMask * bloomColor;
+		blendedColor += bloomContribution;
 	}
 
-	float blendedLuminance = Color::RGBToLuminance(blendedColor);
+	float blendedLuminance = Color::RGBToLuminance(blendedColor, sRGB_2_XYZ_MAT[1]);
 	float3 tintedColor = Cinematic.w * lerp(lerp(blendedLuminance, blendedColor, Cinematic.x), blendedLuminance * Tint.xyz, Tint.w).xyz;
 	float3 contrastedColor = lerp(avgValue.x, tintedColor, Cinematic.z);
 
@@ -227,14 +298,13 @@ PS_OUTPUT main(PS_INPUT input)
 #		endif
 
 	if (isHDR) {
-#		if !defined(ENABLE_LL)
-		outputColor = TransferFunctions::SignedGamma22ToLinear(outputColor);
-#		endif
+		if (!ENABLE_LL)
+			outputColor = Color::GammaToLinearSafe(outputColor);
 		float paperWhiteNits = max(hdrShared.y, 1e-6);
 		float peakWhiteRatio = max(hdrShared.z / paperWhiteNits, 1.0);  // peakNits / paperWhite
 
 		// reduce highlights
-		float y_in = Color::RGBToLuminance(outputColor);
+		float y_in = Color::RGBToLuminance(outputColor, sRGB_2_XYZ_MAT[1]);
 		float highlight_start = 1.f;
 		float y_in_normalized = y_in / highlight_start;
 		float y_out = (y_in_normalized > 1.0) ? pow(max(0.0, y_in_normalized), 0.85) : y_in_normalized;
@@ -249,14 +319,12 @@ PS_OUTPUT main(PS_INPUT input)
 		outputColor = Color::BT709ToBT2020(outputColor);
 		outputColor = exp2(DisplayMapping::RangeCompress(log2(max(0, outputColor)), log2(0.4 * peakWhiteRatio), log2(peakWhiteRatio), log2(100.f)));
 		outputColor = Color::BT2020ToBT709(outputColor);
-#		if !defined(ENABLE_LL)
-		outputColor = TransferFunctions::LinearToSignedGamma22(outputColor);
-#		endif
+		if (!ENABLE_LL)
+			outputColor = Color::LinearToGammaSafe(outputColor);
 	} else {
 		outputColor = max(0, outputColor);
-#		if defined(ENABLE_LL)
-		outputColor = TransferFunctions::LinearToSignedGamma22(outputColor);
-#		endif
+		if (ENABLE_LL)
+			outputColor = Color::LinearToGammaSafe(outputColor);
 		outputColor = FrameBuffer::ToSRGBColor(outputColor);
 	}
 

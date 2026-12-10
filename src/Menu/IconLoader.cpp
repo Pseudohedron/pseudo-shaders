@@ -123,13 +123,20 @@ namespace Util
 		}
 	}
 
-	bool LoadTextureFromFile(ID3D11Device* device, const char* filename, ID3D11ShaderResourceView** out_srv, ImVec2& out_size)
+	bool LoadTextureFromFile(ID3D11Device* device, const char* filename, ID3D11ShaderResourceView** out_srv, ImVec2& out_size, bool alphaMask)
 	{
 		int image_width = 0;
 		int image_height = 0;
 		unsigned char* image_data = stbi_load(filename, &image_width, &image_height, nullptr, 4);
 		if (image_data == nullptr) {
 			return false;
+		}
+
+		if (alphaMask) {
+			const size_t pixelCount = static_cast<size_t>(image_width) * image_height;
+			// Transparent mask pixels must stay white to prevent dark filtering fringes.
+			for (size_t pixel = 0; pixel < pixelCount; ++pixel)
+				std::fill_n(image_data + pixel * STBI_rgb_alpha, STBI_rgb, std::numeric_limits<stbi_uc>::max());
 		}
 
 		// The whole mip chain is built here, alpha-correct, because ImGui's sampler never leaves level 0 on its own
@@ -191,6 +198,8 @@ namespace Util
 			levelDesc.Texture2D.MostDetailedMip = static_cast<UINT>(i);
 			if (FAILED(device->CreateShaderResourceView(pTexture, &levelDesc, &levelViews[i])))
 				levelViews[i] = nullptr;
+			else
+				Util::SetResourceName(levelViews[i], "IconLoader::%s Mip %zu SRV", filename, i);
 		}
 		auto* holder = new IconMipViews(std::move(levelViews), image_width, image_height);
 		(*out_srv)->SetPrivateDataInterface(kIconMipViewsGuid, holder);
@@ -249,6 +258,7 @@ namespace Util::IconLoader
 		logoMonochrome.Release();
 		search.Release();
 		featureSettingRevert.Release();
+		settingInformationOff.Release();
 		applyToGame.Release();
 		pauseTime.Release();
 		undo.Release();
@@ -274,6 +284,7 @@ namespace Util::IconLoader
 			std::string filename;
 			ID3D11ShaderResourceView** texture;
 			ImVec2* size;
+			bool alphaMask = false;
 		};
 
 		std::vector<IconDefinition> GetIconDefinitions(Menu* menu)
@@ -285,13 +296,14 @@ namespace Util::IconLoader
 			const char* logoPath = useMonochromeLogo ? "Community Shaders Logo\\Monochrome\\cs-logo.png" : "Community Shaders Logo\\cs-logo.png";
 
 			return {
-				{ iconFolder + "save-settings.png", &icons.saveSettings.texture, &icons.saveSettings.size },
+				{ iconFolder + "sidebar.png", &icons.sidebar.texture, &icons.sidebar.size, true }, { iconFolder + "save-settings.png", &icons.saveSettings.texture, &icons.saveSettings.size },
 				{ iconFolder + "load-settings.png", &icons.loadSettings.texture, &icons.loadSettings.size },
 				{ iconFolder + "clear-cache.png", &icons.clearCache.texture, &icons.clearCache.size },
 				{ iconFolder + "delete.png", &icons.deleteSettings.texture, &icons.deleteSettings.size },
 				{ logoPath, &icons.logo.texture, &icons.logo.size },
 				{ "Community Shaders Logo\\Monochrome\\cs-logo.png", &icons.logoMonochrome.texture, &icons.logoMonochrome.size },
 				{ iconFolder + "restore-settings.png", &icons.featureSettingRevert.texture, &icons.featureSettingRevert.size },
+				{ "Action Icons\\setting-information-off.png", &icons.settingInformationOff.texture, &icons.settingInformationOff.size, true },
 				{ iconFolder + "discord.png", &icons.discord.texture, &icons.discord.size },
 				{ iconFolder + "apply-to-game.png", &icons.applyToGame.texture, &icons.applyToGame.size },
 				{ iconFolder + "pause.png", &icons.pauseTime.texture, &icons.pauseTime.size },
@@ -348,7 +360,7 @@ namespace Util::IconLoader
 						*iconDef.texture = nullptr;
 					}
 
-					if (Util::LoadTextureFromFile(device, iconPath.string().c_str(), iconDef.texture, *iconDef.size)) {
+					if (Util::LoadTextureFromFile(device, iconPath.string().c_str(), iconDef.texture, *iconDef.size, iconDef.alphaMask)) {
 						logger::debug("LoadThemeSpecificIcons: Loaded custom icon: {}", iconPath.filename().string());
 						iconsOverridden++;
 					}
@@ -399,7 +411,7 @@ namespace Util::IconLoader
 
 		for (const auto& iconDef : iconDefs) {
 			std::string fullPath = basePath + iconDef.filename;
-			if (Util::LoadTextureFromFile(device, fullPath.c_str(), iconDef.texture, *iconDef.size)) {
+			if (Util::LoadTextureFromFile(device, fullPath.c_str(), iconDef.texture, *iconDef.size, iconDef.alphaMask)) {
 				iconsLoaded++;
 				anyIconLoaded = true;
 			} else {
@@ -408,7 +420,7 @@ namespace Util::IconLoader
 				const size_t pos = fallbackPath.find("\\Monochrome");
 				if (pos != std::string::npos) {
 					fallbackPath.erase(pos, 11);  // Remove "\Monochrome"
-					if (Util::LoadTextureFromFile(device, fallbackPath.c_str(), iconDef.texture, *iconDef.size)) {
+					if (Util::LoadTextureFromFile(device, fallbackPath.c_str(), iconDef.texture, *iconDef.size, iconDef.alphaMask)) {
 						iconsLoaded++;
 						anyIconLoaded = true;
 					} else {

@@ -25,15 +25,15 @@ float LightningHash(float value)
 	const float seed = SharedData::physSkyData.lightningPlacement.z * 71.0 + index * 13.0;
 	const float angle = LightningHash(seed) * 6.2831853;
 	const float distanceSample = LightningHash(seed + 1.0);
-	float2 xy = FrameBuffer::CameraPosAdjust.xy + float2(cos(angle), sin(angle)) *
-	                                                  lerp(SharedData::physSkyData.lightningPlacement.x, SharedData::physSkyData.lightningPlacement.y, distanceSample * distanceSample);
+	float2 xy = FrameBuffer::CameraPosAdjust[0].xy + float2(cos(angle), sin(angle)) *
+	                                                     lerp(SharedData::physSkyData.lightningPlacement.x, SharedData::physSkyData.lightningPlacement.y, distanceSample * distanceSample);
 	float bottom = info.lowCloudTraceBottomAltitude, top = info.lowCloudTraceTopAltitude;
 	// Match the weather renderer's moving field and local height overrides.
 	// The global trace slab is not the cloud column's actual base and top.
 	const float2 fieldMeters = CloudFieldPosition((xy - info.noiseWindOffset) * GAME_UNIT_TO_M, info.cloudEvolution.xy);
 	const float2 heights = SampleCloudHeights(fieldMeters * GAME_UNITS_PER_METER, xy).xy;
 	if (heights.y > heights.x) {
-		const float curvature = CloudCurvatureOffset(xy - FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius);
+		const float curvature = CloudCurvatureOffset(xy - FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius);
 		bottom = heights.x - curvature;
 		top = heights.y - curvature;
 	}
@@ -43,7 +43,7 @@ float LightningHash(float value)
 			continue;
 		const CloudStormData instance = CloudStorms[storm];
 		const float2 stormXY = (instance.centerRadiusStrength.xy + float2(cos(angle), sin(angle)) * instance.centerRadiusStrength.z * sqrt(LightningHash(seed + 2.0)) * 0.75) * GAME_UNITS_PER_METER;
-		const float stormDistance = length(stormXY - FrameBuffer::CameraPosAdjust.xy);
+		const float stormDistance = length(stormXY - FrameBuffer::CameraPosAdjust[0].xy);
 		if (stormDistance < SharedData::physSkyData.lightningPlacement.x || stormDistance > SharedData::physSkyData.lightningPlacement.y)
 			continue;
 		xy = stormXY;
@@ -52,7 +52,7 @@ float LightningHash(float value)
 		break;
 	}
 	float4 candidate = 0.0;
-	const float horizontalDistance = length(xy - FrameBuffer::CameraPosAdjust.xy);
+	const float horizontalDistance = length(xy - FrameBuffer::CameraPosAdjust[0].xy);
 	if (horizontalDistance < SharedData::physSkyData.lightningPlacement.x || horizontalDistance > SharedData::physSkyData.lightningPlacement.y) {
 		LightningCandidates[index] = candidate;
 		return;
@@ -78,10 +78,10 @@ float LightningHash(float value)
 
 // Density only: a channel is attenuated by the cloud in FRONT of its depth.
 // The final scene/cloud transmittance includes clouds behind the channel.
-float LightningChannelTransmission(float3 direction, float distance)
+float LightningChannelTransmission(float3 direction, float distance, uint eyeIndex)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	const float3 eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ);
+	const float3 eye = FrameBuffer::CameraPosAdjust[eyeIndex].xyz - float3(0, 0, info.bottomZ);
 	float opticalDepth = 0.0;
 	const float step = distance / 48.0;
 	[loop] for (uint i = 0u; i < 48u && opticalDepth < 10.0; ++i)
@@ -94,12 +94,12 @@ float LightningChannelTransmission(float3 direction, float distance)
 	return exp(-opticalDepth);
 }
 
-float4 LightningChannel(float3 direction, float sceneDistance, float footprint, float intensity)
+float4 LightningChannel(float3 direction, float sceneDistance, float footprint, float intensity, uint eyeIndex)
 {
 	if (!Lightning::HasSource() || intensity <= 0.0)
 		return 0.0;
 	float energy = 0.0, depth = 0.0, strongest = 0.0;
-	const float3 eye = FrameBuffer::CameraPosAdjust.xyz;
+	const float3 eye = FrameBuffer::CameraPosAdjust[eyeIndex].xyz;
 	// Reject rays outside the entire branched discharge before reading segments.
 	const float3 source = SharedData::physSkyData.lightningPositionRadius.xyz;
 	const float3 end = SharedData::physSkyData.lightningEndPosition.xyz;
@@ -135,7 +135,7 @@ float4 LightningChannel(float3 direction, float sceneDistance, float footprint, 
 	}
 	if (energy <= 1e-7)
 		return 0.0;
-	const float transmission = LightningChannelTransmission(direction, depth);
+	const float transmission = LightningChannelTransmission(direction, depth, eyeIndex);
 	return float4(SharedData::physSkyData.lightningColorIntensity.rgb *
 					  (intensity * SharedData::physSkyData.lightningPhotometry.y * energy * transmission),
 		EncodeCloudDepth(depth));
@@ -148,12 +148,13 @@ float4 LightningChannel(float3 direction, float sceneDistance, float footprint, 
 	float4 cloud = RWLightningColor[pixel];
 	cloud.rgb += Lightning::ActiveMask(LightningResolvedMask[pixel]) * Lightning::Color();
 	RWLightningColor[pixel] = float4(min(cloud.rgb, 65504.0), cloud.a);
-	const float3 ray = CloudScreenRay(pixel);
+	uint eyeIndex;
+	const float3 ray = CloudScreenRay(pixel, eyeIndex);
 	const float deviceDepth = TexDepth[pixel];
-	const float sceneDistance = deviceDepth >= 1.0 - 1e-6 ? info.rayMarchRange :
-	                                                        SharedData::GetScreenDepth(deviceDepth) / max(abs(mul(FrameBuffer::CameraView, float4(ray, 0)).z), 1e-6);
-	const float footprint = 2.0 / max(abs(FrameBuffer::CameraProj[1][1]) * info.activeFrameDim.y, 1.0);
-	float4 channel = LightningChannel(ray, sceneDistance, footprint, SharedData::physSkyData.lightningColorIntensity.w);
+	const float sceneDistance = FrameBuffer::ToStandardDepth(deviceDepth) >= 1.0 - 1e-6 ? info.rayMarchRange :
+	                                                                                      SharedData::GetScreenDepth(deviceDepth) / max(abs(mul(FrameBuffer::CameraView[eyeIndex], float4(ray, 0)).z), 1e-6);
+	const float footprint = 2.0 / max(abs(FrameBuffer::CameraProj[eyeIndex][1][1]) * info.activeFrameDim.y, 1.0);
+	float4 channel = LightningChannel(ray, sceneDistance, footprint, SharedData::physSkyData.lightningColorIntensity.w, eyeIndex);
 	if (!ViewAtmosphere::Enabled() && channel.a > 0.0)
 		channel.rgb *= SampleCloudAerialPerspective(ray, DecodeCloudDepth(channel.a), 0.0).a;
 	RWLightningChannels[pixel] = float4(min(channel.rgb, 65504.0), channel.a);
@@ -169,7 +170,7 @@ float4 LightningChannel(float3 direction, float sceneDistance, float footprint, 
 	float4 cloud = float4(Lightning::ActiveMask(LightningResolvedCubeMask.SampleLevel(TransmittanceSampler, direction, 0)) *
 							  SharedData::physSkyData.lightningColorIntensity.rgb * SharedData::physSkyData.lightningPhotometry.x,
 		0);
-	const float4 channel = LightningChannel(direction, VolumetricCloudBuffer[0].rayMarchRange, 2.0 / width, 1.0);
+	const float4 channel = LightningChannel(direction, VolumetricCloudBuffer[0].rayMarchRange, 2.0 / width, 1.0, 0u);
 	// Reflection composition applies foreground air together with the cloud source.
 	cloud.rgb += channel.rgb;
 	RWLightningCubeColor[pixel] = float4(min(cloud.rgb, 65504.0), cloud.a);

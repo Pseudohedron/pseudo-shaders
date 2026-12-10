@@ -30,6 +30,7 @@ namespace MenuFonts
 		mutable std::array<float, kFontRoleCount> cachedFontPixelSizesByRole = {};
 		std::string cachedFontSignature;
 		mutable std::array<ImFont*, kFontRoleCount> loadedFontRoles = {};
+		ImFont* sectionHeadingFont = nullptr;
 		/** Standalone icon typefaces, not MergeMode; PUA ranges overlap across families. */
 		mutable ImFont* fontAwesomeIconFont = nullptr;
 		mutable ImFont* tablerIconFont = nullptr;

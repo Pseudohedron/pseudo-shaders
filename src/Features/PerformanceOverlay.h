@@ -3,6 +3,7 @@
 #include "Menu.h"
 #include "OverlayFeature.h"
 #include "PerformanceOverlay/ABTesting/ABTestAggregator.h"
+#include "PerformanceOverlay/RenderTargetStats.h"
 #include "Utils/PerfUtils.h"
 #include <deque>
 #include <nlohmann/json.hpp>
@@ -128,10 +129,10 @@ struct PerformanceOverlay : OverlayFeature
 	std::string GetName() override { return "Performance Overlay"; }
 	virtual std::string GetDisplayName() override { return T("feature.performance_overlay.name", "Performance Overlay"); }
 	std::string GetShortName() override { return "PerformanceOverlay"; }
+	virtual bool SupportsVR() override { return true; }
 	virtual bool IsCore() const override { return true; }
-	virtual bool IsInMenu() const override { return true; }
-	// Drawn on the Profiling page (ProfilingRenderer::RenderPage) as one of its tools, not as its own list entry.
-	bool IsInFeatureList() const override { return false; }
+	/** @brief Keeps these settings on the Performance page's Performance Overlay card. */
+	virtual bool IsInMenu() const override { return false; }
 	bool IsOverlayVisible() const override;
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
 	{
@@ -147,10 +148,16 @@ struct PerformanceOverlay : OverlayFeature
 	virtual void DrawSettings() override;
 	virtual void DataLoaded() override;
 	void DrawOverlay() override;
+	virtual json GetDiagnostics() override;
+	void RegisterUxActions() override;
+	virtual bool WantsDrawHook() const override { return true; }
+	virtual void OnDraw() override;
+	virtual void Reset() override;
 	// Settings persistence and defaults
 	void SaveSettings(json& j) override;
 	void LoadSettings(json& j) override;
 	void RestoreDefaultSettings() override;
+	void ResetWindowLayout();
 
 	// ============================================================================
 	// CORE PERFORMANCE DISPLAY FUNCTIONS
@@ -185,6 +192,7 @@ struct PerformanceOverlay : OverlayFeature
 	void UpdateFrameStats();
 	void DrawFPS();
 	void DrawVRAM();
+	void DrawRenderTargets();
 	void DrawPostFGFrameTimeGraph();
 
 	// ============================================================================
@@ -192,6 +200,8 @@ struct PerformanceOverlay : OverlayFeature
 	// ============================================================================
 	void DrawABTestSection(const std::vector<DrawCallRow>& allRows);
 	void DrawABTestResultsTable();
+	/** @brief Draws the one benchmark table: finished results, the comparison running now and everything still queued. */
+	void DrawABRunSummary(bool editable);
 	void DrawABTestStatisticalValidity(const Menu::ThemeSettings& theme, const ABTestAggregator& aggregator) const;
 	void ConvertABTestResultsToRows(const std::vector<AggregatedDrawCallStats>& results, std::vector<DrawCallRow>& mainRows, std::vector<DrawCallRow>& summaryRows) const;
 	ABTestLegends BuildABTestLegends(const Menu::ThemeSettings& theme) const;
@@ -267,8 +277,8 @@ struct PerformanceOverlay : OverlayFeature
 
 		// Update timing using QueryPerformanceCounter
 		float updateTimer = 0.0f;
-		LARGE_INTEGER overlayTimingFrequency = { 0 };
-		LARGE_INTEGER lastUpdateTime = { 0 };
+		LARGE_INTEGER overlayTimingFrequency{};
+		LARGE_INTEGER lastUpdateTime{};
 
 		// Min/max tracking
 		float minFrameTime = 1000.0f;
@@ -294,13 +304,13 @@ struct PerformanceOverlay : OverlayFeature
 		static constexpr float kGraphSpreadMultiplier = 2.0f;        // Standard deviation multiplier for graph range
 		static constexpr float kGraphMinSpread = 2.0f;               // ms - Minimum graph spread
 		static constexpr float kGraphMaxSpread = 20.0f;              // ms - Maximum graph spread
-		static constexpr float kFrameGenerationMultiplier = 2.0f;    // Frame generation doubles frame rate
 		static constexpr float kMaxUpdateInterval = 2.0f;            // seconds - Maximum update interval
 		static constexpr float kDefaultWindowPadding = 10.0f;        // pixels - Default window padding
 		static constexpr float kLabelPadding = 100.0f;               // pixels - Padding for labels
-		static constexpr float kDrawCallsTableWidth = 600.0f;        // pixels - Draw calls table width
+		static constexpr float kDefaultContentWidth = 500.0f;        // pixels - Default width for graphs and tables
 		static constexpr float kVRAMSectionWidth = 300.0f;           // pixels - VRAM section width
 		static constexpr float kWindowBorderPadding = 20.0f;         // pixels - Window border padding
+		static constexpr float kLayoutChangeEpsilon = 0.5f;          // pixels - Ignore insignificant content height changes
 		static constexpr float kDefaultFrameTimeMs = 16.67f;         // ms - Default frame time (60 FPS)
 		static constexpr float kStatsWindowSeconds = 5.0f;           // seconds - Rolling window for Avg / 1% low
 		static constexpr float kStatsMinSeconds = 1.0f;              // seconds - Minimum window before Avg / 1% low are shown
@@ -309,9 +319,10 @@ struct PerformanceOverlay : OverlayFeature
 		static constexpr int kMinFrameHistorySize = 120;             // 2s @ 60fps, 0.5s @ 240fps
 		static constexpr int kMaxFrameHistorySize = 1800;            // 30s @ 60fps, 7.5s @ 240fps
 
-		bool ShowWeatherPicker = false;  // standalone weather picker window, independent of the overlay
+		bool ShowWeatherPicker = false;  // Retains the enabled state from older weather-widget settings.
 		bool ShowDrawCalls = true;
 		bool ShowCSPasses = true;
+		bool ShowRenderTargets = false;
 		bool ShowVRAM = true;
 		bool ShowFPS = true;
 		bool ShowPreFGFrameTimeGraph = true;
@@ -330,6 +341,8 @@ struct PerformanceOverlay : OverlayFeature
 		std::vector<std::string> HiddenProfilerGroups;
 	};
 	Settings settings;
+
+	RenderTargetStats renderTargetStats;
 
 	/**
 	 * @brief Whether the overlay's render pass graph includes a profiler group.
@@ -372,6 +385,11 @@ private:
 	// A/B testing settings diff data
 	std::vector<SettingsDiffEntry> settingsDiff;
 	bool settingsDiffLoaded = false;
+	bool resetWindowSize = false;
+	bool resizeWindowHeight = false;
+	bool hadWideContent = false;
+	float currentWindowWidth = 0.0f;
+	float lastContentHeight = 0.0f;
 
 	/// Where the window was put while no position is saved; cleared once one is.
 	std::optional<ImVec2> defaultPlacement;
@@ -383,6 +401,6 @@ private:
 	void CaptureTestData();
 	void ClearTestData();
 	TestDataSource testDataSource = TestDataSource::None;
-	LARGE_INTEGER testDataLastUpdated = { 0 };
+	LARGE_INTEGER testDataLastUpdated{};
 	std::unordered_map<int, TestData> testData;
 };

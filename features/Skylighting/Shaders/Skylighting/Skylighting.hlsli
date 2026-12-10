@@ -1,7 +1,6 @@
 #ifndef __SKYLIGHTING_DEPENDENCY_HLSL__
 #define __SKYLIGHTING_DEPENDENCY_HLSL__
 
-#include "Common/ColorManagement.hlsli"
 #include "Common/Math.hlsli"
 #include "Common/Shading.hlsli"
 #include "Common/SharedData.hlsli"
@@ -31,10 +30,20 @@ namespace Skylighting
 
 	const static sh2 UNIT_SH = float4(sqrt(4.0 * Math::PI), 0, 0, 0);
 
-	const static uint3 ARRAY_DIM = uint3(256, 256, 128);
-	const static float3 ARRAY_SIZE = 10000.f * float3(1, 1, 0.5);
-	const static float3 CELL_SIZE = ARRAY_SIZE / ARRAY_DIM;
-	/** @brief Fraction of the volume at each edge that is faded out, covering cells still fading in after the volume scrolls. */
+	uint3 GetArrayDims()
+	{
+		return max(SharedData::skylightingSettings.ArrayDims.xyz, uint3(1, 1, 1));
+	}
+
+	uint3 WrapProbeIndexOnce(uint3 index, uint3 arrayDims)
+	{
+		return index >= arrayDims ? index - arrayDims : index;
+	}
+
+	float3 GetArraySize()
+	{
+		return max(SharedData::skylightingSettings.ProbeArrayWorldSize, 10000.0) * float3(1, 1, 0.5);
+	}
 	const static float FADE_MARGIN = 0.05;
 	/** @brief Floor on the tangent weight, so a sample with every probe behind its surface falls back to plain trilinear. */
 	const static float MIN_TANGENT_WEIGHT = 1e-3;
@@ -80,6 +89,7 @@ namespace Skylighting
 
 	float GetFadeOutFactor(float3 positionMS)
 	{
+		const float3 ARRAY_SIZE = GetArraySize();
 		float3 uvw = saturate((positionMS - SharedData::skylightingSettings.PosOffset.xyz) / ARRAY_SIZE + .5);
 		float3 dists = min(uvw, 1 - uvw);
 		float edgeDist = min(dists.x, min(dists.y, dists.z));
@@ -95,7 +105,7 @@ namespace Skylighting
 	/** @brief Clamps the height inside the fade margin, so geometry above or below the probe volume reuses converged layers instead of reading as unoccluded. */
 	float3 ClampToArrayHeight(float3 positionMS)
 	{
-		const float halfHeight = ARRAY_SIZE.z * (0.5 - FADE_MARGIN);
+		const float halfHeight = GetArraySize().z * (0.5 - FADE_MARGIN);
 		const float centreZ = SharedData::skylightingSettings.PosOffset.z;
 		positionMS.z = clamp(positionMS.z, centreZ - halfHeight, centreZ + halfHeight);
 		return positionMS;
@@ -148,8 +158,9 @@ namespace Skylighting
 
 		diffuseColor = max(0.0, diffuseColor - directionalAmbientColor);
 
+		float3 linAmbient = Color::IrradianceToLinear(directionalAmbientColor);
 		float3 multiBounceSkylighting = MultiBounceAO(albedo, skylightingDiffuse);
-		directionalAmbientColor = ColorManagement::SceneColor::ScaleByLinear(directionalAmbientColor, multiBounceSkylighting);
+		directionalAmbientColor = Color::IrradianceToGamma(linAmbient * multiBounceSkylighting);
 
 		diffuseColor += directionalAmbientColor;
 	}
@@ -159,7 +170,8 @@ namespace Skylighting
 	sh2 SampleWithOrigin(float3 positionMS, float3 normalWS, float3 positionOffset, uint3 arrayOrigin
 #	if defined(SKYLIGHTING_SHADOW_VIS)
 		,
-		out float shadowVisibility, bool sampleShadowVisibility = true
+		out float shadowVisibility,
+		bool sampleShadowVisibility = true
 #	endif
 	)
 	{
@@ -169,9 +181,12 @@ namespace Skylighting
 		shadowVisibility = 1.0;
 #	endif
 
-		if (SharedData::InInterior)
+		if (SharedData::InInterior || SharedData::skylightingSettings.Enabled == 0 || SharedData::skylightingSettings.ProbeDataReady == 0)
 			return scaledUnitSH;
 
+		const uint3 ARRAY_DIM = GetArrayDims();
+		const float3 ARRAY_SIZE = GetArraySize();
+		const float3 CELL_SIZE = ARRAY_SIZE / ARRAY_DIM;
 		positionMS.xyz += normalWS * CELL_SIZE * 0.5;  // Receiver normal bias
 
 		float3 positionMSAdjusted = positionMS - positionOffset;
@@ -188,6 +203,8 @@ namespace Skylighting
 		float3 cellVxCoord = uvw * ARRAY_DIM;
 		int3 cell000 = floor(cellVxCoord - 0.5);
 		float3 trilinearPos = cellVxCoord - 0.5 - cell000;
+		const uint3 lowerProbe = WrapProbeIndexOnce(uint3(max(cell000, 0)) + arrayOrigin, ARRAY_DIM);
+		const uint3 upperProbe = WrapProbeIndexOnce(uint3(max(cell000 + 1, 0)) + arrayOrigin, ARRAY_DIM);
 
 		sh2 shSum = 0;
 		float shWsum = 0;
@@ -209,11 +226,11 @@ namespace Skylighting
 			bool inGrid = all(cellID >= 0) && all((uint3)cellID < ARRAY_DIM);
 			float triW = inGrid ? trilinearWeights.x * trilinearWeights.y * trilinearWeights.z : 0;
 
-			uint3 cellTexID = (cellID + arrayOrigin) % ARRAY_DIM;
+			uint3 cellTexID = cellOffset == 0 ? lowerProbe : upperProbe;
 
 			// https://handmade.network/p/75/monter/blog/p/7288-engine_work__global_illumination_with_irradiance_probes
 			// Hard tangent check: a wrapped weight lets probes across thin occluders (roofs) leak the probe grid in.
-			float tangentWeight = saturate(dot(probeOffset, normalWS) * rsqrt(max(dot(probeOffset, probeOffset), EPSILON_LENGTH_SQ))) + MIN_TANGENT_WEIGHT;
+			float tangentWeight = saturate(dot(probeOffset, normalWS) * rsqrt(max(dot(probeOffset, probeOffset), EPSILON_WEIGHT_SUM))) + MIN_TANGENT_WEIGHT;
 #	if defined(SKYLIGHTING_COVERAGE)
 			// An open probe above the occluder covering the receiver sees sky through that roof; open probes below it are beside the receiver
 			// Nested so uncovered receivers skip the coverage load
@@ -232,7 +249,7 @@ namespace Skylighting
 			shWsum += shW;
 
 #	if defined(SKYLIGHTING_SHADOW_VIS)
-			[branch] if (sampleShadowVisibility)
+			[branch] if (sampleShadowVisibility && SharedData::skylightingSettings.ShadowDataAvailable != 0)
 			{
 				shadowSum += ShadowVisibilityProbeArray[cellTexID] * triW;
 				shadowWsum += triW;
@@ -245,7 +262,8 @@ namespace Skylighting
 		float3 dists = min(fadeUVW, 1 - fadeUVW);
 		float edgeDist = min(dists.x, min(dists.y, dists.z));
 		float fadeOut = saturate(edgeDist / FADE_MARGIN);
-		shadowVisibility = lerp(1.0, shadowSum / max(shadowWsum, EPSILON_WEIGHT_SUM), fadeOut);
+		if (SharedData::skylightingSettings.ShadowDataAvailable != 0)
+			shadowVisibility = lerp(1.0, shadowSum / max(shadowWsum, EPSILON_WEIGHT_SUM), fadeOut);
 #	endif
 
 		return SphericalHarmonics::Scale(shSum, rcp(shWsum + EPSILON_WEIGHT_SUM));
@@ -268,7 +286,7 @@ namespace Skylighting
 
 	float GetSkylightingDiffuse(sh2 skylightingSH, float3 positionMS, float3 evalNormal, float vertexAO = 1.0)
 	{
-		if (SharedData::InInterior)
+		if (SharedData::InInterior || SharedData::skylightingSettings.Enabled == 0)
 			return 1.0;
 
 		float3 candidateNormal = float3(evalNormal.xy, max(0.0, evalNormal.z));
@@ -281,9 +299,11 @@ namespace Skylighting
 
 	sh2 SampleNoBias(float3 positionMS)
 	{
+		const uint3 ARRAY_DIM = GetArrayDims();
+		const float3 ARRAY_SIZE = GetArraySize();
 		sh2 scaledUnitSH = UNIT_SH / 1e-10;
 
-		if (SharedData::InInterior)
+		if (SharedData::InInterior || SharedData::skylightingSettings.Enabled == 0 || SharedData::skylightingSettings.ProbeDataReady == 0)
 			return scaledUnitSH;
 
 		float3 positionMSAdjusted = positionMS - SharedData::skylightingSettings.PosOffset.xyz;
@@ -295,6 +315,9 @@ namespace Skylighting
 		float3 cellVxCoord = uvw * ARRAY_DIM;
 		int3 cell000 = floor(cellVxCoord - 0.5);
 		float3 trilinearPos = cellVxCoord - 0.5 - cell000;
+		const uint3 arrayOrigin = SharedData::skylightingSettings.ArrayOrigin.xyz;
+		const uint3 lowerProbe = WrapProbeIndexOnce(uint3(max(cell000, 0)) + arrayOrigin, ARRAY_DIM);
+		const uint3 upperProbe = WrapProbeIndexOnce(uint3(max(cell000 + 1, 0)) + arrayOrigin, ARRAY_DIM);
 
 		sh2 sum = 0;
 		float wsum = 0;
@@ -311,7 +334,7 @@ namespace Skylighting
 			float3 trilinearWeights = 1 - abs(offset - trilinearPos);
 			float w = trilinearWeights.x * trilinearWeights.y * trilinearWeights.z;
 
-			uint3 cellTexID = (cellID + SharedData::skylightingSettings.ArrayOrigin.xyz) % ARRAY_DIM;
+			uint3 cellTexID = offset == 0 ? lowerProbe : upperProbe;
 			sum = SphericalHarmonics::Add(sum, SphericalHarmonics::Scale(SkylightingProbeArray[cellTexID], w));
 			wsum += w;
 		}

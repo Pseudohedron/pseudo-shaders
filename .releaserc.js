@@ -17,26 +17,28 @@ const hotfixLine = /^hotfix\/(\d+\.(?:\d+|x)\.x)$/.exec(refName)?.[1];
 
 // A scoped hotfix branch accepts patch/minor/major, so an unclamped `feat:`
 // on hotfix/1.2.x would resolve to 1.3.0 and collide with a version already
-// shipped from main. Clamp so a cherry-picked or hand-pushed commit can't jump
-// the line. chore: and hand-picked refactor: commits also cut a patch.
-// The default angular preset ignores `feat!:` headers without a BREAKING CHANGE
-// footer, so use conventionalcommits to make `!` release a major and list it.
-// Keep the preset on v9 (release-semantic.yaml): v10 needs a newer changelog writer.
-const preset = 'conventionalcommits';
-const commitAnalyzer = [
-  '@semantic-release/commit-analyzer',
-  {
-    preset,
-    ...(hotfixLine && {
-      releaseRules: [
-        { breaking: true, release: 'patch' },
-        { type: 'feat', release: 'patch' },
-        { type: 'chore', release: 'patch' },
-        { type: 'refactor', release: 'patch' },
-      ],
-    }),
-  },
-];
+// shipped from main. release-hotfix.yaml only cherry-picks fix:/perf:, but
+// clamp here as well so a hand-pushed commit can't jump the line.
+//
+// Points at ./tools/release-first-parent-plugin.js, not
+// @semantic-release/commit-analyzer directly: that wrapper recomputes the
+// commit range with --first-parent before delegating to the real
+// commit-analyzer, and also supplies generateNotes (see that file for why --
+// a sync-merge PR can otherwise flood the changelog and bump calculation
+// with thousands of already-shipped commits). A single array entry here
+// registers both hook types, so no separate release-notes-generator entry
+// is needed below.
+const commitAnalyzer = hotfixLine
+  ? [
+      './tools/release-first-parent-plugin.js',
+      {
+        releaseRules: [
+          { breaking: true, release: 'patch' },
+          { type: 'feat', release: 'patch' },
+        ],
+      },
+    ]
+  : './tools/release-first-parent-plugin.js';
 
 module.exports = {
   // 'main' is the stable release channel. It only ever advances by fast-
@@ -52,7 +54,9 @@ module.exports = {
     : ['main', { name: 'dev', prerelease: 'rc' }],
   plugins: [
     commitAnalyzer,
-    ['@semantic-release/release-notes-generator', { preset }],
+    // Must follow commitAnalyzer's generateNotes hook: generateNotes outputs
+    // concatenate in plugins-array order.
+    './tools/release-notes-feature-audit-plugin.js',
     [
       '@google/semantic-release-replace-plugin',
       {

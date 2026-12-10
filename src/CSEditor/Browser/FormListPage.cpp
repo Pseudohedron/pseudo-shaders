@@ -13,6 +13,7 @@
 #include "Menu/Icons/helpers/WeatherTypeIcons.h"
 #include "Menu/MenuIcons.h"
 #include "Utils/UI.h"
+#include "Utils/UIAnim.h"
 #include "imgui_internal.h"
 
 #include <algorithm>
@@ -125,6 +126,8 @@ namespace
 		if (ImGui::CalcTextSize(text.c_str()).x <= maxWidth)
 			return text;
 		const float dotsWidth = ImGui::CalcTextSize("...").x;
+		if (maxWidth < dotsWidth)
+			return {};
 		std::string out = text;
 		while (!out.empty() && ImGui::CalcTextSize(out.c_str()).x + dotsWidth > maxWidth) {
 			while (!out.empty()) {
@@ -187,7 +190,16 @@ namespace
 
 	void RevealInExplorer(const std::string& path)
 	{
-		const std::wstring args = L"/select,\"" + std::filesystem::path(path).wstring() + L"\"";
+		auto physical = Util::FileHelpers::ResolveExistingFile(Util::PathHelpers::FromUtf8(path)).native();
+		if (physical.empty())
+			return;
+		constexpr std::wstring_view extendedPrefix = LR"(\\?\)";
+		constexpr std::wstring_view uncPrefix = LR"(\\?\UNC\)";
+		if (physical.starts_with(uncPrefix))
+			physical.replace(0, uncPrefix.size(), LR"(\\)");
+		else if (physical.starts_with(extendedPrefix))
+			physical.erase(0, extendedPrefix.size());
+		const std::wstring args = L"/select,\"" + physical + L"\"";
 		ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
 	}
 
@@ -417,6 +429,7 @@ namespace
 	{
 		EditorWindow& editor = *context.editor;
 		const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+		const float rowWidth = ImGui::GetContentRegionAvail().x;
 		const ImVec4 live = Util::Colors::GetSuccess();
 
 		ImGui::AlignTextToFramePadding();
@@ -426,7 +439,7 @@ namespace
 			const ActiveRecord& record = records[i];
 			ImGui::PushID(static_cast<int>(i));
 
-			const std::string label = record.suffix.empty() ? record.label : std::format("{} \xC2\xB7 {}", record.label, record.suffix);
+			const std::string fullLabel = record.suffix.empty() ? record.label : std::format("{} \xC2\xB7 {}", record.label, record.suffix);
 			Icons::GlyphRef icon = context.icon;
 			ImVec4 iconColor = Util::Colors::GetSecondary();
 			if (record.category == kWeather) {
@@ -435,6 +448,8 @@ namespace
 				iconColor = CSEditor::GetWeatherTypeColor(weather);
 			}
 
+			const float maxLabelWidth = std::max(1.0f, rowWidth - spacing - Util::IconButtonSize() - BrowserUI::MeasureChip("", icon.IsValid()));
+			const std::string label = FitText(fullLabel, maxLabelWidth);
 			const float width = BrowserUI::MeasureChip(label.c_str(), icon.IsValid()) + spacing + Util::IconButtonSize();
 			BrowserUI::SameLineIfFits(width);
 
@@ -446,7 +461,8 @@ namespace
 			}
 			if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
 				record.open();
-			Util::AddTooltip(T(TKEY("active_chip_tooltip"), "Click to find it in its list. Double-click to open its editor."));
+			const char* tooltip = T(TKEY("active_chip_tooltip"), "Click to find it in its list. Double-click to open its editor.");
+			Util::AddTooltip(label == fullLabel ? tooltip : std::format("{}\n\n{}", fullLabel, tooltip).c_str());
 
 			ImGui::SameLine(0.0f, spacing);
 			if (Util::IconButton("##open", Icons::TI(ICON_TI_EXTERNAL_LINK), T(TKEY("open_editor_tooltip"), "Open its editor window.")))
@@ -465,27 +481,32 @@ namespace
 		for (int scope = 0; scope < static_cast<int>(FilterScope::Count); ++scope)
 			scopeWidth = std::max(scopeWidth, ImGui::CalcTextSize(GetScopeName(static_cast<FilterScope>(scope))).x);
 		scopeWidth += style.FramePadding.x * 2.0f + ImGui::GetFrameHeight();
-		const float pluginWidth = kPluginComboWidth * scale;
-		const float chipsWidth = BrowserUI::MeasureToggleChip(state.favoriteCount) + BrowserUI::MeasureToggleChip(state.flaggedCount) +
-		                         BrowserUI::MeasureToggleChip(state.savedCount) + BrowserUI::MeasureToggleChip(state.unsavedCount) +
-		                         BrowserUI::MeasureToggleChip(state.presetCount) + spacing * 4.0f;
+		const float avail = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+		scopeWidth = std::min(scopeWidth, avail);
+		const float pluginWidth = std::min(kPluginComboWidth * scale, avail);
+		const float favoriteWidth = BrowserUI::MeasureToggleChip(state.favoriteCount);
+		const float flaggedWidth = BrowserUI::MeasureToggleChip(state.flaggedCount);
+		const float savedWidth = BrowserUI::MeasureToggleChip(state.savedCount);
+		const float unsavedWidth = BrowserUI::MeasureToggleChip(state.unsavedCount);
+		const float presetWidth = BrowserUI::MeasureToggleChip(state.presetCount);
+		const float chipsWidth = favoriteWidth + flaggedWidth + savedWidth + unsavedWidth + presetWidth + spacing * 4.0f;
 
-		const float avail = ImGui::GetContentRegionAvail().x;
 		const float fixedWidth = scopeWidth + pluginWidth + spacing * 2.0f;
-		// When the row is too narrow the chips wrap under it rather than squeezing the search field.
+		// Filters and chips wrap without squeezing the search field.
 		const bool chipsInline = avail - fixedWidth - chipsWidth - spacing >= kMinSearchWidth * scale;
-		const float searchWidth = std::max(kMinSearchWidth * scale * 0.5f, avail - fixedWidth - (chipsInline ? chipsWidth + spacing : 0.0f));
+		const bool filtersInline = avail - fixedWidth >= kMinSearchWidth * scale * 0.5f;
+		const float searchWidth = filtersInline ? avail - fixedWidth - (chipsInline ? chipsWidth + spacing : 0.0f) : avail;
 
 		Util::SearchField("##ObjectFilter", state.filter, T(TKEY("filter_hint"), "Filter... (Ctrl+F)"), searchWidth, true);
 
-		ImGui::SameLine();
+		BrowserUI::SameLineIfFits(scopeWidth);
 		ImGui::SetNextItemWidth(scopeWidth);
 		int scope = static_cast<int>(state.scope);
 		if (ImGui::Combo("##FilterBy", &scope, [](void*, int index) -> const char* { return GetScopeName(static_cast<FilterScope>(index)); }, nullptr, static_cast<int>(FilterScope::Count)))
 			state.scope = static_cast<FilterScope>(scope);
 		Util::AddTooltip(T(TKEY("filter_scope_tooltip"), "The field the filter text is matched against."));
 
-		ImGui::SameLine();
+		BrowserUI::SameLineIfFits(pluginWidth);
 		ImGui::SetNextItemWidth(pluginWidth);
 		static constexpr const char* kPluginSearchId = "BrowserPluginCombo";
 		const char* allPlugins = T(TKEY("all_plugins"), "All plugins");
@@ -501,25 +522,24 @@ namespace
 			[&state](const std::string& name, int) { state.plugin = name; },
 			[](const std::string& name, int count) { return std::format("{}  ({})###{}", name, count, name); });
 
-		if (chipsInline)
-			ImGui::SameLine();
+		BrowserUI::SameLineIfFits(favoriteWidth);
 		if (BrowserUI::ToggleChip("##OnlyFavorites", BrowserUI::StarIcon(true), state.favoriteCount, state.onlyFavorites, FavoriteColor(),
 				T(TKEY("favorites"), "Favorites")))
 			state.onlyFavorites = !state.onlyFavorites;
-		ImGui::SameLine();
+		BrowserUI::SameLineIfFits(flaggedWidth);
 		if (BrowserUI::ToggleChip("##OnlyFlagged", BrowserUI::FlagIcon(true), state.flaggedCount, state.onlyFlagged, Util::Colors::GetWarning(),
 				T(TKEY("flagged"), "Flagged")))
 			state.onlyFlagged = !state.onlyFlagged;
-		ImGui::SameLine();
-		if (BrowserUI::ToggleChip("##OnlySaved", BrowserUI::GlyphIcon(Icons::TI(MenuIcons::kSave)), state.savedCount, state.onlySaved,
+		BrowserUI::SameLineIfFits(savedWidth);
+		if (BrowserUI::ToggleChip("##OnlySaved", BrowserUI::GlyphIcon(Icons::TI(ICON_TI_DEVICE_FLOPPY)), state.savedCount, state.onlySaved,
 				Util::Colors::GetInfo(), T(TKEY("filter_saved_tooltip"), "Saved: has a JSON override on disk")))
 			state.onlySaved = !state.onlySaved;
-		ImGui::SameLine();
+		BrowserUI::SameLineIfFits(unsavedWidth);
 		if (BrowserUI::ToggleChip("##OnlyUnsaved", BrowserUI::DotIcon(), state.unsavedCount, state.onlyUnsaved, Util::Colors::GetWarning(),
 				T(TKEY("filter_unsaved_tooltip"), "Unsaved: edited since it was last saved")))
 			state.onlyUnsaved = !state.onlyUnsaved;
-		ImGui::SameLine();
-		if (BrowserUI::ToggleChip("##OnlyPreset", BrowserUI::GlyphIcon(Icons::TI(MenuIcons::kPresets)), state.presetCount, state.onlyPreset,
+		BrowserUI::SameLineIfFits(presetWidth);
+		if (BrowserUI::ToggleChip("##OnlyPreset", BrowserUI::GlyphIcon(Icons::TI(ICON_TI_STACK_2)), state.presetCount, state.onlyPreset,
 				Util::Colors::GetInfo(), T(TKEY("filter_preset_tooltip"), "Preset: the active preset ships a file for it")))
 			state.onlyPreset = !state.onlyPreset;
 	}
@@ -578,7 +598,7 @@ namespace
 				ImGui::OpenPopup("##RecentMore");
 			if (ImGui::BeginPopup("##RecentMore")) {
 				for (size_t i = shown; i < recent.size(); ++i)
-					if (Util::Selectable(std::format("{}##more{}", recent[i], i).c_str()))
+					if (Util::RoundedSelectable(std::format("{}##more{}", recent[i], i).c_str(), false))
 						OpenRecent(state, context, recent[i]);
 				ImGui::EndPopup();
 			}
@@ -632,30 +652,30 @@ namespace
 		EditorWindow& editor = *context.editor;
 		state.selectedByCategory[context.category] = row.formId;
 
-		if (ImGui::MenuItem(T(TKEY("open_editor"), "Open editor")))
+		if (Util::RoundedMenuItem(T(TKEY("open_editor"), "Open editor")))
 			OpenWidget(editor, context.category, *row.widget);
-		if (ImGui::MenuItem(T(TKEY("toggle_favorite"), "Favourite"), nullptr, row.favorite))
+		if (Util::RoundedMenuItem(T(TKEY("toggle_favorite"), "Favourite"), nullptr, row.favorite))
 			editor.ToggleFavorite(row.editorId);
 
 		ImGui::SeparatorText(T(TKEY("status"), "Status"));
 		for (const auto& [name, color] : editor.settings.recordMarkers)
-			if (ImGui::MenuItem(name.c_str(), nullptr, row.marker == name))
+			if (Util::RoundedMenuItem(name.c_str(), nullptr, row.marker == name))
 				SetMarker(state, editor, row.editorId, &name);
-		if (ImGui::MenuItem(T(TKEY("remove"), "Remove"), nullptr, false, !row.marker.empty()))
+		if (Util::RoundedMenuItem(T(TKEY("remove"), "Remove"), nullptr, false, !row.marker.empty()))
 			SetMarker(state, editor, row.editorId, nullptr);
 
 		ImGui::Separator();
-		if (ImGui::MenuItem(T(TKEY("copy_editor_id"), "Copy editor ID")))
+		if (Util::RoundedMenuItem(T(TKEY("copy_editor_id"), "Copy editor ID")))
 			ImGui::SetClipboardText(row.editorId.c_str());
-		if (ImGui::MenuItem(T(TKEY("copy_form_id"), "Copy form ID")))
+		if (Util::RoundedMenuItem(T(TKEY("copy_form_id"), "Copy form ID")))
 			ImGui::SetClipboardText(std::format("0x{}", row.formIdHex).c_str());
-		if (ImGui::MenuItem(T(TKEY("copy_save_key"), "Copy save key")))
+		if (Util::RoundedMenuItem(T(TKEY("copy_save_key"), "Copy save key")))
 			ImGui::SetClipboardText(row.widget->GetSaveKey().c_str());
 
 		ImGui::Separator();
-		if (ImGui::MenuItem(T(TKEY("show_in_folder"), "Show in folder"), nullptr, false, row.hasSavedFile))
+		if (Util::RoundedMenuItem(T(TKEY("show_in_folder"), "Show in folder"), nullptr, false, row.hasSavedFile))
 			RevealInExplorer(row.widget->GetSaveFilePath());
-		if (ImGui::MenuItem(T(TKEY("delete_json_file"), "Delete JSON file"), nullptr, false, row.hasSavedFile))
+		if (Util::RoundedMenuItem(T(TKEY("delete_json_file"), "Delete JSON file"), nullptr, false, row.hasSavedFile))
 			context.requestDeleteSavedFile(row.widget);
 		ImGui::EndPopup();
 	}
@@ -731,7 +751,7 @@ namespace
 				OpenWidget(editor, context.category, *row.widget);
 		}
 		DrawRowContextMenu(state, context, row);
-		if (rowHovered && context.category == kWeather && !editor.settings.browserShowInspector)
+		if (rowHovered && context.category == kWeather && !editor.settings.InspectorVisible() && state.inspectorExpansion == 0.0f)
 			DrawWeatherTooltip(context, row.widget);
 
 		float nameX = cellStart.x;
@@ -925,7 +945,7 @@ namespace
 		bool any = false;
 		auto badge = [&any](const char* label, const ImVec4& tint) {
 			if (any)
-				ImGui::SameLine();
+				BrowserUI::SameLineIfFits(Util::MeasureBadgeWidth(label));
 			Util::Badge(label, tint);
 			any = true;
 		};
@@ -954,13 +974,13 @@ namespace
 		ImGui::SameLine();
 		ImGui::SetNextItemWidth(-FLT_MIN);
 		if (ImGui::BeginCombo("##InspectorStatus", marker.empty() ? T(TKEY("none"), "None") : marker.c_str())) {
-			if (Util::Selectable(T(TKEY("none"), "None"), marker.empty()) && !marker.empty())
+			if (Util::RoundedSelectable(T(TKEY("none"), "None"), marker.empty()) && !marker.empty())
 				SetMarker(state, editor, editorId, nullptr);
 			for (const auto& [name, color] : editor.settings.recordMarkers) {
 				ImGui::PushID(name.c_str());
 				Util::DrawInlineIndicatorDot(ImGui::GetColorU32(color), true);
 				ImGui::SameLine();
-				if (Util::Selectable(name.c_str(), marker == name))
+				if (Util::RoundedSelectable(name.c_str(), marker == name))
 					SetMarker(state, editor, editorId, &name);
 				ImGui::PopID();
 			}
@@ -1147,7 +1167,11 @@ namespace
 		}
 		if (!canLock)
 			return;
+		const auto actionMin = ImGui::GetItemRectMin();
+		const auto actionMax = ImGui::GetItemRectMax();
 		ImGui::SameLine();
+		ImGui::SetCursorScreenPos(ImVec2(ImGui::GetCursorScreenPos().x,
+			std::round(actionMin.y + (actionMax.y - actionMin.y - Util::GetLockStatusBadgeSize()) * 0.5f)));
 		const bool locked = editor.IsWeatherLockedByUser(weatherWidget->weather);
 		if (Util::LockStatusBadgeButton("##InspectorLock", locked, EditorWindow::GetWeatherLockTooltip(locked)))
 			editor.ToggleUserWeatherLock(weatherWidget->weather);
@@ -1287,8 +1311,9 @@ void FormListPage::Draw(Browser::FormListState& state, const Context& context)
 			"Right-click a column header to show Form ID or Status."));
 		ImGui::SameLine();
 		if (Util::IconButton("##InspectorToggle", Icons::TI(ICON_TI_LAYOUT_COLUMNS), T(TKEY("inspector_toggle_tooltip"), "Show or hide the inspector"),
-				editor.settings.browserShowInspector)) {
-			editor.settings.browserShowInspector = !editor.settings.browserShowInspector;
+				editor.settings.InspectorVisible())) {
+			editor.settings.browserShowInspector = !editor.settings.InspectorVisible();
+			editor.settings.browserInspectorIndependent = true;
 			editor.Save();
 		}
 	}
@@ -1306,11 +1331,8 @@ void FormListPage::Draw(Browser::FormListState& state, const Context& context)
 	DrawRecentRow(state, context);
 	ImGui::Spacing();
 
-	if (!editor.settings.browserShowInspector) {
-		DrawList(state, context, ImGui::GetContentRegionAvail(), active);
-		return;
-	}
-	BrowserUI::SplitPane({ "##FormListSplit", kInspectorBesideMinWidth, kInspectorWidth, Browser::FormListState::kDefaultStackedRatio, editor.resetLayout }, state.stackedRatio, [&](const ImVec2& size) { DrawList(state, context, size, active); }, [&](const ImVec2& size) { DrawInspector(state, context, size, active); });
+	state.inspectorExpansion = Util::Anim::AdvanceSidebarSlide(state.inspectorExpansion, editor.settings.InspectorVisible());
+	BrowserUI::SplitPane({ .id = "##FormListSplit", .besideMinWidth = kInspectorBesideMinWidth, .detailWidth = kInspectorWidth, .defaultStackedRatio = Browser::FormListState::kDefaultStackedRatio, .resetLayout = editor.resetLayout, .detailReveal = Util::Anim::EaseInOut(state.inspectorExpansion) }, state.stackedRatio, [&](const ImVec2& size) { DrawList(state, context, size, active); }, [&](const ImVec2& size) { DrawInspector(state, context, size, active); });
 }
 
 #undef I18N_KEY_PREFIX

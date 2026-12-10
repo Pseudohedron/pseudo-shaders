@@ -27,7 +27,17 @@ on:
             - "features/**"
             - "src/Features/**"
             - "package/Shaders/**"
-            - ".github/configs/**"
+            - "tests/shaders/**"
+            - "tests/test_scene_settings_catalog_generator.py"
+            - "tests/test_scene_settings_policy.py"
+            - ".github/configs/shader-validation*.yaml"
+            - ".github/configs/shader-cache-inputs.json"
+            - ".github/configs/generate-shader-configs.ps1"
+            - "tools/build-shader-cache.py"
+            - "tools/shader_cost_report.py"
+            - "tools/feature-flip-impact.py"
+            - "tools/release_plan.py"
+            - "tests/*.py"
 
 # Least-privilege defaults; individual jobs override where needed.
 permissions:
@@ -42,16 +52,15 @@ jobs:
     check-changes:
         name: Check for changes in PRs
         runs-on: ubuntu-latest
+        # Workflow/action file changes never affect this same PR under
+        # pull_request_target (base-branch resolution) -- only take effect next PR.
         outputs:
-            # `build_ci` is CI changes that can actually be validated on a PR.
-            # Under pull_request_target, workflow definitions and composite
-            # actions resolve from the BASE branch ref — so changes to
-            # pr-checks.yaml, _shared-build.yaml, or .github/actions/** are not
-            # exercised by their own PR's runs (they only take effect on the
-            # NEXT PR after merge). Only files read from the PR's checkout
-            # (shader-validation configs) genuinely benefit from a rebuild.
-            should-build: ${{ steps.changed-files.outputs.build_any_changed == 'true' || steps.changed-files.outputs.cpp_any_changed == 'true' || steps.changed-files.outputs.build_ci_any_changed == 'true' || steps.changed-files.outcome == 'failure' }}
-            hlsl-should-build: ${{ steps.changed-files.outputs.hlsl_any_changed == 'true' || steps.changed-files.outputs.cmake_any_changed == 'true' || steps.changed-files.outputs.build_ci_any_changed == 'true' || steps.changed-files.outcome == 'failure' }}
+            should-build: ${{ steps.check.outputs.should-build }}
+            hlsl-should-build: ${{ steps.check.outputs.hlsl-should-build }}
+            shader-tests-should-build: ${{ steps.check.outputs.shader-tests-should-build }}
+            cpp-tests-should-build: ${{ steps.check.outputs.cpp-tests-should-build }}
+            python-tests-should-build: ${{ steps.check.outputs.python-tests-should-build }}
+            changed-files-json: ${{ steps.check.outputs.changed-files-json }}
         steps:
             - uses: actions/checkout@v6
               with:
@@ -62,45 +71,12 @@ jobs:
                   git fetch origin refs/pull/${{ github.event.pull_request.number }}/head
                   git fetch origin ${{ github.event.pull_request.base.sha }}
 
-            - name: Get changed files
-              id: changed-files
-              uses: tj-actions/changed-files@v47
-              continue-on-error: true
+            - name: Check for build/shader changes
+              id: check
+              uses: ./.github/actions/check-build-changes
               with:
-                  files_yaml: |
-                      cpp:
-                        - '**.cpp'
-                        - '**.h'
-                        - '**.hpp'
-                        - '**.c'
-                        - 'src/**'
-                        - 'include/**'
-                        - '!**.hlsl'
-                        - '!**.hlsli'
-                      build:
-                        - 'CMakeLists.txt'
-                        - 'CMakePresets.json'
-                        - 'vcpkg.json'
-                        - 'vcpkg-configuration.json'
-                        - '.gitmodules'
-                        - 'extern/**'
-                      cmake:
-                        - 'CMakeLists.txt'
-                        - 'CMakePresets.json'
-                        - 'cmake/**'
-                      # Only files read from the PR's checkout during the build
-                      # belong here. Workflow definitions and composite actions
-                      # are resolved from the base branch under pull_request_target,
-                      # so changes to them cannot be validated on the PR itself.
-                      build_ci:
-                        - '.github/configs/**'
-                      hlsl:
-                        - '**.hlsl'
-                        - '**.hlsli'
-                        - 'package/Shaders/**'
-                        - 'features/**/Shaders/**'
-                  base_sha: ${{ github.event.pull_request.base.sha }}
-                  sha: ${{ github.event.pull_request.head.sha }}
+                  base-sha: ${{ github.event.pull_request.base.sha }}
+                  head-sha: ${{ github.event.pull_request.head.sha }}
 
     # Security: this job compiles untrusted fork code.
     # It uses _shared-build.yaml which enforces permissions: contents: read and receives NO secrets.
@@ -119,24 +95,63 @@ jobs:
             repository: ${{ github.event.pull_request.head.repo.full_name }}
             run-cpp: ${{ needs.check-changes.outputs.should-build != 'false' }}
             run-shader-validation: ${{ needs.check-changes.outputs.hlsl-should-build != 'false' }}
+            run-shader-tests: ${{ needs.check-changes.outputs.shader-tests-should-build != 'false' }}
+            run-cpp-tests: ${{ needs.check-changes.outputs.python-tests-should-build != 'false' }}
             hlsl-should-build: ${{ needs.check-changes.outputs.hlsl-should-build || 'true' }}
-            # PR builds use mild optimization (no LTCG, public-symbols PDB only)
-            # for ~2x faster CI; releases keep the full-fat ALL preset.
+            shader-tests-should-build: ${{ needs.check-changes.outputs.shader-tests-should-build || 'true' }}
+            cpp-tests-should-build: ${{ needs.check-changes.outputs.cpp-tests-should-build || 'true' }}
+            python-tests-should-build: ${{ needs.check-changes.outputs.python-tests-should-build || 'true' }}
+            changed-files-json: ${{ needs.check-changes.outputs.changed-files-json }}
+            # Also run the release-parity pass (/O3 + profile) incrementally, so /O3-only
+            # warnings (e.g. X4000) that would break the release cache are caught pre-merge.
+            # run-full-config-validation stays on, so PRs cover both sets.
+            release-parity-validation: true
+            # Mild optimization (no LTCG) for faster CI; releases keep ALL. This
+            # job is always restore-only (pull_request_target can never save,
+            # see setup-build-environment's trust check) -- maint-warm-windows-
+            # build-cache.yaml is what keeps this preset's cache warm.
             cmake-preset: PR
 
-    # Security: this job uses GITHUB_TOKEN with write permissions but does NOT execute
-    # fork code — it only downloads pre-built artifacts from the build job above.
+    # Inline (no secrets in scope, read-only permissions) and build-only/unmatrixed: proves the
+    # cross-compile toolchain works, but a Linux runner can't run the resulting Windows PE DLL.
+    build-linux-cross-compile:
+        name: Build (Linux cross-compile, build-only)
+        needs: [check-changes]
+        if: >
+            always() && !cancelled() &&
+            !github.event.pull_request.draft &&
+            needs.check-changes.outputs.should-build != 'false'
+        uses: ./.github/workflows/_shared-cross-compile.yaml
+        with:
+            ref: ${{ github.event.pull_request.head.sha }}
+            repository: ${{ github.event.pull_request.head.repo.full_name }}
+            allow-unsafe-checkout: ${{ github.event_name == 'pull_request_target' }}
+
+    # Security: this job has GITHUB_TOKEN write permissions but executes no fork
+    # code. It sparse-checks-out the BASE branch (trusted) for the
+    # publish-release composite and downloads the build job's pre-built artifacts.
     prerelease:
         name: Post Prerelease from PR
         needs: [build]
         if: >
             always() && !cancelled() &&
             needs.build.outputs.cpp-built == 'true'
-        runs-on: windows-2025
+        # No compilation here: artifact download + gh/jq notes + the
+        # publish-release composite. release-dev.yaml's equivalent job
+        # already runs this exact shape on ubuntu-latest.
+        runs-on: ubuntu-latest
         permissions:
             contents: write
             pull-requests: write
         steps:
+            # Sparse-checkout only the composite action. Under
+            # pull_request_target the default ref is the BASE branch, so this
+            # introduces no fork code into this write-token job.
+            - name: Check out composite action
+              uses: actions/checkout@v6
+              with:
+                  sparse-checkout: .github/actions
+
             - name: Download dist artifacts
               uses: actions/download-artifact@v7
               with:
@@ -181,9 +196,10 @@ jobs:
 
             - name: Upload prerelease (custom notes)
               if: steps.gen_notes.outputs.notes_generated == 'true'
-              uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1
+              uses: ./.github/actions/publish-release
               with:
-                  name: "Community Shaders ${{ needs.build.outputs.version }} PR #${{ github.event.pull_request.number }}"
+                  token: ${{ secrets.GITHUB_TOKEN }}
+                  name: "Open Shaders ${{ needs.build.outputs.version }} PR #${{ github.event.pull_request.number }}"
                   tag: v${{ needs.build.outputs.version }}-pr${{ github.event.pull_request.number }}
                   # Anchor the preview tag to the PR head, not the base tip.
                   # Without this, pull_request_target makes GITHUB_SHA the base
@@ -193,27 +209,24 @@ jobs:
                   # semantic-release's floor for every RC cut from dev.
                   commit: ${{ github.event.pull_request.head.sha }}
                   prerelease: true
-                  artifacts: "${{ github.workspace }}/dist/CommunityShaders_AIO-*.7z,${{ github.workspace }}/dist/CommunityShaders_AIO-*.zip"
-                  bodyFile: release-notes.md
-                  allowUpdates: true
-                  replacesArtifacts: true
-                  removeArtifacts: true
+                  artifacts: "${{ github.workspace }}/dist/*_AIO-*.7z"
+                  body-file: release-notes.md
+                  download-artifact: "false"
 
             - name: Upload prerelease (auto-generated notes)
               if: steps.gen_notes.outputs.notes_generated != 'true'
-              uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1
+              uses: ./.github/actions/publish-release
               with:
-                  name: "Community Shaders ${{ needs.build.outputs.version }} PR #${{ github.event.pull_request.number }}"
+                  token: ${{ secrets.GITHUB_TOKEN }}
+                  name: "Open Shaders ${{ needs.build.outputs.version }} PR #${{ github.event.pull_request.number }}"
                   tag: v${{ needs.build.outputs.version }}-pr${{ github.event.pull_request.number }}
                   # Anchor to the PR head, not the base tip — see the custom-notes
                   # step above for why dev-reachable preview tags break releases.
                   commit: ${{ github.event.pull_request.head.sha }}
                   prerelease: true
-                  artifacts: "${{ github.workspace }}/dist/CommunityShaders_AIO-*.7z,${{ github.workspace }}/dist/CommunityShaders_AIO-*.zip"
-                  generateReleaseNotes: true
-                  allowUpdates: true
-                  replacesArtifacts: true
-                  removeArtifacts: true
+                  artifacts: "${{ github.workspace }}/dist/*_AIO-*.7z"
+                  generate-release-notes: "true"
+                  download-artifact: "false"
 
             - name: Comment on PR
               if: success()
@@ -224,6 +237,125 @@ jobs:
                   message: |
                       ✅ A pre-release build is available for this PR:
                       [Download](https://github.com/${{ github.repository }}/releases/tag/v${{ needs.build.outputs.version }}-pr${{ github.event.pull_request.number }})
+
+    shader-cost-pr:
+        name: Shader Compile Cost (PR)
+        # Waits for the build so the PR's own (incremental) compile timings
+        # exist; runs even when the build is skipped or fails.
+        needs: [check-changes, build]
+        if: always() && !cancelled() && !github.event.pull_request.draft && needs.check-changes.outputs.hlsl-should-build != 'false'
+        runs-on: ubuntu-latest
+        outputs:
+            has-report: ${{ steps.report.outputs.has-report }}
+        permissions:
+            contents: read
+            actions: read
+        steps:
+            # Under pull_request_target this is the BASE branch, so the tool
+            # that parses PR content is trusted; it only reads PR git objects.
+            - name: Checkout code
+              uses: actions/checkout@v6
+              with:
+                  fetch-depth: 0
+
+            - name: Setup Python
+              uses: actions/setup-python@v6
+              with:
+                  python-version: "3.11"
+
+            - name: Install PyYAML
+              run: pip install pyyaml
+
+            - name: Fetch PR head
+              env:
+                  PR_NUMBER: ${{ github.event.pull_request.number }}
+              run: git fetch origin "refs/pull/$PR_NUMBER/head:refs/pr_head"
+
+            # Weights come from the latest unexpired dev timing artifacts (full
+            # runs); without one the report degrades to variant counts.
+            - name: Download baseline compile timings
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  REPO: ${{ github.repository }}
+              shell: bash
+              run: |
+                  mkdir -p timing
+                  for runtime in VR SE; do
+                    id=$(gh api "repos/$REPO/actions/artifacts?name=shader-compile-timing-$runtime&per_page=50" \
+                      --jq '[.artifacts[] | select(.expired == false)] | map(select(.workflow_run.head_branch == "dev"))[0].id // empty') || true
+                    if [ -n "$id" ] && gh api "repos/$REPO/actions/artifacts/$id/zip" > "timing/$runtime.zip"; then
+                      unzip -oq "timing/$runtime.zip" -d timing || true
+                    fi
+                  done
+                  ls timing
+
+            # An older dev run (two weeks back or more) lets the report show dev's
+            # own trend, which catches many small increases no single PR trips.
+            - name: Download reference compile timings
+              continue-on-error: true
+              env:
+                  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+                  REPO: ${{ github.repository }}
+              shell: bash
+              run: |
+                  mkdir -p timing-ref
+                  cutoff=$(date -u -d '14 days ago' +%Y-%m-%dT%H:%M:%SZ)
+                  for runtime in VR SE; do
+                    id=$(gh api "repos/$REPO/actions/artifacts?name=shader-compile-timing-$runtime&per_page=100" \
+                      --jq "[.artifacts[] | select(.expired == false and .workflow_run.head_branch == \"dev\" and .created_at <= \"$cutoff\")][0].id // empty") || true
+                    if [ -n "$id" ] && gh api "repos/$REPO/actions/artifacts/$id/zip" > "timing-ref/$runtime.zip"; then
+                      unzip -oq "timing-ref/$runtime.zip" -d timing-ref || true
+                    fi
+                  done
+                  ls timing-ref
+
+            - name: Download this PR's compile timings
+              continue-on-error: true
+              uses: actions/download-artifact@v7
+              with:
+                  pattern: shader-compile-timing-*
+                  merge-multiple: true
+                  path: pr-timing
+
+            - name: Estimate shader compile cost change
+              id: report
+              env:
+                  BASE_SHA: ${{ github.event.pull_request.base.sha }}
+              run: |
+                  python tools/shader_cost_report.py --base "$BASE_SHA" --head refs/pr_head \
+                    --timing-vr timing/shader-compile-timing-VR.json --timing-se timing/shader-compile-timing-SE.json \
+                    --pr-timing-vr pr-timing/shader-compile-timing-VR.json --pr-timing-se pr-timing/shader-compile-timing-SE.json \
+                    --ref-timing-vr timing-ref/shader-compile-timing-VR.json --ref-timing-se timing-ref/shader-compile-timing-SE.json \
+                    --out shader-cost-report.md
+                  if [ -f shader-cost-report.md ]; then echo "has-report=true" >> "$GITHUB_OUTPUT"; fi
+
+            - name: Upload shader cost report
+              if: steps.report.outputs.has-report == 'true'
+              uses: actions/upload-artifact@v7
+              with:
+                  name: pr-shader-cost
+                  path: shader-cost-report.md
+
+    shader-cost-pr-comment:
+        name: Comment on PR with shader compile cost
+        needs: shader-cost-pr
+        if: needs.shader-cost-pr.outputs.has-report == 'true'
+        runs-on: ubuntu-latest
+        permissions:
+            pull-requests: write
+        steps:
+            - name: Download shader cost report
+              uses: actions/download-artifact@v7
+              with:
+                  name: pr-shader-cost
+                  path: .
+
+            - name: Comment on PR with shader compile cost
+              uses: thollander/actions-comment-pull-request@24bffb9b452ba05a4f3f77933840a6a841d1b32b # v3
+              with:
+                  file-path: shader-cost-report.md
+                  mode: upsert
+                  comment-tag: shader-compile-cost
 
     feature-audit-pr:
         name: Feature Version Audit (PR)
@@ -250,12 +382,10 @@ jobs:
             - name: Run feature version audit (PR check)
               id: audit
               run: |
-                  set +e
-                  python tools/feature_version_audit.py --pr-check --ci --base ${{ github.event.pull_request.base.sha }} --head refs/pr_head > pr-feature-audit.md
-                  EXIT_CODE=$?
-                  set -e
+                  # Informative only -- release-semantic.yaml's post-bump
+                  # step is the actual blocking gate.
+                  python tools/feature_version_audit.py --pr-check --base ${{ github.event.pull_request.base.sha }} --head refs/pr_head > pr-feature-audit.md
                   cat pr-feature-audit.md
-                  exit $EXIT_CODE
 
             - name: Upload feature audit markdown (PR)
               if: always()

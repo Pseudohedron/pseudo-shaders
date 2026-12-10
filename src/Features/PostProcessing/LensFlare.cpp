@@ -1,16 +1,20 @@
 #include "LensFlare.h"
 
-#include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
 #include "Features/PostProcessing.h"
+#include "GpuPass.h"
 #include "I18n/I18n.h"
 #include "Menu/MenuIcons.h"
+#include "PostProcessingUI.h"
 #include "ShaderCache.h"
-#include "State.h"
 #include "Util.h"
 #include "Utils/DebugView.h"
+#include "Utils/Game.h"
+#include "Utils/SettingsControl.h"
 
 namespace
 {
+	using LensFlareSettings = LensFlare::Settings;
+
 	uint NormaliseFFTResolution(int resolution)
 	{
 		const uint clamped = std::clamp(static_cast<uint>(std::max(resolution, 0)), LensFlare::FFT_MIN, LensFlare::FFT_MAX);
@@ -20,6 +24,45 @@ namespace
 	uint GetFFTVariant(uint resolution)
 	{
 		return static_cast<uint>(std::countr_zero(resolution) - std::countr_zero(LensFlare::FFT_MIN));
+	}
+
+	bool IsBokehGhostMode(int mode)
+	{
+		return mode >= static_cast<int>(LensFlare::GhostMode::Quality);
+	}
+
+	bool IsUltraGhostMode(int mode)
+	{
+		return mode == static_cast<int>(LensFlare::GhostMode::Ultra);
+	}
+
+	bool HasUltraKernelChanged(const LensFlareSettings& oldSettings, const LensFlareSettings& newSettings)
+	{
+		for (size_t i = 0; i < oldSettings.Ghosts.size(); ++i) {
+			if (oldSettings.Ghosts[i].Enabled != newSettings.Ghosts[i].Enabled ||
+				oldSettings.Ghosts[i].KernelScale != newSettings.Ghosts[i].KernelScale) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool ShouldInvalidateBokehFFT(const LensFlareSettings& oldSettings, const LensFlareSettings& newSettings)
+	{
+		if (!IsBokehGhostMode(oldSettings.GhostModeInt) && !IsBokehGhostMode(newSettings.GhostModeInt))
+			return false;
+
+		if (oldSettings.GhostModeInt != newSettings.GhostModeInt ||
+			oldSettings.FFTResolution != newSettings.FFTResolution ||
+			oldSettings.KernelScale != newSettings.KernelScale ||
+			oldSettings.FStop != newSettings.FStop ||
+			oldSettings.ApertureBlades != newSettings.ApertureBlades ||
+			oldSettings.ApertureRotation != newSettings.ApertureRotation) {
+			return true;
+		}
+
+		return (IsUltraGhostMode(oldSettings.GhostModeInt) || IsUltraGhostMode(newSettings.GhostModeInt)) &&
+		       HasUltraKernelChanged(oldSettings, newSettings);
 	}
 }
 
@@ -61,6 +104,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 
 void LensFlare::DrawSettings()
 {
+	const auto oldSettings = settings;
 	auto tooltip = [](const char* text) {
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::TextUnformatted(text);
@@ -87,11 +131,12 @@ void LensFlare::DrawSettings()
 			T("feature.post_processing.lens_flare.ghost_mode_quality", "Quality (FFT Bokeh)"),
 			T("feature.post_processing.lens_flare.ghost_mode_ultra", "Ultra (Per-Ghost FFT)")
 		};
-		ImGui::Combo(T("feature.post_processing.lens_flare.ghost_mode", "Ghost Mode"), &settings.GhostModeInt, modeNames, 3);
+		Util::Combo(T("feature.post_processing.lens_flare.ghost_mode", "Ghost Mode"), &settings.GhostModeInt, modeNames, 3);
 		tooltip(T("feature.post_processing.lens_flare.tooltip_ghost_mode",
 			"Fast: procedural radial ghosts (low cost).\n"
 			"Quality: FFT convolution with bokeh shape.\n"
-			"Ultra: per-ghost kernel sizes via multi-pass FFT (expensive)."));
+			"Ultra: per-ghost kernel sizes via multi-pass FFT (expensive).\n"
+			"In VR the FFT runs once per eye, doubling its cost."));
 	}
 
 	if (settings.GhostModeInt == static_cast<int>(GhostMode::Quality) || settings.GhostModeInt == static_cast<int>(GhostMode::Ultra)) {
@@ -113,13 +158,13 @@ void LensFlare::DrawSettings()
 			DrawCameraControlledNote();
 		ImGui::BeginDisabled(cam != nullptr);
 		{
-			const SceneWidgetInterceptor::ProxyScope proxy(&settings.ApertureBlades, 1.0f);
+			const SettingsControl::ProxyScope proxy(&settings.ApertureBlades, 1.0f);
 			ImGui::SliderInt(T("feature.post_processing.lens_flare.aperture_blades", "Aperture Blades"), &apertureBlades, 3, 10);
 		}
 		tooltip(T("feature.post_processing.lens_flare.tooltip_aperture_blades", "Number of aperture blades for the procedural bokeh shape."));
 
 		{
-			const SceneWidgetInterceptor::ProxyScope proxy(&settings.FStop, 1.0f);
+			const SettingsControl::ProxyScope proxy(&settings.FStop, 1.0f);
 			ImGui::SliderFloat(T("feature.post_processing.lens_flare.f_stop", "F-Stop"), &fStop, 1.0f, 22.0f, "F%.1f");
 		}
 		tooltip(T("feature.post_processing.lens_flare.tooltip_f_stop",
@@ -127,34 +172,22 @@ void LensFlare::DrawSettings()
 			"Controls the bokeh shape characteristics."));
 
 		{
-			const SceneWidgetInterceptor::ProxyScope proxy(&settings.ApertureRotation, 1.0f);
+			const SettingsControl::ProxyScope proxy(&settings.ApertureRotation, 1.0f);
 			ImGui::SliderFloat(T("feature.post_processing.lens_flare.aperture_rotation", "Aperture Rotation"), &apertureRotation, -180.0f, 180.0f, "%.1f deg");
 		}
 		tooltip(T("feature.post_processing.lens_flare.tooltip_aperture_rotation", "Rotation of the procedural aperture."));
 		ImGui::EndDisabled();
 
-		if (!cam && !SceneWidgetInterceptor::IsArmed()) {
+		if (!cam && !SettingsControl::IsReplicating()) {
 			settings.ApertureBlades = apertureBlades;
 			settings.FStop = fStop;
 			settings.ApertureRotation = apertureRotation;
 		}
 
-		// FFT Resolution
-		{
-			const char* resNames[] = { "128", "256", "512", "1024" };
-			int resValues[] = { 128, 256, 512, 1024 };
-			int curIdx = 1;
-			for (int i = 0; i < 4; i++)
-				if (resValues[i] == settings.FFTResolution)
-					curIdx = i;
-
-			ImGui::BeginDisabled(SceneWidgetInterceptor::IsArmed());
-			if (ImGui::Combo(T("feature.post_processing.lens_flare.fft_resolution", "FFT Resolution"), &curIdx, resNames, 4))
-				settings.FFTResolution = resValues[curIdx];
-			ImGui::EndDisabled();
-
-			tooltip(T("feature.post_processing.lens_flare.tooltip_fft_resolution", "Resolution of the FFT convolution. Higher = sharper bokeh ghost shapes but more expensive."));
-		}
+		ImGui::BeginDisabled(SettingsControl::IsReplicating());
+		PostProcessingUI::FFTResolutionCombo(T("feature.post_processing.lens_flare.fft_resolution", "FFT Resolution"), settings.FFTResolution);
+		tooltip(T("feature.post_processing.lens_flare.tooltip_fft_resolution", "Resolution of the FFT convolution. Higher = sharper bokeh ghost shapes but more expensive."));
+		ImGui::EndDisabled();
 
 		ImGui::SliderFloat(T("feature.post_processing.lens_flare.kernel_scale", "Kernel Scale"), &settings.KernelScale, 0.01f, 0.5f, "%.3f");
 		tooltip(T("feature.post_processing.lens_flare.tooltip_kernel_scale",
@@ -187,7 +220,7 @@ void LensFlare::DrawSettings()
 			}
 			ImGui::PopID();
 		}
-		ImGui::BeginDisabled(SceneWidgetInterceptor::IsArmed());
+		ImGui::BeginDisabled(SettingsControl::IsReplicating());
 		if (Util::Button(T("feature.post_processing.lens_flare.reset_ghosts_to_default", "Reset Ghosts to Default"))) {
 			GhostSettings defaults[NUM_GHOSTS] = {
 				{ { { 1.0f, 0.8f, 0.4f, 1.0f } }, -1.5f, true, 1.0f },
@@ -213,6 +246,9 @@ void LensFlare::DrawSettings()
 	ImGui::SliderFloat(T("feature.post_processing.lens_flare.halo_compression", "Halo Compression"), &settings.HaloCompression, 0.1f, 2.0f, "%.3f");
 	tooltip(T("feature.post_processing.lens_flare.tooltip_halo_compression", "Fisheye distortion strength for the halo effect"));
 	ImGui::SliderFloat(T("feature.post_processing.lens_flare.halo_chroma_shift", "Halo Chroma Shift"), &settings.HaloChromaShift, 0.0f, 0.1f, "%.4f");
+
+	if (ShouldInvalidateBokehFFT(oldSettings, settings))
+		bokehFFTDirty = true;
 }
 
 void LensFlare::DrawDebugSection()
@@ -233,23 +269,34 @@ void LensFlare::DrawDebugSection()
 
 	Util::SectionCard card("##LensFlareBuffers", ICON_TI_EYE, T("feature.post_processing.lens_flare.debug_card_buffers", "Buffers"));
 	static float debugRescale = .25f;
+	const float debugTextureScale = debugRescale * Util::GetUIScale();
 	ImGui::SliderFloat(T("feature.post_processing.lens_flare.view_resize", "View Resize"), &debugRescale, 0.f, 1.f);
-	BUFFER_VIEWER_NODE_TITLE(texThreshold, T("feature.post_processing.lens_flare.buffer_threshold", "Threshold (half-res)"), debugRescale);
-	BUFFER_VIEWER_NODE_TITLE(texGhostHalo, T("feature.post_processing.lens_flare.buffer_ghost_halo", "Ghost + Halo (half-res)"), debugRescale);
-	BUFFER_VIEWER_NODE_TITLE(texBlurTemp, T("feature.post_processing.lens_flare.buffer_blur_temp", "Blur Temp (quarter-res)"), debugRescale);
+	BUFFER_VIEWER_NODE_TITLE(texThreshold, T("feature.post_processing.lens_flare.buffer_threshold", "Threshold (half-res)"), debugTextureScale);
+	BUFFER_VIEWER_NODE_TITLE(texGhostHalo, T("feature.post_processing.lens_flare.buffer_ghost_halo", "Ghost + Halo (half-res)"), debugTextureScale);
+	BUFFER_VIEWER_NODE_TITLE(texBlurTemp, T("feature.post_processing.lens_flare.buffer_blur_temp", "Blur Temp (quarter-res)"), debugTextureScale);
 	if (settings.GhostModeInt >= (int)GhostMode::Quality) {
-		BUFFER_VIEWER_NODE_TITLE(texFFTResult, T("feature.post_processing.lens_flare.buffer_fft_result", "FFT Convolution Result"), debugRescale);
+		BUFFER_VIEWER_NODE_TITLE(texFFTResult, T("feature.post_processing.lens_flare.buffer_fft_result", "FFT Convolution Result"), debugTextureScale);
 	}
 }
 
 void LensFlare::RestoreDefaultSettings()
 {
 	settings = {};
+	bokehFFTDirty = true;
 }
 
 void LensFlare::LoadSettings(json& o_json)
 {
-	settings = o_json;
+	const auto oldSettings = settings;
+	try {
+		settings = o_json;
+	} catch (const json::exception& e) {
+		logger::error("Failed to load Lens Flare settings: {}", e.what());
+		RestoreDefaultSettings();
+		return;
+	}
+	if (ShouldInvalidateBokehFFT(oldSettings, settings))
+		bokehFFTDirty = true;
 }
 
 void LensFlare::SaveSettings(json& o_json)
@@ -259,20 +306,16 @@ void LensFlare::SaveSettings(json& o_json)
 
 void LensFlare::SetupResources()
 {
-	auto renderer = globals::game::renderer;
 	auto device = globals::d3d::device;
 
 	logger::debug("LensFlare: Creating buffers...");
 	{
-		lensFlareCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<LensFlareCB>());
+		lensFlareCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<LensFlareCB>(), "Post Processing Lens Flare CB");
 	}
 
 	logger::debug("LensFlare: Creating 2D textures...");
 	{
-		auto gameTexMainCopy = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN_COPY];
-
-		D3D11_TEXTURE2D_DESC baseDesc;
-		REX::W32::AsReal(gameTexMainCopy.texture)->GetDesc(&baseDesc);
+		auto baseDesc = owner->GetPipelineTextureDesc();
 
 		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
 			.Format = DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -286,7 +329,7 @@ void LensFlare::SetupResources()
 			.Texture2D = { .MipSlice = 0 }
 		};
 
-		auto createTex = [&](eastl::unique_ptr<Texture2D>& tex, uint width, uint height) {
+		auto createTex = [&](eastl::unique_ptr<Texture2D>& tex, uint width, uint height, const char* resourceName) {
 			D3D11_TEXTURE2D_DESC texDesc = baseDesc;
 			texDesc.Width = width;
 			texDesc.Height = height;
@@ -294,7 +337,7 @@ void LensFlare::SetupResources()
 			texDesc.MipLevels = 1;
 			texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
 			texDesc.MiscFlags = 0;
-			tex = eastl::make_unique<Texture2D>(texDesc);
+			tex = eastl::make_unique<Texture2D>(texDesc, resourceName);
 			tex->CreateSRV(srvDesc);
 			tex->CreateUAV(uavDesc);
 		};
@@ -302,13 +345,14 @@ void LensFlare::SetupResources()
 		uint fullW = baseDesc.Width;
 		uint fullH = baseDesc.Height;
 		uint halfW = std::max(fullW / 2, 1u);
+		halfW -= halfW % Util::EyeCount();
 		uint halfH = std::max(fullH / 2, 1u);
 		uint quarterW = std::max(fullW / 4, 1u);
 		uint quarterH = std::max(fullH / 4, 1u);
 
-		createTex(texThreshold, halfW, halfH);       // half resolution
-		createTex(texGhostHalo, halfW, halfH);       // half resolution
-		createTex(texBlurTemp, quarterW, quarterH);  // quarter resolution
+		createTex(texThreshold, halfW, halfH, "Post Processing Lens Flare Threshold");            // half resolution
+		createTex(texGhostHalo, halfW, halfH, "Post Processing Lens Flare Ghost Halo");           // half resolution
+		createTex(texBlurTemp, quarterW, quarterH, "Post Processing Lens Flare Blur Temporary");  // quarter resolution
 
 		logger::debug("LensFlare: textures created - full {}x{}, half {}x{}, quarter {}x{}", fullW, fullH, halfW, halfH, quarterW, quarterH);
 	}
@@ -325,6 +369,7 @@ void LensFlare::SetupResources()
 			.MaxLOD = D3D11_FLOAT32_MAX
 		};
 		DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, colorSampler.put()));
+		Util::SetResourceName(colorSampler.get(), "Post Processing Lens Flare Color Sampler");
 
 		D3D11_SAMPLER_DESC borderDesc = {
 			.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -336,6 +381,7 @@ void LensFlare::SetupResources()
 			.MaxLOD = D3D11_FLOAT32_MAX
 		};
 		DX::ThrowIfFailed(device->CreateSamplerState(&borderDesc, borderSampler.put()));
+		Util::SetResourceName(borderSampler.get(), "Post Processing Lens Flare Border Sampler");
 	}
 
 	CompileComputeShaders();
@@ -374,7 +420,8 @@ void LensFlare::CreateFFTTextures(uint resolution)
 
 	// FFT ping-pong textures (RG32F)
 	for (int pp = 0; pp < 2; pp++) {
-		texFFT[pp] = eastl::make_unique<Texture2D>(texDesc);
+		auto resourceName = std::format("Post Processing Lens Flare FFT {}", pp);
+		texFFT[pp] = eastl::make_unique<Texture2D>(texDesc, resourceName.c_str());
 		texFFT[pp]->CreateSRV(srvDesc);
 		texFFT[pp]->CreateUAV(uavDesc);
 	}
@@ -385,7 +432,7 @@ void LensFlare::CreateFFTTextures(uint resolution)
 	}
 
 	// Scene FFT cache (RG32F) — reused across kernel groups in Ultra mode
-	texSceneFFT = eastl::make_unique<Texture2D>(texDesc);
+	texSceneFFT = eastl::make_unique<Texture2D>(texDesc, "Post Processing Lens Flare Scene FFT");
 	texSceneFFT->CreateSRV(srvDesc);
 	texSceneFFT->CreateUAV(uavDesc);
 
@@ -394,7 +441,7 @@ void LensFlare::CreateFFTTextures(uint resolution)
 	srvDesc.Format = texDesc.Format;
 	uavDesc.Format = texDesc.Format;
 
-	texFFTResult = eastl::make_unique<Texture2D>(texDesc);
+	texFFTResult = eastl::make_unique<Texture2D>(texDesc, "Post Processing Lens Flare FFT Result");
 	texFFTResult->CreateSRV(srvDesc);
 	texFFTResult->CreateUAV(uavDesc);
 
@@ -409,30 +456,17 @@ void LensFlare::ClearShaderCache()
 {
 	outputReady = false;
 	BumpShaderGeneration();
-	const auto shaderPtrs = std::array{
-		&thresholdCS, &ghostHaloCS, &blurDownCS, &blurUpCS,
-		&fftMultiplyCS,
-		&bokehPrepareCS, &fftThresholdCS, &fftGhostComposeCS, &fftGhostComposeFirstCS
-	};
-
 	{
 		std::lock_guard lock(shaderMutex);
-		for (auto shader : shaderPtrs)
-			if ((*shader)) {
-				(*shader)->Release();
-				shader->detach();
-			}
-		for (auto shaders : { &fftRowCS, &fftColCS, &fftRowInvCS, &fftColInvCS }) {
-			for (auto& shader : *shaders) {
-				if (shader) {
-					shader->Release();
-					shader.detach();
-				}
-			}
+		Util::ClearShaders<ID3D11ComputeShader>({ thresholdCS, ghostHaloCS, blurDownCS, blurUpCS,
+			fftMultiplyCS, bokehPrepareCS, fftThresholdCS, fftGhostComposeCS, fftGhostComposeFirstCS });
+		for (uint i = 0; i < FFT_VARIANT_COUNT; ++i) {
+			Util::ClearShaders<ID3D11ComputeShader>({ fftRowCS[i], fftColCS[i], fftRowInvCS[i], fftColInvCS[i] });
 		}
 	}
 	bokehFFTDirty = true;
 
+	globals::shaderCache->ClearStandaloneComputeCache(L"PostProcessing/LensFlare");
 	CompileComputeShaders();
 }
 
@@ -494,8 +528,11 @@ void LensFlare::PrepareBokehFFT(BokehFFTCache& cache, const LensFlareCB& data)
 		cache.apertureBlades == data.ApertureBlades)
 		return;
 
+	CS_GPU_PASS("PostProcessing::LensFlare::BokehFFT");
+
 	if (!cache.texture) {
-		cache.texture = eastl::make_unique<Texture2D>(texSceneFFT->desc);
+		const auto resourceName = std::format("PostProcessing::LensFlare::BokehFFT{}", &cache - bokehFFTCache.data());
+		cache.texture = eastl::make_unique<Texture2D>(texSceneFFT->desc, resourceName.c_str());
 		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
 			.Format = texSceneFFT->desc.Format,
 			.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D,
@@ -625,6 +662,8 @@ void LensFlare::DrawQuality(TextureInfo& inout_tex, LensFlareCB& data)
 	if (!FFTShadersReady(targetRes))
 		return;
 
+	CS_GPU_PASS("PostProcessing::LensFlare::Convolution");
+
 	uint N = currentFFTResolution;
 	uint halfW = texThreshold->desc.Width;
 	uint halfH = texThreshold->desc.Height;
@@ -700,93 +739,99 @@ void LensFlare::DrawQuality(TextureInfo& inout_tex, LensFlareCB& data)
 	}
 	bokehFFTDirty = false;
 
-	// === Step 1: Threshold scene → FFT format (RG32F, N×N) ===
-	if (fftThresholdCS) {
-		data.OutputWidth = (float)N;
-		data.OutputHeight = (float)N;
-		data.InputWidth = (float)halfW;
-		data.InputHeight = (float)halfH;
-		lensFlareCB->Update(data);
-		auto cb = lensFlareCB->CB();
-		context->CSSetConstantBuffers(1, 1, &cb);
-
-		ID3D11ShaderResourceView* srv = texThreshold->srv.get();
-		ID3D11UnorderedAccessView* uav = texFFT[0]->uav.get();
-		context->CSSetShaderResources(0, 1, &srv);
-		context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-		context->CSSetShader(fftThresholdCS.get(), nullptr, 0);
-		context->Dispatch((N + 7) >> 3, (N + 7) >> 3, 1);
-
-		srv = nullptr;
-		uav = nullptr;
-		context->CSSetShaderResources(0, 1, &srv);
-		context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
-	}
-
-	// === Step 2: Forward FFT scene → cache in texSceneFFT ===
-	{
-		DispatchFFT(fftRowCS[fftVariant].get(), texFFT[0].get(), texFFT[1].get(), N);
-		DispatchFFT(fftColCS[fftVariant].get(), texFFT[1].get(), texSceneFFT.get(), N);
-	}
-
-	// === Step 3: Per-group convolution loop ===
 	float originalHaloStrength = data.HaloStrength;
 
-	for (int gi = 0; gi < (int)groups.size(); gi++) {
-		auto& group = groups[gi];
-
-		// Update CB for this group
-		data.KernelScale = group.kernelScale;
-		data.ActiveGhostMask = group.ghostMask;
-		if (gi > 0)
-			data.HaloStrength = 0.f;  // Halo only in first group
-
-		auto& cache = bokehFFTCache[gi];
-		PrepareBokehFFT(cache, data);
-
-		// 3b: Frequency-domain multiply (scene × bokeh)
-		if (fftMultiplyCS) {
-			std::array<ID3D11ShaderResourceView*, 2> mulSrvs = { texSceneFFT->srv.get(), cache.texture->srv.get() };
-			std::array<ID3D11UnorderedAccessView*, 1> mulUavs = { texFFT[1]->uav.get() };
-
-			context->CSSetShaderResources(0, (uint)mulSrvs.size(), mulSrvs.data());
-			context->CSSetUnorderedAccessViews(0, (uint)mulUavs.size(), mulUavs.data(), nullptr);
-			context->CSSetShader(fftMultiplyCS.get(), nullptr, 0);
-			context->Dispatch((N + 7) >> 3, (N + 7) >> 3, 1);
-
-			mulSrvs.fill(nullptr);
-			mulUavs.fill(nullptr);
-			context->CSSetShaderResources(0, (uint)mulSrvs.size(), mulSrvs.data());
-			context->CSSetUnorderedAccessViews(0, (uint)mulUavs.size(), mulUavs.data(), nullptr);
-		}
-
-		// 3c: Inverse FFT
-		DispatchFFT(fftRowInvCS[fftVariant].get(), texFFT[1].get(), texFFT[0].get(), N);
-		DispatchFFT(fftColInvCS[fftVariant].get(), texFFT[0].get(), texFFT[1].get(), N);
-
-		// 3d: Compose IFFT result → additive into texGhostHalo
-		if (auto* composeCS = gi == 0 ? fftGhostComposeFirstCS.get() : fftGhostComposeCS.get()) {
-			data.OutputWidth = (float)halfW;
-			data.OutputHeight = (float)halfH;
-			data.InputWidth = (float)N;
-			data.InputHeight = (float)N;
+	const uint eyeCount = Util::EyeCount();
+	for (uint eye = 0; eye < eyeCount; ++eye) {
+		data.EyeIndex = eye;
+		data.HaloStrength = originalHaloStrength;
+		// === Step 1: Threshold scene → FFT format (RG32F, N×N) ===
+		if (fftThresholdCS) {
+			data.OutputWidth = (float)N;
+			data.OutputHeight = (float)N;
+			data.InputWidth = (float)halfW;
+			data.InputHeight = (float)halfH;
 			lensFlareCB->Update(data);
 			auto cb = lensFlareCB->CB();
 			context->CSSetConstantBuffers(1, 1, &cb);
 
-			// t0 = IFFT result (RG32F)
-			std::array<ID3D11ShaderResourceView*, 1> srvs = { texFFT[1]->srv.get() };
-			std::array<ID3D11UnorderedAccessView*, 1> uavs = { texGhostHalo->uav.get() };
+			ID3D11ShaderResourceView* srv = texThreshold->srv.get();
+			ID3D11UnorderedAccessView* uav = texFFT[0]->uav.get();
+			context->CSSetShaderResources(0, 1, &srv);
+			context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+			context->CSSetShader(fftThresholdCS.get(), nullptr, 0);
+			context->Dispatch((N + 7) >> 3, (N + 7) >> 3, 1);
 
-			context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
-			context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
-			context->CSSetShader(composeCS, nullptr, 0);
-			context->Dispatch((halfW + 7) >> 3, (halfH + 7) >> 3, 1);
+			srv = nullptr;
+			uav = nullptr;
+			context->CSSetShaderResources(0, 1, &srv);
+			context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+		}
 
-			srvs.fill(nullptr);
-			uavs.fill(nullptr);
-			context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
-			context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
+		// === Step 2: Forward FFT scene → cache in texSceneFFT ===
+		{
+			DispatchFFT(fftRowCS[fftVariant].get(), texFFT[0].get(), texFFT[1].get(), N);
+			DispatchFFT(fftColCS[fftVariant].get(), texFFT[1].get(), texSceneFFT.get(), N);
+		}
+
+		// === Step 3: Per-group convolution loop ===
+
+		for (int gi = 0; gi < (int)groups.size(); gi++) {
+			auto& group = groups[gi];
+
+			// Update CB for this group
+			data.KernelScale = group.kernelScale;
+			data.ActiveGhostMask = group.ghostMask;
+			if (gi > 0)
+				data.HaloStrength = 0.f;  // Halo only in first group
+
+			auto& cache = bokehFFTCache[gi];
+			PrepareBokehFFT(cache, data);
+
+			// 3b: Frequency-domain multiply (scene × bokeh)
+			if (fftMultiplyCS) {
+				std::array<ID3D11ShaderResourceView*, 2> mulSrvs = { texSceneFFT->srv.get(), cache.texture->srv.get() };
+				std::array<ID3D11UnorderedAccessView*, 1> mulUavs = { texFFT[1]->uav.get() };
+
+				context->CSSetShaderResources(0, (uint)mulSrvs.size(), mulSrvs.data());
+				context->CSSetUnorderedAccessViews(0, (uint)mulUavs.size(), mulUavs.data(), nullptr);
+				context->CSSetShader(fftMultiplyCS.get(), nullptr, 0);
+				context->Dispatch((N + 7) >> 3, (N + 7) >> 3, 1);
+
+				mulSrvs.fill(nullptr);
+				mulUavs.fill(nullptr);
+				context->CSSetShaderResources(0, (uint)mulSrvs.size(), mulSrvs.data());
+				context->CSSetUnorderedAccessViews(0, (uint)mulUavs.size(), mulUavs.data(), nullptr);
+			}
+
+			// 3c: Inverse FFT
+			DispatchFFT(fftRowInvCS[fftVariant].get(), texFFT[1].get(), texFFT[0].get(), N);
+			DispatchFFT(fftColInvCS[fftVariant].get(), texFFT[0].get(), texFFT[1].get(), N);
+
+			// 3d: Compose IFFT result → additive into texGhostHalo
+			if (auto* composeCS = gi == 0 ? fftGhostComposeFirstCS.get() : fftGhostComposeCS.get()) {
+				data.OutputWidth = (float)halfW;
+				data.OutputHeight = (float)halfH;
+				data.InputWidth = (float)N;
+				data.InputHeight = (float)N;
+				lensFlareCB->Update(data);
+				auto cb = lensFlareCB->CB();
+				context->CSSetConstantBuffers(1, 1, &cb);
+
+				// t0 = IFFT result (RG32F)
+				std::array<ID3D11ShaderResourceView*, 1> srvs = { texFFT[1]->srv.get() };
+				std::array<ID3D11UnorderedAccessView*, 1> uavs = { texGhostHalo->uav.get() };
+
+				context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
+				context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
+				context->CSSetShader(composeCS, nullptr, 0);
+				context->Dispatch(((halfW / eyeCount) + 7) >> 3, (halfH + 7) >> 3, 1);
+
+				srvs.fill(nullptr);
+				uavs.fill(nullptr);
+				context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
+				context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
+			}
 		}
 	}
 
@@ -799,11 +844,9 @@ void LensFlare::Draw(TextureInfo& inout_tex)
 	if (!AllShadersReady({ &thresholdCS, &ghostHaloCS, &blurDownCS, &blurUpCS }))
 		return;
 
-	auto state = globals::state;
 	auto context = globals::d3d::context;
 
-	globals::profiler->BeginPass("PostProcessing::LensFlare");
-	state->BeginPerfEvent("Lens Flare");
+	CS_GPU_PASS("PostProcessing::LensFlare");
 
 	D3D11_TEXTURE2D_DESC inputDesc;
 	inout_tex.tex->GetDesc(&inputDesc);
@@ -844,9 +887,9 @@ void LensFlare::Draw(TextureInfo& inout_tex)
 	}
 	data.ActiveGhostMask = enabledMask;
 	data.KernelScale = settings.KernelScale;
-	data.AspectRatio = (float)fullW / (float)fullH;
+	data.AspectRatio = Util::EyeWidth((float)fullW) / (float)fullH;
 	data.ApertureBlades = apertureBlades;
-	data.ApertureRotation = apertureRotationDeg * 3.14159265358979323846f / 180.0f;  // degrees → radians
+	data.ApertureRotation = DirectX::XMConvertToRadians(apertureRotationDeg);
 	data.ApertureSize = 1.0f / std::max(fStop, 1.0f);
 
 	// Compute PadScale based on mode
@@ -913,7 +956,5 @@ void LensFlare::Draw(TextureInfo& inout_tex)
 	context->CSSetShader(nullptr, nullptr, 0);
 
 	inout_tex = { texGhostHalo->resource.get(), texGhostHalo->srv.get() };
-	state->EndPerfEvent();
-	globals::profiler->EndPass();
 	outputReady = true;
 }

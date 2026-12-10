@@ -24,6 +24,7 @@ struct Border : public PostProcessFeature
 		float4 Scale;
 		float4 BufferDim;
 	};
+	static_assert(sizeof(BorderCB) == 48);
 	eastl::unique_ptr<ConstantBuffer> borderCB = nullptr;
 
 	winrt::com_ptr<ID3D11ComputeShader> borderCS = nullptr;

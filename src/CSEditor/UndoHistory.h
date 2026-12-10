@@ -9,8 +9,7 @@
 #include <vector>
 
 /**
- * @brief The CS editor's undo and redo: one history for every kind of editing (widgets, feature
- *        settings, Scene Manager, the Light editor).
+ * @brief The OS editor's undo and redo: one shared history for typed editor targets.
  *
  * Each editable thing registers itself as a Target while its UI is drawn. When an interaction ends
  * (a slider let go, a button clicked, a text field left), each target drawn that frame is compared
@@ -71,7 +70,7 @@ public:
 	 *        target first seen, or seen again after a frame away, records its current state as the
 	 *        starting point for the next change.
 	 */
-	void Watch(Target target);
+	void Watch(Target target, int frame);
 
 	/**
 	 * @brief Records any change to an unwatched or watched target made by a single action outside a
@@ -82,7 +81,7 @@ public:
 	void Change(const Target& target, const std::function<void()>& change);
 
 	/** @brief Call once per frame after every target is drawn; records the targets an interaction changed. */
-	void EndFrame();
+	void EndFrame(int frame, bool interactionEnded);
 
 	/** @brief Steps the newest change back. @return Its target's label, or nullopt if there was nothing to undo. */
 	std::optional<std::string> Undo();

@@ -17,8 +17,10 @@
 #include "WeatherUtils.h"
 #include "Widget.h"
 
+#include <atomic>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 
 class EditorWindow
 {
@@ -39,6 +41,17 @@ public:
 		PlayMode           // Normal gameplay, no scroll interception
 	};
 
+	enum class BrowserMode
+	{
+		Editor,
+		Menu
+	};
+	/** @brief Queues the requested browser mode on the render thread. */
+	void RequestBrowserMode(BrowserMode mode) { pendingBrowserMode.store(static_cast<int>(mode), std::memory_order_relaxed); }
+	/** @brief Reveals and focuses the hosted OS Menu without closing the editor. */
+	void ShowMenuBrowser();
+	/** @brief Closes after resolving unwritten external changes, then runs the requested action. */
+	void RequestClose(std::function<void()> proceed = {});
 	bool open = false;
 	bool showWeatherDebug = false;  // optional Weather Debug window, off by default (not persisted)
 	bool showCloudWeatherMaps = false;
@@ -76,8 +89,8 @@ public:
 		for (auto* collection : GetWidgetCollections())
 			for (auto& widget : *collection)
 				fn(*widget);
-		if (currentCellLightingWidget)
-			fn(*currentCellLightingWidget);
+		for (auto& [_, widget] : cellLightingWidgets)
+			fn(*widget);
 	}
 
 	/** @brief Saves every widget with unsaved changes; clean widgets are left untouched. */
@@ -93,7 +106,12 @@ public:
 	std::vector<std::unique_ptr<Widget>> effectShaderWidgets;
 
 	// Owned by EditorWindow, created on demand in ShowObjectsWindow(), released in destructor
-	std::unique_ptr<CellLightingWidget> currentCellLightingWidget;
+	std::unordered_map<RE::FormID, std::unique_ptr<CellLightingWidget>> cellLightingWidgets;
+	CellLightingWidget* currentCellLightingWidget = nullptr;
+	/** @brief Reports whether the form registry has been initialized. */
+	bool HasWidgetResources() const { return widgetResourcesInitialized; }
+	/** @brief Reports whether any registered form has unsaved changes. */
+	bool HasUnsavedFormEdits();
 
 	LightEditor lightEditor;
 
@@ -158,6 +176,9 @@ public:
 	/** @brief Returns true if the viewport window is hovered and no popup is blocking it. */
 	bool IsViewportActive() const;
 
+	/** @brief Returns the hovered scene image bounds for picking in this UI frame. */
+	bool GetHoveredSceneImage(ImVec2& origin, ImVec2& size) const;
+
 	/** @brief Returns true if the current preview mode uses a flying camera. */
 	bool IsPreviewFlying() const { return previewMode == PreviewMode::FreeCamera || previewMode == PreviewMode::PlayMode; }
 
@@ -206,10 +227,10 @@ public:
 	void RenderUI();
 
 	/** @brief Create widget instances for all game forms and load saved settings. */
-	void SetupResources();
+	bool SetupResources();
 
 	/** @brief Reloads every built widget whose form is in @p keys from its resolved file, then refreshes the JSON markers. */
-	void ReloadFormEdits(const FormEditSources::FormKeySet& keys);
+	bool ReloadFormEdits(const FormEditSources::FormKeySet& keys, bool atomic = true);
 
 	/** @brief Top-level draw entry point called once per frame when the editor is open. */
 	void Draw();
@@ -270,13 +291,13 @@ public:
 	void ResumeTime();
 
 	/** @brief Toggle between paused and resumed time states. */
-	inline void TogglePause() { timePaused ? ResumeTime() : PauseTime(); }
+	inline void TogglePause() { IsTimePaused() ? ResumeTime() : PauseTime(); }
 
 	/** @brief Reset the timescale to the vanilla default (20x). */
 	void ResetTimeScale();
 
 	/** @brief Returns true if in-game time is currently paused. */
-	bool IsTimePaused() const { return timePaused; }
+	bool IsTimePaused() const;
 
 	/**
 	 * @brief Restores time around menus the engine cannot complete with a zero timescale, and
@@ -302,6 +323,8 @@ public:
 	 * @return True if the game calendar is valid and the slider was drawn.
 	 */
 	bool DrawGameHourSlider(const char* label = "Game Time", const char* format = "%.2f");
+	/** @brief Release the slider's temporary weather lock when interaction ends or its UI disappears. */
+	void FinishGameHourSliderFrame(bool widgetsDrawn);
 
 	/**
 	 * @brief Game-hour slider with paused overlay format and error-colored text when time is paused.
@@ -322,11 +345,12 @@ public:
 	void DrawTimeScaleSlider(const char* id, RE::Calendar* calendar);
 
 	/** @brief Draw the full time controls panel (pause, game time, timescale). */
-	void DrawTimeControls();
+	void DrawTimeControls(bool stacked = false);
 
 	/** @brief Which time periods the game-time slider segments. */
 	enum class TimePeriodSet : std::uint8_t
 	{
+		None,
 		Weather,  ///< Four sky colour times.
 		Scene     ///< Six scene periods.
 	};
@@ -349,15 +373,8 @@ public:
 	/** @brief Shows the "cannot open here" warning card, once per press rather than stacking repeats. */
 	void WarnOpeningBlocked();
 
-	/** @brief Shows the Base Settings window on a feature and brings it to the front. */
-	void OpenBaseSettings(const std::string& featureShortName);
-
-	/** @brief Shows a category in the objects window, by its stable English ID, and brings that window to the front. */
-	void SelectCategory(std::string category)
-	{
-		m_selectedCategory = std::move(category);
-		m_focusBrowser = true;
-	}
+	/** @brief Selects and remembers a browser category by its stable ID, optionally bringing the window forward. */
+	void SelectCategory(std::string_view category, bool focusBrowser = true);
 
 	/** @brief Hide the game HUD and menus (equivalent to the 'tm' console command). */
 	void HideGameMenus();
@@ -377,14 +394,13 @@ public:
 	/** @brief The widget editing this form, the cell lighting widget included, or null. */
 	Widget* FindWidget(const FormEditSources::FormKey& key);
 
-	/** @brief Remembers the focused widget by form key, not object lifetime. */
-	void SetFocusedWidget(const Widget& widget) { lastFocusedWidgetKey = widget.GetFormKey(); }
-
 	/** @brief Steps the newest change back and says what it undid. */
 	void PerformUndo();
 
 	/** @brief Reapplies the newest undone change and says what it redid. */
 	void PerformRedo();
+	/** @brief Handles history shortcuts when a text control does not own keyboard input. */
+	void HandleHistoryShortcuts(bool menuFocused);
 
 	/**
 	 * @brief Discards a widget's unsaved changes by reloading its saved file (vanilla values when it
@@ -394,6 +410,8 @@ public:
 
 	/** @brief Discards every widget's unsaved changes. Undoable, one step per widget. */
 	void DiscardAllWidgetChanges();
+	/** @brief Restores all records supplied by the selected source without writing files. */
+	void RestoreWidgetSettings(Widget::SettingsSource source);
 
 	/**
 	 * @brief Display a temporary on-screen notification message through Util::Notifications.
@@ -421,13 +439,13 @@ public:
 		std::map<std::string, std::vector<std::string>> recentWidgets;
 		int maxRecentWidgets = 10;
 		bool showViewport = true;
-		/// Base Settings window; the key predates the rename from Features.
-		bool showFeaturesWindow = false;
 		std::string selectedCategory = "Weather";
 		/// Browser form pages show the inspector beside (or under) the list.
 		bool browserShowInspector = true;
+		bool browserInspectorIndependent = false;
 		/// Browser category sidebar collapsed to icons.
-		bool browserSidebarCompact = false;
+		bool browserSidebarCompact = true;
+		bool InspectorVisible() const { return browserInspectorIndependent ? browserShowInspector : browserSidebarCompact; }
 		/// A tool's unwritten changes are discarded without asking when switching or closing.
 		bool skipToolDiscardPrompt = false;
 
@@ -442,21 +460,12 @@ public:
 			float lastUsedTime = 0.0f;
 			bool isFavorite = false;
 		};
-		struct PaletteValueEntry
-		{
-			std::string name;
-			float value;
-			int useCount = 0;
-			float lastUsedTime = 0.0f;
-			bool isFavorite = false;
-		};
 		struct PaletteFavoriteColor
 		{
 			bool hasValue = false;
 			float r = 0.0f, g = 0.0f, b = 0.0f;
 		};
 		std::vector<PaletteColorEntry> paletteColors;
-		std::vector<PaletteValueEntry> paletteValues;
 		std::array<PaletteFavoriteColor, 10> paletteFavorites;
 	};
 
@@ -489,6 +498,16 @@ public:
 
 private:
 	friend class Widget;
+	int hoveredSceneImageFrame = -1;
+	ImVec2 sceneImageOrigin{}, sceneImageSize{};
+	bool widgetResourcesInitialized = false;
+	std::unordered_set<Widget*> dirtyFormWidgets;
+	std::unordered_set<Widget*> revertibleFormWidgets;
+	void TrackWidgetEdits(Widget* widget);
+	CellLightingWidget* EnsureCellLightingWidget(RE::TESObjectCELL* cell);
+	BrowserMode browserMode = BrowserMode::Editor;
+	std::atomic<int> pendingBrowserMode{ -1 };
+	void DrawBrowserHeader();
 
 	/// Seconds between full unsaved-change passes over every widget.
 	static constexpr double kUnsavedScanInterval = 0.5;
@@ -506,7 +525,8 @@ private:
 	std::string settingsSelectedCategory = "Flags";
 
 	// Widget focus tracking for Ctrl+W
-	std::optional<FormEditSources::FormKey> lastFocusedWidgetKey;
+	Widget* GetFocusedRecordWidget();
+	bool CanUseEditorShortcuts() const;
 
 	/** @brief Locks the current weather once any in-progress transition finishes, unless the user already locked one. */
 	void LockWeatherForOverlay();
@@ -518,6 +538,7 @@ private:
 
 	/// Asks what to do with a tool's unwritten changes before an action that would lose them.
 	Util::ConfirmationPopup toolPrompt;
+	Util::ConfirmationPopup restoreGameValuesPopup;
 	ExternalTool* promptedTool = nullptr;
 	/// What the prompted action does once the changes are written or discarded.
 	std::function<void()> toolPromptProceed;
@@ -528,19 +549,13 @@ private:
 
 	/// True from overlay open until its weather lock engages or the overlay closes.
 	bool overlayWeatherLockPending = false;
-	/// Sky region at lock time, restored on unlock since ForceWeather clears it.
-	RE::TESRegion* regionBeforeLock = nullptr;
-
 	// Time control state
-	bool timePaused = false;
-	float savedTimeScale = kVanillaTimeScale;
 	float timeScaleSlider = kVanillaTimeScale;
-	bool timeRestoredForMenu = false;
-	bool wasPausedBeforeMenu = false;
 	// Each refresh recomputes the whole terrain shadow map, so scrubbing is throttled well below frame rate.
 	static constexpr double kGameHourScrubRefreshIntervalSeconds = 0.1;
 	double lastGameHourScrubRefreshTime = 0.0;
 	bool gameHourScrubRefreshIssued = false;
+	ImGuiID gameHourScrubId = 0;
 
 	Widget* pendingDeleteWidget = nullptr;
 	bool pendingDeletePopupRequested = false;
@@ -559,11 +574,10 @@ private:
 	bool m_focusBrowser = false;
 	/// Filters, sort, cached rows and selection of the form-list pages.
 	Browser::FormListState m_formList;
-	/// Compact state the sidebar column was last sized for; unset until the first frame sizes it.
-	std::optional<bool> m_sidebarWasCompact;
+	float m_sidebarExpansion = -1.0f;
 	/// Width the user had dragged the expanded sidebar to, restored when it expands again.
 	float m_sidebarExpandedWidth = 0.0f;
-	void DrawBrowserSidebar(bool compact);
+	void DrawBrowserSidebar(bool compact, float addedWidth);
 	void DrawBrowserPage();
 	static std::string ResolveEditorId(RE::TESForm* form, const WidgetVec& widgets);
 };

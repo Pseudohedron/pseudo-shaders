@@ -4,11 +4,17 @@
 #include <cctype>
 #include <ranges>
 
+#include "Globals.h"
+#include "GpuPass.h"
 #include "I18n/I18n.h"
+#include "IBL.h"
+#include "LODShadows.h"
+#include "SkySync.h"
 #include "State.h"
 #include "TerrainHeightMap.h"
 #include "Util.h"
 #include "Utils/DebugSection.h"
+#include "Utils/StringUtils.h"
 
 #define I18N_KEY_PREFIX "feature.terrain_shadows."
 
@@ -66,9 +72,7 @@ namespace
 
 				const auto tokenEnd = a_command.find_first_of(" \t\r\n");
 				const auto token = a_command.substr(0, tokenEnd);
-				if (!std::ranges::equal(token, a_token, [](char a_lhs, char a_rhs) {
-						return std::tolower(static_cast<unsigned char>(a_lhs)) == std::tolower(static_cast<unsigned char>(a_rhs));
-					})) {
+				if (!Util::IEquals(token, a_token)) {
 					return false;
 				}
 
@@ -102,8 +106,35 @@ namespace
 
 		static void Install()
 		{
-			stl::detour_thunk<ConsoleCommandHook>(REL::RelocationID(50157, 51084));
-			logger::info("[Terrain Shadows] Installed console time-change hook");
+			const auto result = stl::detour_thunk<ConsoleCommandHook>(REL::RelocationID(50157, 51084));
+			if (result == NO_ERROR)
+				logger::info("[Terrain Shadows] Installed console time-change hook");
+			else
+				logger::error("[Terrain Shadows] Failed to install console time-change hook: {}", result);
+		}
+
+		static inline REL::Relocation<decltype(thunk)> func;
+	};
+
+	struct VRFastTravelHook
+	{
+		static std::uintptr_t thunk(std::uintptr_t a_player, std::uintptr_t a_destination, bool a_unk)
+		{
+			const auto result = func(a_player, a_destination, a_unk);
+			RequestTimeJumpSynchronization();
+			return result;
+		}
+
+		static void Install()
+		{
+			if (!globals::game::isVR)
+				return;
+
+			const auto result = stl::detour_thunk<VRFastTravelHook>(REL::RelocationID(39373, 40445));
+			if (result == NO_ERROR)
+				logger::info("[Terrain Shadows] Installed VR fast-travel completion hook");
+			else
+				logger::error("[Terrain Shadows] Failed to install VR fast-travel completion hook: {}", result);
 		}
 
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -124,8 +155,11 @@ namespace
 
 		static void Install()
 		{
-			stl::detour_thunk<PapyrusSetGlobalValueHook>(REL::RelocationID(55352, 55923));
-			logger::info("[Terrain Shadows] Installed Papyrus GameHour change hook");
+			const auto result = stl::detour_thunk<PapyrusSetGlobalValueHook>(REL::RelocationID(55352, 55923));
+			if (result == NO_ERROR)
+				logger::info("[Terrain Shadows] Installed Papyrus GameHour change hook");
+			else
+				logger::error("[Terrain Shadows] Failed to install Papyrus GameHour change hook: {}", result);
 		}
 
 		static inline REL::Relocation<decltype(thunk)> func;
@@ -140,6 +174,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 void TerrainShadows::PostPostLoad()
 {
 	ConsoleCommandHook::Install();
+	VRFastTravelHook::Install();
 	PapyrusSetGlobalValueHook::Install();
 }
 
@@ -227,7 +262,7 @@ void TerrainShadows::DrawDebugSection()
 
 void TerrainShadows::ClearShaderCache()
 {
-	shadowUpdateProgram = nullptr;
+	shadowUpdateProgram.Reset();
 
 	CompileComputeShaders();
 }
@@ -246,12 +281,12 @@ void TerrainShadows::SetupResources()
 
 void TerrainShadows::CompileComputeShaders()
 {
-	logger::debug("Compiling shaders...");
-	{
-		auto program_ptr = reinterpret_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\TerrainShadows\\ShadowUpdate.cs.hlsl", {}, "cs_5_0"));
-		if (program_ptr)
-			shadowUpdateProgram.attach(program_ptr);
-	}
+	GetShadowUpdateProgram();
+}
+
+ID3D11ComputeShader* TerrainShadows::GetShadowUpdateProgram()
+{
+	return shadowUpdateProgram.Get(L"Data\\Shaders\\TerrainShadows\\ShadowUpdate.cs.hlsl", {}, "cs_5_0", "main", "TerrainShadows::ShadowUpdateProgram");
 }
 
 bool TerrainShadows::IsHeightMapReady()
@@ -261,7 +296,7 @@ bool TerrainShadows::IsHeightMapReady()
 
 bool TerrainShadows::IsShadowMapReady()
 {
-	return loaded && settings.EnableTerrainShadow && IsHeightMapReady() && texShadowHeight && !needPrecompute;
+	return loaded && settings.EnableTerrainShadow && IsHeightMapReady() && texShadowHeight && !needPrecompute && shadowHeightValid;
 }
 
 TerrainShadows::PerFrame TerrainShadows::GetCommonBufferData()
@@ -301,6 +336,7 @@ void TerrainShadows::Precompute()
 			context->CSSetShaderResources(60, (uint)srvs.size(), srvs.data());
 		}
 
+		shadowHeightValid = false;
 		texShadowHeight.reset();
 
 		auto texHeightMap = globals::terrainHeightMap->GetTexture();
@@ -341,7 +377,10 @@ bool TerrainShadows::UpdateShadow(bool a_refreshImmediately)
 {
 	ZoneScoped;
 
-	if (!IsHeightMapReady())
+	if (!IsHeightMapReady() || !texShadowHeight)
+		return false;
+
+	if (!GetShadowUpdateProgram())
 		return false;
 
 	// don't forget to change NTHREADS in shader!
@@ -360,15 +399,13 @@ bool TerrainShadows::UpdateShadow(bool a_refreshImmediately)
 	auto shadowSceneNode = globals::game::smState->shadowSceneNode[0];
 	if (!shadowSceneNode)
 		return false;
-
-	auto shadowSunLight = shadowSceneNode->GetRuntimeData().sunLight;
-	if (!shadowSunLight || !shadowSunLight->light)
-		return false;
-
-	auto sunLight = skyrim_cast<RE::NiDirectionalLight*>(shadowSunLight->light.get());
+	const auto sun = shadowSceneNode->GetRuntimeData().sunLight;
+	auto sunLight = sun ? skyrim_cast<RE::NiDirectionalLight*>(sun->light.get()) : nullptr;
 	if (!sunLight)
 		return false;
-	TracyD3D11Zone(globals::state->tracyCtx, "Terrain Occlusion - Update Shadows");
+
+	const auto worldDirection = sunLight->GetWorldDirection();
+	const float3 currentSunDirection = { worldDirection.x, worldDirection.y, worldDirection.z };
 
 	/* ---- UPDATE CB ---- */
 	auto heightMap = globals::terrainHeightMap;
@@ -385,9 +422,10 @@ bool TerrainShadows::UpdateShadow(bool a_refreshImmediately)
 	if (a_refreshImmediately)
 		shadowUpdateIdx = 0;
 	if (shadowUpdateIdx == 0) {
-		const auto worldDirection = sunLight->GetWorldDirection();
-		float3 dirLightDir = { worldDirection.x, worldDirection.y, worldDirection.z };
-		if (dirLightDir.z > 0)
+		float3 dirLightDir = currentSunDirection;
+		if (const auto celestialDirection = globals::features::skySync.GetCelestialLightDirection())
+			dirLightDir = float3{ -celestialDirection->x, -celestialDirection->y, -celestialDirection->z };
+		else if (dirLightDir.z > 0)
 			dirLightDir = -dirLightDir;
 
 		// in UV
@@ -425,8 +463,8 @@ bool TerrainShadows::UpdateShadow(bool a_refreshImmediately)
 		shadowUpdateCBData.LightDeltaZ = -(stepLength / invScale.z) * float2{ std::tan(upperAngle), std::tan(lowerAngle) };
 	}
 
-	shadowUpdateCBData.PxSize = { 1.f / texHeightMap->desc.Width, 1.f / texHeightMap->desc.Height };
-	shadowUpdateCBData.PosRange = { cachedHeightmap->pos0.z, cachedHeightmap->pos1.z };
+	shadowUpdateCBData.PxSize = float2{ 1.f / texHeightMap->desc.Width, 1.f / texHeightMap->desc.Height };
+	shadowUpdateCBData.PosRange = float2{ cachedHeightmap->pos0.z, cachedHeightmap->pos1.z };
 	shadowUpdateCBData.ZRange = cachedHeightmap->zRange;
 	shadowUpdateCBData.BlendWeight = a_refreshImmediately ? 1.0f : 0.5f;
 
@@ -448,16 +486,19 @@ bool TerrainShadows::UpdateShadow(bool a_refreshImmediately)
 	context->CSSetShaderResources(0, ARRAYSIZE(newer.srvs), newer.srvs);
 	context->CSSetUnorderedAccessViews(0, ARRAYSIZE(newer.uavs), newer.uavs, nullptr);
 	context->CSSetConstantBuffers(0, 1, &newer.buffer);
-	context->CSSetShader(shadowUpdateProgram.get(), nullptr, 0);
-	globals::profiler->BeginPass("TerrainShadows::ShadowUpdate");
-	const uint updateCount = a_refreshImmediately ? maxUpdates : 1u;
-	for (uint update = 0; update < updateCount; ++update) {
-		shadowUpdateCBData.StartPxCoord = edgePxCoord + signDir * shadowUpdateIdx * updateLength;
-		shadowUpdateCB->Update(shadowUpdateCBData);
-		context->Dispatch(abs(shadowUpdateCBData.LightPxDir.x) >= abs(shadowUpdateCBData.LightPxDir.y) ? height : width, 1, 1);
-		shadowUpdateIdx = (shadowUpdateIdx + 1) % maxUpdates;
+	context->CSSetShader(GetShadowUpdateProgram(), nullptr, 0);
+	{
+		CS_GPU_PASS("TerrainShadows::ShadowUpdate");
+		const uint updateCount = a_refreshImmediately ? maxUpdates : 1u;
+		for (uint update = 0; update < updateCount; ++update) {
+			shadowUpdateCBData.StartPxCoord = edgePxCoord + signDir * shadowUpdateIdx * updateLength;
+			shadowUpdateCB->Update(shadowUpdateCBData);
+			context->Dispatch(abs(shadowUpdateCBData.LightPxDir.x) >= abs(shadowUpdateCBData.LightPxDir.y) ? height : width, 1, 1);
+			shadowUpdateIdx = (shadowUpdateIdx + 1) % maxUpdates;
+		}
 	}
-	globals::profiler->EndPass();
+
+	shadowHeightValid = true;
 
 	/* ---- RESTORE ---- */
 	context->CSSetShaderResources(0, ARRAYSIZE(old.srvs), old.srvs);
@@ -469,7 +510,7 @@ bool TerrainShadows::UpdateShadow(bool a_refreshImmediately)
 
 void TerrainShadows::ReflectionsPrepass()
 {
-	if (texShadowHeight) {
+	if (texShadowHeight && shadowHeightValid) {
 		auto context = globals::d3d::context;
 
 		std::array<ID3D11ShaderResourceView*, 1> srvs = { texShadowHeight->srv.get() };
@@ -480,6 +521,18 @@ void TerrainShadows::ReflectionsPrepass()
 
 void TerrainShadows::EarlyPrepass()
 {
+	if (globals::features::lodShadows.ReplacesTerrainShadows() &&
+		(!settings.EnableTerrainShadow || !globals::features::ibl.UsesReflectionRadiance())) {
+		if (texShadowHeight) {
+			ID3D11ShaderResourceView* nullView = nullptr;
+			globals::d3d::context->PSSetShaderResources(60, 1, &nullView);
+			globals::d3d::context->CSSetShaderResources(60, 1, &nullView);
+			texShadowHeight.reset();
+			shadowHeightValid = false;
+			needPrecompute = true;
+		}
+		return;
+	}
 	auto heightMap = globals::terrainHeightMap;
 	heightMap->LoadForCurrentWorldspace();
 	if (heightMap->GetLoadGeneration() != handledHeightMapGeneration) {
@@ -493,14 +546,22 @@ void TerrainShadows::EarlyPrepass()
 	if (!settings.EnableTerrainShadow)
 		return;
 
-	const bool refreshImmediately = needPrecompute || timeJumpRefresh;
-	if (needPrecompute)
-		Precompute();
+	const bool refreshImmediately = needPrecompute || timeJumpRefresh || !shadowHeightValid;
+	try {
+		if (needPrecompute)
+			Precompute();
+		if (UpdateShadow(refreshImmediately) && timeJumpRefresh)
+			handledTimeJumpRefreshGeneration = requestedRefreshGeneration;
+	} catch (const std::exception& error) {
+		logger::error("Terrain Shadows resource update failed: {}", error.what());
+		shadowHeightValid = false;
+		needPrecompute = false;
+		texShadowHeight.reset();
+		globals::state->UpdateFeatureData(false);
+		return;
+	}
 
-	if (UpdateShadow(refreshImmediately) && timeJumpRefresh)
-		handledTimeJumpRefreshGeneration = requestedRefreshGeneration;
-
-	if (texShadowHeight) {
+	if (texShadowHeight && shadowHeightValid) {
 		auto context = globals::d3d::context;
 
 		std::array<ID3D11ShaderResourceView*, 1> srvs = { texShadowHeight->srv.get() };

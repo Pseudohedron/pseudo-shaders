@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cfloat>  // For FLT_MAX
+#include <concepts>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -8,15 +10,24 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 #include <windows.h>  // For WPARAM and virtual key constants
 
+#include "../Feature.h"
 #include "../FeatureConstraints.h"
 #include "../I18n/I18n.h"
 #include "../Menu/Fonts.h"
 #include "../Menu/Icons/helpers/IconFonts.h"
 #include "../Menu/ThemeManager.h"
+#include "Utils/BootSnapshot.h"
+#include "Utils/ControlValue.h"
 #include "Utils/Input.h"
+#include "Utils/SettingsControl.h"
+#include "Utils/ShaderCacheClearScope.h"
+#include "Utils/StringUtils.h"
+#include "Utils/UILayout.h"
 
 // Forward declarations
 struct ID3D11Device;
@@ -26,7 +37,6 @@ struct ImGuiWindow;
 struct ImRect;
 struct ImVec2;
 class Menu;
-class Feature;
 
 // Helper macro for displaying texture buffers in ImGui with resolution info
 #define BUFFER_VIEWER_NODE_IMPL(a_value, a_label, a_scale)                                                       \
@@ -46,7 +56,7 @@ class Feature;
 	BUFFER_VIEWER_NODE_IMPL(a_value, a_title, a_scale)
 
 #define BUFFER_VIEWER_NODE_BULLET(a_value, a_scale) \
-	ImGui::BulletText(#a_value);                    \
+	ImGui::BulletText("%s", #a_value);              \
 	ImGui::Image(a_value->srv.get(), { a_value->desc.Width * a_scale, a_value->desc.Height * a_scale });
 
 #define ADDRESS_NODE(a_value) Util::AddressButton(#a_value, reinterpret_cast<uintptr_t>(a_value))
@@ -71,18 +81,38 @@ namespace Util
 	// Text rendering constants
 	constexpr float DefaultHeaderTextScale = 1.5f;  // Larger scale for header text to improve readability
 
-	// Baseline font size for UI layout scaling (1080p dynamic font: DEFAULT_SCREEN_HEIGHT * DEFAULT_FONT_RATIO).
-	// Theme style values and pixel constants are designed for this size.
-	constexpr float kBaselineFontSize = ThemeManager::Constants::DEFAULT_SCREEN_HEIGHT * ThemeManager::Constants::DEFAULT_FONT_RATIO;
+	/**
+	 * @brief Safe ImGui checkbox adapter for integral boolean flags (e.g. uint32_t / int / uint).
+	 * Prevents undefined behavior from casting multi-byte integer pointers to bool*.
+	 * @return True if the value changed.
+	 */
+	template <std::integral T>
+	inline bool CheckboxFlag(const char* a_label, T& a_value)
+	{
+		SettingsControl::ProxyScope sceneProxy(&a_value, 1.0f);
+		bool enabled = a_value != 0;
+		if (ImGui::Checkbox(a_label, &enabled)) {
+			if (!SettingsControl::IsReplicating())
+				a_value = enabled ? static_cast<T>(1) : static_cast<T>(0);
+			return true;
+		}
+		return false;
+	}
 
-	/** @brief Font size relative to a baseline font size, the factor pixel sizes are scaled by. */
-	inline float GetUIScaleForBaseline(float baselineFontSize) { return ImGui::GetFontSize() / baselineFontSize; }
+	/**
+	 * @brief Alias for CheckboxFlag.
+	 */
+	template <std::integral T>
+	inline bool CheckboxUint(const char* a_label, T& a_value)
+	{
+		return CheckboxFlag(a_label, a_value);
+	}
 
-	/** @brief Returns a scale factor relative to the 1080p baseline font size. */
-	inline float GetUIScale() { return GetUIScaleForBaseline(kBaselineFontSize); }
-
-	/** @brief Returns a scale factor for search controls authored against the 2K baseline. */
-	inline float GetSearchUIScale() { return GetUIScaleForBaseline(ThemeManager::Constants::SEARCH_BASELINE_SCREEN_HEIGHT * ThemeManager::Constants::DEFAULT_FONT_RATIO); }
+	namespace UI
+	{
+		using Util::CheckboxFlag;
+		using Util::CheckboxUint;
+	}
 
 	/**
 	 * Usage:
@@ -102,6 +132,21 @@ namespace Util
 		HoverTooltipWrapper();
 		~HoverTooltipWrapper();
 		inline operator bool() { return hovered; }
+	};
+
+	/** @brief RAII non-modal dialog with the shared popup heading and rounded frame. */
+	class Popup
+	{
+	public:
+		Popup(const char* id, const char* title, ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize);
+		~Popup();
+		operator bool() const { return isOpen; }
+
+		Popup(const Popup&) = delete;
+		Popup& operator=(const Popup&) = delete;
+
+	private:
+		bool isOpen;
 	};
 
 	/**
@@ -186,6 +231,12 @@ namespace Util
 	 * @param a_textEnd Optional end pointer (nullptr for null-terminated strings)
 	 */
 	void TextUnformattedDisabled(const char* a_text, const char* a_textEnd = nullptr);
+	/** @brief Native selectable behavior with a rounded hover/selection background and unchanged item geometry. */
+	bool RoundedSelectable(const char* label, bool selected, ImGuiSelectableFlags flags = 0, const ImVec2& size = ImVec2(0, 0));
+	/** @brief Preserves native menu item shortcuts, checkmarks and navigation with a themed rounded highlight. */
+	bool RoundedMenuItem(const char* label, const char* shortcut = nullptr, bool selected = false, bool enabled = true);
+	/** @brief Opens a native menu with a rounded highlight and padding for its themed popup corners. */
+	bool BeginRoundedMenu(const char* label, bool enabled = true);
 
 	/** @brief True when the worldspace's editor ID is in the list, case-insensitive like the engine. */
 	bool IsWorldspaceListed(std::span<const std::string> a_list, const RE::TESWorldSpace* a_worldspace);
@@ -262,6 +313,12 @@ namespace Util
 	 */
 	void HelpMarker(const char* a_desc = nullptr);
 
+	/** @brief Reads the current setting and live Shift state. UI-thread only. */
+	ShaderCacheClearScope ResolveShaderCacheClearScope();
+
+	/** @brief Tooltip body describing what a plain click currently resolves to, given
+	 *  the live Shift/default state - callers append their own modifier hint line. */
+	const char* GetClearShaderCacheTooltip();
 	/** @brief What a segment's content draws into; the font is already scaled to fit. */
 	struct SegmentState
 	{
@@ -293,11 +350,13 @@ namespace Util
 	/** @brief Layout and state of a SegmentedControl. */
 	struct SegmentedOptions
 	{
-		float width = 0.0f;     ///< Fills this width with equal segments; 0 sizes each segment to its content
-		float height = 0.0f;    ///< Track height; 0 is a frame height plus the track padding
-		int marked = -1;        ///< Segment flagged with a dot while it is not the selection
-		bool muted = false;     ///< Dims the selection, for a control showing an off or flat mode
-		bool centered = false;  ///< Centres a content-sized track on the available width
+		float width = 0.0f;             ///< Fills this width with equal segments; 0 sizes each segment to its content
+		float height = 0.0f;            ///< Track height; 0 is a frame height plus the track padding
+		int marked = -1;                ///< Segment flagged with a dot while it is not the selection
+		bool muted = false;             ///< Dims the selection, for a control showing an off or flat mode
+		bool centered = false;          ///< Centres a content-sized track on the available width
+		const char* heading = nullptr;  ///< Optional heading inside the track above the segments
+		float reservedWidth = 0.0f;     ///< Leaves room after the strip for a trailing action
 	};
 
 	/**
@@ -315,7 +374,7 @@ namespace Util
 	 * @return True on the frame a segment is clicked
 	 */
 	bool SegmentedControl(const char* a_id, const char* const* a_labels, int a_count, int& a_selected,
-		int a_marked = -1, bool a_muted = false);
+		int a_marked = -1, bool a_muted = false, const char* heading = nullptr);
 
 	/**
 	 * @brief Pill tab bar: drop-in replacement for ImGui::BeginTabBar / BeginTabItem, drawn as a
@@ -323,8 +382,8 @@ namespace Util
 	 * Nesting is supported (stack). Tab labels from the previous frame drive the strip layout.
 	 * @param centered Centre the strip on the available width instead of starting it at the left.
 	 */
-	bool BeginPillTabBar(const char* str_id, bool centered = false);
-	bool BeginPillTabItem(const char* label, bool* p_open = nullptr, ImGuiTabItemFlags flags = 0);
+	bool BeginPillTabBar(const char* str_id, bool centered = false, const std::function<void()>& trailingAction = {});
+	bool BeginPillTabItem(const char* label, bool* p_open = nullptr, ImGuiTabItemFlags flags = 0, const char* tooltip = nullptr);
 	void EndPillTabItem();
 	void EndPillTabBar();
 	/** @brief True while a BeginPillTabBar has not yet been closed (for font helpers). */
@@ -464,11 +523,8 @@ namespace Util
 	 * Call DrawClearShaderCacheConfirmation() every frame to render the popup.
 	 * The popup respects the "don't ask me again" setting.
 	 */
-	void RequestClearShaderCacheConfirmation();
-	/** @brief Renders the shader-cache clear confirmation popup; call every frame. */
+	void RequestClearShaderCacheConfirmation(ShaderCacheClearScope a_scope);
 	void DrawClearShaderCacheConfirmation();
-	/** @brief Draws the banner telling the user that shaders were cleared and will be fully recompiled; click dismisses it. */
-	void DrawRecacheBanner();
 
 	/**
 	 * @brief Reloads the saved settings, first asking for confirmation when there are unsaved changes.
@@ -504,6 +560,10 @@ namespace Util
 
 		std::string title;
 		std::string message;
+		/// Optional items drawn with font-scaled bullets below the message.
+		std::vector<std::string> bulletItems;
+		/// Optional paragraph following the item list.
+		std::string footer;
 		/// Empty hides the button.
 		std::string confirmLabel;
 		/// Empty falls back to the translated "Cancel".
@@ -541,6 +601,9 @@ namespace Util
 		bool dontAskCheckbox = false;
 	};
 
+	/** @brief Draws shared Select All/None buttons for a checkbox selection list. */
+	void DrawSelectionButtons(std::span<uint8_t> selected, const char* selectAll, const char* selectNone);
+
 	/**
 	 * @brief A fixed-width modal with a close button, asked for with Request() from anywhere and drawn each
 	 * frame with Draw() until it closes.
@@ -571,9 +634,13 @@ namespace Util
 			// Callers under another ID stack would see it as closed, so only the one that opened it draws it.
 			if (id != openedId)
 				return;
-			ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, FLT_MAX));
+			const auto* viewport = ImGui::GetMainViewport();
+			const float padding = ThemeManager::Constants::OVERLAY_WINDOW_POSITION * GetUIScale();
+			const ImVec2 available(std::max(1.0f, viewport->WorkSize.x - padding * 2.0f), std::max(1.0f, viewport->WorkSize.y - padding * 2.0f));
+			width = std::min(width, available.x);
+			ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0.0f), ImVec2(width, available.y));
 			bool open = true;
-			if (auto popup = CenteredPopupModal(title, &open))
+			if (auto popup = CenteredPopupModal(title, &open, ImGuiWindowFlags_AlwaysAutoResize, viewport->GetWorkCenter()))
 				drawContents();
 			if (!ImGui::IsPopupOpen(title))
 				active = false;
@@ -652,6 +719,18 @@ namespace Util
 	/** Draws a theme warning-colored button for cautionary or reversible actions. */
 	bool WarningButton(const char* label, const ImVec2& size = ImVec2(0, 0));
 
+	/** Style for lockable controls where Unlock enters edit mode. */
+	StyledButtonWrapper UnlockButtonStyle();
+
+	/** Draws a green Unlock button for lockable controls. */
+	bool UnlockButton(const char* label, const ImVec2& size = ImVec2(0, 0));
+
+	/** Style for lockable controls where Lock returns to the locked state. */
+	StyledButtonWrapper LockButtonStyle();
+
+	/** Draws a red Lock button for lockable controls. */
+	bool LockButton(const char* label, const ImVec2& size = ImVec2(0, 0));
+
 	/**
 	 * Alpha-based error-color button — use in toolbar rows alongside SuccessButton/WarningButton
 	 * for visual consistency. For standalone destructive actions (delete icons, close buttons),
@@ -670,6 +749,9 @@ namespace Util
 
 	/** Returns theme text color if monochrome icons enabled, otherwise white. */
 	ImVec4 GetIconTint();
+
+	/** @brief Draws a square close button with a centered cross. */
+	bool CloseButton(const char* id, float size);
 
 	/** @brief Draws a theme-rounded hover/active fill over a button rect. */
 	bool DrawRoundedButtonHighlight(const ImRect& rect, bool hovered, bool active, ImDrawList* drawList = nullptr);
@@ -785,6 +867,22 @@ namespace Util
 	 */
 	bool DrawAnimatedButtonHighlight(const ImRect& rect, ImGuiID id, bool hovered, bool held, bool current, ImDrawList* drawList = nullptr);
 
+	/** @brief Draws an animated disclosure chevron inside the supplied rectangle. */
+	void DrawDisclosureChevron(ImDrawList* drawList, const ImVec2& min, const ImVec2& max, float progress);
+
+	using IconDrawCallback = void (*)(ImDrawList*, const ImVec2&, const ImVec2&, ImU32);
+
+	/** @brief Draws a filled five-point star inside the supplied rectangle. */
+	void DrawStarIcon(ImDrawList* drawList, const ImVec2& min, const ImVec2& max, ImU32 color);
+
+	/** @brief Renders a flyout action or toggle with an optional custom selection icon. */
+	bool FlyoutMenuItem(
+		const char* label,
+		std::optional<bool> selected = std::nullopt,
+		bool enabled = true,
+		float checkmarkLeftOffset = 0.0f,
+		IconDrawCallback selectedIcon = nullptr);
+
 	/** @brief Draws a circle icon, filled or outlined, on the window draw list. */
 	void DrawIconCircle(ImVec2 center, float radius, ImU32 color, bool filled);
 
@@ -828,6 +926,8 @@ namespace Util
 	 * same row looks too low next to it. Centre by ink instead; this is the one place that measures it.
 	 */
 	float GetTextInkCenterY();
+	/** @brief Distance from the line top to the centre of the given text's visible glyphs. */
+	float GetTextInkCenterY(std::string_view text);
 
 	/**
 	 * @brief Screen y at which to draw a line of text (cursor / AddText position) so its ink is centred in a row.
@@ -882,6 +982,9 @@ namespace Util
 	/** @brief Cursor over the hovered last item: a hand when clickable (if @p hand), not-allowed while disabled. */
 	void HoverCursor(bool hand = true);
 
+	/** @brief Transparent button chrome for custom glyph controls. */
+	StyledButtonWrapper TransparentIconButtonStyle();
+
 	/** @brief Square size of IconButton. */
 	float IconButtonSize();
 
@@ -910,7 +1013,13 @@ namespace Util
 	 * @brief Framed button with an icon and an optional label; square when icon-only.
 	 * Icon fonts have no Latin glyphs, so the two faces are drawn separately.
 	 */
-	bool LabeledButton(const char* id, Icons::GlyphRef glyph, const char* label = nullptr, const ImVec2& size = ImVec2(0, 0));
+	bool LabeledButton(const char* id, Icons::GlyphRef glyph, const char* label = nullptr, const ImVec2& size = ImVec2(0, 0), bool trailingIcon = false);
+
+	/** @brief Icon-only LabeledButton with an explicit size. */
+	inline bool LabeledButton(const char* id, Icons::GlyphRef glyph, const ImVec2& size)
+	{
+		return LabeledButton(id, glyph, nullptr, size);
+	}
 
 	/**
 	 * @brief ImGui::Selectable. Every Selectable is hooked (UIHooks, Anim::GlideSelectable), so rows of any list get
@@ -1000,27 +1109,100 @@ namespace Util
 			return ImGui::SliderFloat4(label, v, v_min, v_max, format, flags);
 	}
 
+	bool InvertedCheckbox(const char* label, bool* storedValue);
+
+	/** @brief Tint a custom control from its numeric setting without changing how it handles edits. */
+	bool DrawSettingPreview(const char* label, ImGuiDataType type, void* member, const std::function<bool(const char*)>& draw);
+	/** @brief Draws a checkbox whose clipped label expands on hover. */
+	bool CheckboxWithClippedText(const char* label, bool* value);
+	bool RadioButton(const char* label, unsigned int* storedValue, unsigned int buttonValue);
+	/** @brief Draws ImGui::Combo over @p displayIndex while reporting @p storageAddress as the edited setting, so scene-setting and benchmark menus find it. */
+	bool ComboAtStorage(const char* label, const void* storageAddress, int* displayIndex, const char* const* items, int itemCount, std::span<const int> choices = {});
+	/**
+	 * @brief Draws a dropdown that edits an integral or enum setting in place, one item per value starting at 0.
+	 *
+	 * ImGui::Combo needs an int, so the setting is shown through a copy; this reports the setting itself
+	 * as the control's storage, which the scene-setting and benchmark menus match controls by.
+	 * A stored value past the last item is shown as the last item and left unchanged until the user picks.
+	 * Returns true when the user picked or the control hook changed the setting itself, such as a reset.
+	 */
+	template <class Stored>
+	bool Combo(const char* label, Stored* storedValue, const char* const* items, int itemCount)
+	{
+		if (!storedValue)
+			return false;
+		const int shownIndex = ComboShownIndex(*storedValue, itemCount);
+		int displayIndex = shownIndex;
+		if (!ComboAtStorage(label, storedValue, &displayIndex, items, itemCount))
+			return false;
+		if (!SettingsControl::IsReplicating())
+			CommitDisplayedValue(*storedValue, shownIndex, displayIndex);
+		return true;
+	}
+
+	template <class Stored, size_t ItemCount>
+	bool Combo(const char* label, Stored* storedValue, const std::array<const char*, ItemCount>& items)
+	{
+		static_assert(ComboLabelsMatch<Stored>(ItemCount), "Util::Combo: an enum setting needs one label per enumerator, in value order");
+		return Combo(label, storedValue, items.data(), static_cast<int>(ItemCount));
+	}
+
+	template <class Stored, size_t ItemCount>
+	bool Combo(const char* label, Stored* storedValue, const char* const (&items)[ItemCount])
+	{
+		static_assert(ComboLabelsMatch<Stored>(ItemCount), "Util::Combo: an enum setting needs one label per enumerator, in value order");
+		return Combo(label, storedValue, items, static_cast<int>(ItemCount));
+	}
+
+	/**
+	 * @brief Draws a dropdown over a setting whose values are not 0, 1, 2 ...: item i stands for values[i].
+	 *
+	 * A stored value that is none of @p values is shown as item @p fallbackIndex and left unchanged
+	 * until the user picks.
+	 */
+	template <class Stored, class Value, size_t ItemCount>
+	bool Combo(const char* label, Stored* storedValue, const char* const* items, const std::array<Value, ItemCount>& values, int fallbackIndex = 0)
+	{
+		if (!storedValue)
+			return false;
+		const int shownIndex = ComboValueIndex(*storedValue, values, fallbackIndex);
+		int displayIndex = shownIndex;
+		std::array<int, ItemCount> choices;
+		for (size_t i = 0; i < ItemCount; ++i)
+			choices[i] = static_cast<int>(values[i]);
+		if (!ComboAtStorage(label, storedValue, &displayIndex, items, static_cast<int>(ItemCount), choices))
+			return false;
+		if (!SettingsControl::IsReplicating())
+			CommitDisplayedValue(*storedValue, shownIndex, displayIndex, [&values](int index) { return values[index]; });
+		return true;
+	}
+	const void* GetActiveControlStorageAddress();
 	/** @brief Main viewport size multiplied by scale. */
 	ImVec2 GetNativeViewportSizeScaled(float scale);
 
 	// Icon loading functions
 	// `device` must remain alive for the SRV lifetime. Caller owns *out_srv and must `Release()` it.
+	/** @brief Loads an RGBA texture, optionally using its alpha as a white tintable mask. */
 	bool LoadTextureFromFile(ID3D11Device* device,
 		const char* filename,
 		ID3D11ShaderResourceView** out_srv,
-		ImVec2& out_size);
+		ImVec2& out_size,
+		bool alphaMask = false);
 
-	/** @brief Loads a DDS file into a shader resource view; same ownership rules as LoadTextureFromFile. */
+	/** @brief Loads a DDS resource, optionally naming its texture and SRV for rendering diagnostics. */
 	bool LoadDDSTextureFromFile(ID3D11Device* device,
 		const char* filename,
 		ID3D11ShaderResourceView** out_srv,
-		ImVec2& out_size);
+		ImVec2& out_size,
+		const char* resourceName = nullptr);
 
 	/** @brief Loads the menu icon textures; forwards to IconLoader. */
 	bool InitializeMenuIcons(Menu* menu);
 
 	// Text rendering helpers for clearer title text
 	// These functions modify ImGui rendering state and should be called within ImGui context
+	/** @brief Reveals clipped last-item content on hover using the sidebar fade and background. */
+	bool DrawClippedTextExpansion(float contentLeft, float contentRight, const std::function<void(ImDrawList*)>& drawContents);
 	ImVec2 DrawSharpText(const char* text, bool alignToPixelGrid = true, float scale = 1.0f);
 	/** @brief Draws a logo followed by text on one line. @return Size of the drawn row. */
 	ImVec2 DrawAlignedTextWithLogo(ID3D11ShaderResourceView* logoTexture, const ImVec2& logoSize, const char* text, float textScale = DefaultHeaderTextScale, ImU32 logoTint = IM_COL32_WHITE);
@@ -1068,18 +1250,8 @@ namespace Util
 			const FeatureConstraints::SettingId& settingId, const char* format = "%d");
 	}
 
-	/**
-	 * Draws a custom styled collapsible category header with lines extending from both sides
-	 * @param categoryName The name of the category to display
-	 * @param isExpanded Reference to the expansion state
-	 * @param categoryCount Number of features in the category
-	 * @return true if the expansion state was toggled
-	 */
-	/** @brief The icon texture of a feature category (its stable key, e.g. "Lighting"); null when it has none. */
-	ID3D11ShaderResourceView* GetCategoryIcon(const char* categoryKey);
-
-	/** @brief Draws a feature-category header with its icon and count; a click toggles isExpanded. @return True when clicked. */
-	bool DrawCategoryHeader(const char* categoryKey, const char* displayName, bool& isExpanded, int categoryCount);
+	/** @brief Returns the existing icon for a feature's category, or null if none is assigned. */
+	ID3D11ShaderResourceView* GetCategoryIcon(std::string_view category);
 
 	/**
 	 * Draws a custom styled section header with lines extending from both sides
@@ -1089,7 +1261,12 @@ namespace Util
 	 * @param isExpanded Reference to the expansion state (only used if collapsible)
 	 * @return true if the expansion state was toggled (only relevant if collapsible)
 	 */
-	bool DrawSectionHeader(const char* sectionName, bool useWhiteText = false, bool isCollapsible = true, bool* isExpanded = nullptr);
+	/** @brief Draws a localized collapsible feature category. */
+	bool DrawCategoryHeader(const char* categoryKey, const char* displayName, bool& isExpanded, int categoryCount);
+	/** @brief Left padding for custom selectable content, clear of its selection accent. */
+	float GetSelectableTextInset();
+
+	bool DrawSectionHeader(const char* sectionName, bool useWhiteText = false, bool isCollapsible = true, bool* isExpanded = nullptr, IconDrawCallback icon = nullptr);
 
 	/**
 	 * Configuration for color-coded value display with flexible thresholds and colors.
@@ -1216,6 +1393,16 @@ namespace Util
 		const std::vector<TableSortFunc>& customSorts = {},
 		TableCellRenderFunc cellRender = nullptr);
 
+	/** @brief Optional column behaviour for the custom string table helpers. */
+	struct StringTableOptions
+	{
+		bool trailingFixedColumn = false;  ///< Last column is a narrow, unsortable, unlabelled column for a button, left out of the search options.
+		bool autoFitOnFirstShow = false;   ///< Sizes every column to its content the first time the table shows rows; later resizes are kept.
+	};
+
+	/** @brief Queues a content fit of the current table's columns, once per table. */
+	void AutoFitTableColumnsOnce();
+
 	/**
 	 * Renders a sortable ImGui table for custom row types (vector<T>), sorts in-place.
 	 * @tparam T The row type. Must be copyable and compatible with the provided cellRender and customSorts functions.
@@ -1229,6 +1416,9 @@ namespace Util
 	 * @param cellRender Function to render a cell: (rowIdx, colIdx, const T& row).
 	 * @param footerRows Optional static footer rows (not sorted, rendered after main rows).
 	 * @param outerSize Optional outer size for the table (0,0 = auto-size).
+	 * @param scrollable Enables a bounded, internally scrolling table.
+	 * @param borders Table border flags.
+	 * @param options Optional column behaviour; see StringTableOptions.
 	 */
 	template <typename T>
 	void ShowSortedStringTableCustom(
@@ -1240,18 +1430,32 @@ namespace Util
 		const std::vector<std::function<bool(const T&, const T&, bool)>>& customSorts,
 		std::function<void(int, int, const T&)> cellRender,
 		const std::vector<T>& footerRows = {},
-		const ImVec2& outerSize = ImVec2(0, 0))
+		const ImVec2& outerSize = ImVec2(0, 0),
+		bool scrollable = true,
+		ImGuiTableFlags borders = ImGuiTableFlags_Borders,
+		const StringTableOptions& options = {})
 	{
-		ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp;
+		// ScrollY makes the table scroll internally when its bounded
+		// outerSize is smaller than its content. For unbounded tables
+		// (outerSize.y==0, auto-sized below) the size always fits the rows
+		// so the scrollbar stays hidden -- adding the flag is harmless in
+		// that case and lets bounded callers (overlay's host window) keep
+		// content above the table visible regardless of row count.
+		ImGuiTableFlags flags = borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Sortable | ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp;
+		if (scrollable)
+			flags |= ImGuiTableFlags_ScrollY;
 		ImVec2 tableSize = outerSize;
-		if (outerSize.y == 0.0f) {
+		if (scrollable && outerSize.y == 0.0f) {
 			size_t totalRows = rows.size() + footerRows.size();
 			tableSize.y = ImGui::GetTextLineHeightWithSpacing() * (static_cast<float>((totalRows < 15) ? totalRows : 15) + 1.2f);
 		}
 		if (ImGui::BeginTable(table_id, static_cast<int>(headers.size()), flags, tableSize)) {
 			// Set up columns with content-based sizing
 			for (size_t i = 0; i < headers.size(); ++i) {
-				ImGui::TableSetupColumn(headers[i].c_str());
+				if (options.trailingFixedColumn && i + 1 == headers.size())
+					ImGui::TableSetupColumn(headers[i].c_str(), ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoSort | ImGuiTableColumnFlags_NoResize | ImGuiTableColumnFlags_NoHeaderLabel, ImGui::GetFrameHeight());
+				else
+					ImGui::TableSetupColumn(headers[i].c_str());
 			}
 			ImGui::TableHeadersRow();
 
@@ -1269,13 +1473,6 @@ namespace Util
 				}
 			}
 
-			// Add separator between main rows and footer rows if there are footer rows
-			if (!footerRows.empty() && !rows.empty()) {
-				ImGui::TableNextRow();
-				ImGui::TableSetColumnIndex(0);
-				ImGui::Separator();
-			}
-
 			// Render static footer rows (not sorted)
 			for (size_t rowIdx = 0; rowIdx < footerRows.size(); ++rowIdx) {
 				const auto& row = footerRows[rowIdx];
@@ -1287,10 +1484,136 @@ namespace Util
 					}
 				}
 			}
+			if (options.autoFitOnFirstShow && !rows.empty())
+				AutoFitTableColumnsOnce();
 			ImGui::EndTable();
 		}
 	}
 
+	/**
+	 * Renders a sortable and filterable ImGui table for custom row types.
+	 * Extends ShowSortedStringTableCustom with filtering capabilities including
+	 * substring highlighting and column-specific search.
+	 * @tparam T The row type. Must be copyable and compatible with the provided functions.
+	 * @param table_id Unique ImGui table ID.
+	 * @param headers Column headers.
+	 * @param originalRows Original table data (not modified - filtering creates a copy).
+	 * @param sortColumn Default sort column index.
+	 * @param ascending Default sort direction.
+	 * @param customSorts Vector of custom comparator functions, one per column.
+	 *        Each function should compare two rows and return true if the first should come before the second.
+	 * @param cellRender Function to render a cell: (rowIdx, colIdx, const T& row, const std::string& filterText).
+	 *        The filterText parameter enables substring highlighting in the cell renderer.
+	 * @param filterText Reference to filter text string (modified by the input field).
+	 * @param searchColumn Reference to search column index (0 = All Columns, 1+ = specific column).
+	 * @param getFilterableFields Function that extracts filterable strings from a row for each column.
+	 *        Should return a vector of strings, one per column, used for filtering.
+	 * @param scrollOnFilterChange If true, scrolls to top when filter changes (default: true).
+	 * @param options Optional column behaviour; see StringTableOptions.
+	 */
+	template <typename T>
+	void ShowFilteredStringTableCustom(
+		const char* table_id,
+		const std::vector<std::string>& headers,
+		const std::vector<T>& originalRows,
+		size_t sortColumn,
+		bool ascending,
+		const std::vector<std::function<bool(const T&, const T&, bool)>>& customSorts,
+		std::function<void(int, int, const T&, const std::string&)> cellRender,
+		std::string& filterText,
+		int& searchColumn,
+		std::function<std::vector<std::string>(const T&)> getFilterableFields,
+		bool scrollOnFilterChange = true,
+		const StringTableOptions& options = {})
+	{
+		// Filter controls
+		static std::string previousFilterText = "";
+		char filterBuffer[256] = { 0 };
+		strncpy_s(filterBuffer, filterText.c_str(), sizeof(filterBuffer) - 1);
+
+		ImGui::InputText("Filter", filterBuffer, IM_ARRAYSIZE(filterBuffer));
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("Filter shaders by the selected column. Case-insensitive.");
+		}
+
+		// Create search column options
+		std::vector<std::string> searchOptions = { "All Columns" };
+		for (size_t i = 0; i < headers.size(); ++i) {
+			if (!(options.trailingFixedColumn && i + 1 == headers.size()))
+				searchOptions.push_back(headers[i]);
+		}
+		std::vector<const char*> searchOptionsCStr;
+		for (const auto& option : searchOptions) {
+			searchOptionsCStr.push_back(option.c_str());
+		}
+
+		ImGui::Combo("Search In", &searchColumn, searchOptionsCStr.data(), static_cast<int>(searchOptionsCStr.size()));
+
+		// Filter rows based on search column and filter text
+		std::vector<T> filteredRows;
+		std::string currentFilterText(filterBuffer);
+		filterText = currentFilterText;  // Update the reference
+
+		if (currentFilterText.empty()) {
+			filteredRows = originalRows;
+		} else {
+			std::string filterLower = Util::ToLowerAscii(currentFilterText);
+
+			for (const auto& row : originalRows) {
+				bool passesFilter = false;
+				auto filterableFields = getFilterableFields(row);
+
+				if (searchColumn == 0) {  // All Columns
+					for (const auto& field : filterableFields) {
+						std::string fieldLower = Util::ToLowerAscii(field);
+						if (fieldLower.find(filterLower) != std::string::npos) {
+							passesFilter = true;
+							break;
+						}
+					}
+				} else {  // Specific column (searchColumn is 1-indexed for columns)
+					int columnIndex = searchColumn - 1;
+					if (columnIndex >= 0 && static_cast<size_t>(columnIndex) < filterableFields.size()) {
+						std::string fieldLower = Util::ToLowerAscii(filterableFields[columnIndex]);
+						passesFilter = fieldLower.find(filterLower) != std::string::npos;
+					}
+				}
+
+				if (passesFilter) {
+					filteredRows.push_back(row);
+				}
+			}
+		}
+
+		// Handle filter change scrolling
+		bool filterChanged = (currentFilterText != previousFilterText);
+		if (filterChanged && scrollOnFilterChange) {
+			ImGui::SetScrollHereY(0.5f);  // Keep the table visible when filter changes
+			previousFilterText = currentFilterText;
+		}
+
+		// Constrain table height to prevent infinite scrolling appearance
+		ImGui::BeginChild("ShaderTableContainer", ImVec2(0, 400), true, ImGuiWindowFlags_HorizontalScrollbar);
+		ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(4, 2));  // Tighter cell padding for better fit
+
+		// Use the existing sorted table function
+		ShowSortedStringTableCustom<T>(
+			table_id,
+			headers,
+			filteredRows,
+			sortColumn,
+			ascending,
+			customSorts,
+			[&cellRender, &currentFilterText](int rowIdx, int colIdx, const T& row) {
+				if (cellRender) {
+					cellRender(rowIdx, colIdx, row, currentFilterText);
+				}
+			},
+			{}, ImVec2(0, 0), true, ImGuiTableFlags_Borders, options);
+
+		ImGui::PopStyleVar();  // CellPadding
+		ImGui::EndChild();
+	}
 	/**
 	 * @brief Compares two version strings (e.g., "1.2.3") numerically.
 	 * @param a First version string.
@@ -1330,7 +1653,84 @@ namespace Util
 	 * @param searchQuery The search query string
 	 * @return True if the text matches the search query (case-insensitive)
 	 */
-	bool StringMatchesSearch(const std::string& text, const std::string& searchQuery);
+	bool StringMatchesSearch(std::string_view text, std::string_view searchQuery);
+
+	/** @brief Allocation-free label accessor for indexed searchable combos. */
+	using SearchableComboLabelGetter = const char* (*)(const void* userData, int index);
+
+	/** @brief Optional action and text styling for a combo preview. */
+	struct ComboPreviewAction
+	{
+		const char* label = nullptr;
+		bool enabled = true;
+		bool pressed = false;
+		ImVec2 anchor{};
+		ImU32 previewColor = 0;
+		ImFont* previewFont = nullptr;
+	};
+
+	/** @brief Begins a combo with an independent action inside its preview; call EndCombo when true. */
+	bool BeginComboWithAction(const char* label, const char* previewValue, ComboPreviewAction& action,
+		ImGuiComboFlags flags = ImGuiComboFlags_None);
+
+	/** @brief Width needed to show the search icon and hint in a combo popup. */
+	float GetSearchableComboMinimumWidth();
+
+	/** @brief Begins a searchable combo, optionally restoring caller-owned scroll position. Call EndSearchableCombo when true. */
+	bool BeginSearchableCombo(const char* label, const char* previewValue,
+		ImGuiComboFlags flags = ImGuiComboFlags_None, const void* storageAddress = nullptr,
+		int maxVisibleItems = 0, float* savedScrollY = nullptr, ComboPreviewAction* action = nullptr);
+
+	/** @brief Ends a combo opened by BeginSearchableCombo. */
+	void EndSearchableCombo();
+
+	/** @brief Returns the active searchable combo's filter, or an empty view outside one. */
+	std::string_view GetSearchableComboFilter();
+
+	/** @brief Tests text against the active filter with allocation-free ASCII case folding. */
+	bool SearchableComboMatches(std::string_view text);
+
+	/** @brief Maps ImGuiListClipper ranges back to source indices after combo filtering. */
+	class SearchableComboClipper
+	{
+	public:
+		SearchableComboClipper() = default;
+		SearchableComboClipper(const SearchableComboClipper&) = delete;
+		SearchableComboClipper& operator=(const SearchableComboClipper&) = delete;
+		SearchableComboClipper(SearchableComboClipper&&) = delete;
+		SearchableComboClipper& operator=(SearchableComboClipper&&) = delete;
+
+		/** @brief Begins a clipped list, rebuilding matches only when its source or filter changes. */
+		void Begin(int itemCount, SearchableComboLabelGetter getter, const void* userData,
+			std::uint64_t itemsRevision = 0, float itemHeight = -1.0f);
+
+		/** @brief Includes a source item even when it would otherwise be clipped. */
+		void IncludeItemByIndex(int itemIndex);
+
+		/** @brief Advances the underlying ImGui clipper. */
+		bool Step();
+
+		/** @brief Returns the first filtered display index for the current step. */
+		int GetDisplayStart() const noexcept;
+
+		/** @brief Returns the exclusive filtered display index for the current step. */
+		int GetDisplayEnd() const noexcept;
+
+		/** @brief Maps a filtered display index to its source item index. */
+		int GetItemIndex(int displayIndex) const noexcept;
+
+	private:
+		ImGuiListClipper clipper;
+		const std::vector<int>* filteredIndices = nullptr;
+	};
+
+	/**
+	 * @brief Draws an indexed searchable combo with cached filtering and list clipping.
+	 * @return True when currentItem changes.
+	 */
+	bool SearchableCombo(const char* label, int* currentItem, int itemCount,
+		SearchableComboLabelGetter getter, const void* userData,
+		ImGuiComboFlags flags = ImGuiComboFlags_None, std::uint64_t itemsRevision = 0);
 
 	/**
 	 * @brief Search input with a magnifier inside the frame and a clear button while it holds text.
@@ -1342,11 +1742,15 @@ namespace Util
 	bool SearchField(const char* id, std::string& text, const char* hint, float width, bool ctrlFFocus,
 		ImGuiInputTextFlags flags = 0, ImGuiInputTextCallback callback = nullptr, void* userData = nullptr);
 
+	/** @brief SearchField for fixed-capacity buffers, sharing the same input and clear controls. */
+	bool SearchField(const char* id, char* buffer, std::size_t capacity, const char* hint, float width, bool ctrlFFocus,
+		ImGuiInputTextFlags flags = 0, ImGuiInputTextCallback callback = nullptr, void* userData = nullptr);
+
 	/**
 	 * @brief Draws a search input field with icon inside a combo dropdown.
 	 *
 	 * Reusable helper for any combo that needs search/filter functionality.
-	 * Draws a text input with a search icon overlay and separator, and
+	 * Draws a text input with a search icon overlay and optional separator, and
 	 * auto-focuses the input when the combo first opens.
 	 * Returns an owned copy of the current search text for safe use after
 	 * ClearComboSearch may mutate the underlying buffer.
@@ -1354,9 +1758,10 @@ namespace Util
 	 * @param id Stable string literal identifying this search input. Must be a
 	 *           finite, static set of IDs — one persistent map entry is created
 	 *           per unique id and never removed.
+	 * @param drawSeparator Whether to draw the combo's separator below the input.
 	 * @return Current search text (empty string when no filter is active)
 	 */
-	std::string DrawComboSearchInput(const char* id);
+	std::string DrawComboSearchInput(const char* id, bool drawSeparator = true);
 
 	/**
 	 * @brief Clears the search buffer for a given combo search ID.
@@ -1392,12 +1797,42 @@ namespace Util
 	void PopTintedFrameStyle();
 
 	/**
+	 * @brief Color for an [ALPHA]/[BETA] release-stage marker: Alpha (less stable) reads as an
+	 * error, Beta as a warning.
+	 */
+	ImVec4 GetReleaseStageColor(Feature::ReleaseStage stage);
+
+	/**
+	 * @brief Appends the localized release-stage marker ("[ALPHA]"/"[BETA]") to a label for use as
+	 * a single-color widget label (tab item, tree node, collapsing header, selectable...). Returns
+	 * label unchanged for Feature::ReleaseStage::Release. Unlike the sidebar and feature-header tag
+	 * rendering, this does not color the marker separately from the rest of the label: those two
+	 * draw a colored overlay because their layout has room for one, which a tab bar's single-string
+	 * label does not.
+	 */
+	std::string AppendReleaseStageTag(std::string_view label, Feature::ReleaseStage stage);
+
+	/**
+	 * @brief Draws the feature search bar with magnifying glass icon.
+	 * @param searchString Reference to the search string to modify
+	 * @param availableWidth The available width for the search bar
+	 */
+	/** @brief Draws the theme search glyph within a scaled icon box. */
+	void DrawSearchIcon(const ImVec2& position, float size, float alpha = 0.5f);
+	void DrawFeatureSearchBar(std::string& searchString, float availableWidth = 0.0f);
+
+	/** @brief Draws loaded feature controls with their own settings context inside another page. */
+	void DrawEmbeddedFeatureSettings(Feature& feature);
+
+	/**
 	 * Provides access to theme-aware UI colors for consistent styling.
 	 * These functions return colors from the active theme's StatusPalette,
 	 * ensuring consistency with the overall application theme.
 	 */
 	namespace Colors
 	{
+		/** @brief Theme error colour for critical timings. */
+		ImVec4 GetTimerCritical();
 		/**
 		 * Get standard theme UI colors for consistent theming.
 		 * @return Theme colors from StatusPalette
@@ -1439,6 +1874,131 @@ namespace Util
 		void WrappedDisabled(const char* fmt, ...) IM_FMTARGS(1);
 		void Secondary(const char* fmt, ...) IM_FMTARGS(1);
 		void WrappedSecondary(const char* fmt, ...) IM_FMTARGS(1);
+		void RestartNeeded(const char* fmt, ...) IM_FMTARGS(1);
+		void WrappedRestartNeeded(const char* fmt, ...) IM_FMTARGS(1);
+	}
+
+	// Restart-required settings UI helpers.
+	namespace UI
+	{
+		template <typename SettingsT, typename T>
+		inline void DrawSettingDiff(const Util::Settings::BootSnapshot<SettingsT>& snapshot, const SettingsT& live, T SettingsT::* field)
+		{
+			if (!snapshot.IsLatched()) {
+				return;
+			}
+			const auto* info = snapshot.FindField(field);
+			if (!info) {
+				return;
+			}
+			if (!snapshot.HasPendingChange(live, field)) {
+				return;
+			}
+
+			if constexpr (std::is_same_v<T, bool>) {
+				const bool boot = snapshot.Boot(field);
+				Util::Text::RestartNeeded(
+					"Pending restart: %s changed (active = %s, selected = %s).",
+					info->label,
+					boot ? "on" : "off",
+					(live.*field) ? "on" : "off");
+				return;
+			}
+			if constexpr (std::is_integral_v<T>) {
+				const auto boot = static_cast<long long>(snapshot.Boot(field));
+				const auto selected = static_cast<long long>(live.*field);
+				Util::Text::RestartNeeded(
+					"Pending restart: %s changed (active = %lld, selected = %lld).",
+					info->label,
+					boot,
+					selected);
+				return;
+			}
+			if constexpr (std::is_floating_point_v<T>) {
+				const double boot = static_cast<double>(snapshot.Boot(field));
+				const double selected = static_cast<double>(live.*field);
+				Util::Text::RestartNeeded(
+					"Pending restart: %s changed (active = %.3f, selected = %.3f).",
+					info->label,
+					boot,
+					selected);
+				return;
+			}
+
+			Util::Text::RestartNeeded("Pending restart: %s changed.", info->label);
+		}
+
+		template <typename SettingsT>
+		inline void DrawPendingBanners(const Util::Settings::BootSnapshot<SettingsT>& snapshot,
+			const SettingsT& live,
+			std::span<const Util::Settings::RestartFieldInfo> fields)
+		{
+			if (!snapshot.IsLatched()) {
+				return;
+			}
+			for (const auto& field : fields) {
+				if (snapshot.HasPendingChange(live, field)) {
+					Util::Text::RestartNeeded("Pending restart: %s changed.", field.label);
+				}
+			}
+		}
+
+		// One-call wrapper for a restart-gated ImGui control. Call IMMEDIATELY
+		// AFTER the control (Checkbox / SliderInt / Combo / etc.) so the
+		// HoverTooltipWrapper attaches to that control. Does two things:
+		//   1. If hovered, renders a tooltip via HoverTooltipWrapper (the
+		//      codebase's dominant tooltip pattern, used 296+ times -- gives
+		//      a consistent Subtext font role and viewport-clamped placement)
+		//      with the standard "Requires a game restart to change." suffix
+		//      appended after the caller-supplied body.
+		//   2. Calls DrawSettingDiff outside the hover scope to render the
+		//      "Pending restart" banner when the live value diverges from
+		//      the boot snapshot.
+		//
+		// Two overloads:
+		//   - `const char* body` for the simple single-string case.
+		//   - Callable `body` for multi-line tooltips that already use
+		//     HoverTooltipWrapper-style content (multiple ImGui::Text /
+		//     TextWrapped calls). The callable runs inside the
+		//     HoverTooltipWrapper RAII scope so callers can use any ImGui
+		//     text primitive.
+		//
+		// Pass nullptr / empty body to render just the suffix.
+		template <typename SettingsT, typename T>
+		inline void RestartGatedAnnotate(const Util::Settings::BootSnapshot<SettingsT>& snapshot,
+			const SettingsT& live,
+			T SettingsT::* field,
+			const char* tooltipBody = nullptr)
+		{
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				if (tooltipBody && tooltipBody[0]) {
+					ImGui::TextUnformatted(tooltipBody);
+					ImGui::Spacing();
+				}
+				ImGui::TextUnformatted("Requires a game restart to change.");
+			}
+			DrawSettingDiff(snapshot, live, field);
+		}
+
+		template <typename SettingsT, typename T, typename Body>
+		// body is invoked as an lvalue (`body()` below). Constrain on
+		// `Body&` so a non-const-callable, move-only, or otherwise
+		// lvalue-only invocable is not falsely rejected -- the prior
+		// `std::invocable<Body>` form tested invocation on a forwarded-as
+		// expression that may decay to rvalue and reject lvalue-only types.
+			requires std::invocable<Body&>
+		inline void RestartGatedAnnotate(const Util::Settings::BootSnapshot<SettingsT>& snapshot,
+			const SettingsT& live,
+			T SettingsT::* field,
+			Body&& body)
+		{
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				body();
+				ImGui::Spacing();
+				ImGui::TextUnformatted("Requires a game restart to change.");
+			}
+			DrawSettingDiff(snapshot, live, field);
+		}
 	}
 
 	/**
@@ -1548,7 +2108,7 @@ namespace Util
 		 * @brief Converts a key combo (vector of InputCombo) to a human-readable string
 		 *
 		 * For keyboard-only combos, produces strings like "Ctrl + Shift + A".
-		 * For non-keyboard inputs, formats using the packed device+key representation.
+		 * For VR inputs, delegates to InputCombo::GetVRString for proper formatting.
 		 *
 		 * @param combo Vector of InputCombo representing the key combination
 		 * @return Human-readable string representation of the combo, or "None" if empty
@@ -1594,23 +2154,21 @@ namespace Util
 	{
 		bool valueChanged = false;
 
-		if (ImGui::BeginCombo(label, selectedName.c_str())) {
-			auto searchText = DrawComboSearchInput(label);
-
+		if (BeginSearchableCombo(label, selectedName.c_str())) {
 			for (auto& [itemName, item] : itemMap) {
-				if (searchText.empty() || StringMatchesSearch(itemName, searchText)) {
-					if (ImGui::Selectable(itemName.c_str(), itemName == selectedName)) {
+				if (!SearchableComboMatches(itemName))
+					continue;
+				const bool selected = itemName == selectedName;
+				if (RoundedSelectable(itemName.c_str(), selected)) {
+					valueChanged = !selected;
+					if (valueChanged)
 						selectedName = itemName;
-						valueChanged = true;
-						ClearComboSearch(label);
-						break;
-					}
+					break;
 				}
+				if (selected)
+					ImGui::SetItemDefaultFocus();
 			}
-
-			ImGui::EndCombo();
-		} else {
-			ClearComboSearch(label);
+			EndSearchableCombo();
 		}
 
 		return valueChanged;
@@ -1673,6 +2231,10 @@ namespace Util
 		std::string header;
 		std::string tooltip;
 		std::function<std::string(const T&)> getValue;
+		// Full value is the hover tooltip and still matches filters even when display text is cut.
+		bool truncate = false;
+		// Relative stretch weight under ImGuiTableFlags_SizingStretchProp.
+		float widthWeight = 1.0f;
 	};
 
 	/**
@@ -1729,8 +2291,7 @@ namespace Util
 			}
 
 			std::vector<T> filteredRows;
-			std::string filterLower = filterText;
-			std::transform(filterLower.begin(), filterLower.end(), filterLower.begin(), ::tolower);
+			std::string filterLower = Util::ToLowerAscii(filterText);
 
 			for (const auto& row : originalRows) {
 				bool passesFilter = false;
@@ -1738,8 +2299,7 @@ namespace Util
 
 				if (searchColumn == 0) {  // All Columns
 					for (const auto& field : filterableFields) {
-						std::string fieldLower = field;
-						std::transform(fieldLower.begin(), fieldLower.end(), fieldLower.begin(), ::tolower);
+						std::string fieldLower = Util::ToLowerAscii(field);
 						if (fieldLower.find(filterLower) != std::string::npos) {
 							passesFilter = true;
 							break;
@@ -1748,8 +2308,7 @@ namespace Util
 				} else {  // Specific column (searchColumn is 1-indexed for columns)
 					int columnIndex = searchColumn - 1;
 					if (columnIndex >= 0 && static_cast<size_t>(columnIndex) < filterableFields.size()) {
-						std::string fieldLower = filterableFields[columnIndex];
-						std::transform(fieldLower.begin(), fieldLower.end(), fieldLower.begin(), ::tolower);
+						std::string fieldLower = Util::ToLowerAscii(filterableFields[columnIndex]);
 						passesFilter = fieldLower.find(filterLower) != std::string::npos;
 					}
 				}
@@ -1847,120 +2406,126 @@ namespace Util
 		if (ImGui::BeginTable(table_id, static_cast<int>(columns.size()), flags)) {
 			// Set up columns
 			for (size_t i = 0; i < columns.size(); ++i) {
-				ImGui::TableSetupColumn(columns[i].header.c_str());
+				ImGui::TableSetupColumn(columns[i].header.c_str(), ImGuiTableColumnFlags_WidthStretch, columns[i].widthWeight);
 			}
 			ImGui::TableSetupScrollFreeze(0, 1);
 			ImGui::TableHeadersRow();
 
 			SortTableRows(filteredRows, ReadTableSortSpec(static_cast<int>(sortColumn), ascending), customSorts);
 
-			// Render rows with input event support
-			for (size_t rowIdx = 0; rowIdx < filteredRows.size(); ++rowIdx) {
-				const auto& row = filteredRows[rowIdx];
-				ImGui::TableNextRow();
+			// Sort/filter above must stay before this clipper, or only visible rows sort.
+			ImGuiListClipper clipper;
+			clipper.Begin(static_cast<int>(filteredRows.size()));
+			while (clipper.Step()) {
+				for (int rowIdxSigned = clipper.DisplayStart; rowIdxSigned < clipper.DisplayEnd; ++rowIdxSigned) {
+					size_t rowIdx = static_cast<size_t>(rowIdxSigned);
+					const auto& row = filteredRows[rowIdx];
+					ImGui::TableNextRow();
 
-				// Set custom row background color if provided (for blocked/disabled items)
-				if (getRowBgColor) {
-					ImVec4 bgColor = getRowBgColor(row);
-					if (bgColor.w > 0.0f) {  // Only set if color has alpha > 0
-						ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(bgColor));
-					}
-				}
-
-				// Render all columns first to establish proper row layout
-				for (size_t col = 0; col < columns.size(); ++col) {
-					ImGui::TableSetColumnIndex(static_cast<int>(col));
-					const auto& column = columns[col];
-
-					// All columns are now text-only with highlighting
-					std::string value = column.getValue(row);
-					ImVec4 textColor = getRowTextColor ? getRowTextColor(row) : ImVec4(0, 0, 0, 0);
-					Util::RenderTableCell(value, filterState.filterText, column.tooltip, nullptr, ImVec4(1.0f, 1.0f, 0.0f, 1.0f), true, textColor);
-				}
-
-				// Now create the invisible button that covers the entire rendered row
-				// Get the position after all cells are rendered
-				ImVec2 rowMin = ImGui::GetItemRectMin();
-				ImVec2 rowMax = ImGui::GetItemRectMax();
-
-				// Find the actual row boundaries by checking all columns
-				float minY = FLT_MAX;
-				float maxY = -FLT_MAX;
-				float minX = FLT_MAX;
-				float maxX = -FLT_MAX;
-
-				for (size_t col = 0; col < columns.size(); ++col) {
-					ImGui::TableSetColumnIndex(static_cast<int>(col));
-					ImVec2 cellMin = ImGui::GetItemRectMin();
-					ImVec2 cellMax = ImGui::GetItemRectMax();
-
-					minX = std::min(minX, cellMin.x);
-					maxX = std::max(maxX, cellMax.x);
-					minY = std::min(minY, cellMin.y);
-					maxY = std::max(maxY, cellMax.y);
-				}
-
-				ImVec2 rowStartPos = ImVec2(minX, minY);
-				ImVec2 rowSize = ImVec2(maxX - minX, maxY - minY);
-
-				// Position the button absolutely over the rendered row
-				ImGui::SetCursorScreenPos(rowStartPos);
-				ImGui::PushID(static_cast<int>(rowIdx));
-
-				std::string buttonId = "##row_" + std::to_string(rowIdx);
-				ImGui::InvisibleButton(buttonId.c_str(), rowSize);
-
-				// Handle input events on the invisible button
-				for (const auto& event : inputEvents) {
-					if (!event.enabled)
-						continue;
-
-					bool shouldTrigger = false;
-					switch (event.type) {
-					case TableInputEventType::MouseClick:
-						shouldTrigger = ImGui::IsItemClicked() && event.mouseButton == 0;  // Left click
-						break;
-					case TableInputEventType::MouseDoubleClick:
-						shouldTrigger = ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(event.mouseButton);
-						break;
-					case TableInputEventType::KeyPress:
-						shouldTrigger = ImGui::IsItemFocused() && ImGui::IsKeyPressed(event.key);
-						break;
-					case TableInputEventType::ContextMenu:
-						if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(event.mouseButton)) {
-							std::string popupId = "row_context_" + std::to_string(rowIdx);
-							ImGui::OpenPopup(popupId.c_str());
+					// Set custom row background color if provided (for blocked/disabled items)
+					if (getRowBgColor) {
+						ImVec4 bgColor = getRowBgColor(row);
+						if (bgColor.w > 0.0f) {  // Only set if color has alpha > 0
+							ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, ImGui::GetColorU32(bgColor));
 						}
-						break;
 					}
 
-					if (shouldTrigger && event.callback) {
-						event.callback(row);
-					}
-				}
+					// Render all columns first to establish proper row layout
+					for (size_t col = 0; col < columns.size(); ++col) {
+						ImGui::TableSetColumnIndex(static_cast<int>(col));
+						const auto& column = columns[col];
 
-				// Render context menus
-				for (const auto& event : inputEvents) {
-					if (event.type == TableInputEventType::ContextMenu) {
-						std::string popupId = "row_context_" + std::to_string(rowIdx);
-						if (ImGui::BeginPopup(popupId.c_str())) {
-							if (ImGui::MenuItem(event.label.c_str()) && event.callback) {
-								event.callback(row);
+						// All columns are now text-only with highlighting
+						std::string value = column.getValue(row);
+						ImVec4 textColor = getRowTextColor ? getRowTextColor(row) : ImVec4(0, 0, 0, 0);
+						const std::string& cellTooltip = column.truncate ? value : column.tooltip;
+						Util::RenderTableCell(value, filterState.filterText, cellTooltip, nullptr, ImVec4(1.0f, 1.0f, 0.0f, 1.0f), !column.truncate, textColor);
+					}
+
+					// Now create the invisible button that covers the entire rendered row
+					// Get the position after all cells are rendered
+					ImVec2 rowMin = ImGui::GetItemRectMin();
+					ImVec2 rowMax = ImGui::GetItemRectMax();
+
+					// Find the actual row boundaries by checking all columns
+					float minY = FLT_MAX;
+					float maxY = -FLT_MAX;
+					float minX = FLT_MAX;
+					float maxX = -FLT_MAX;
+
+					for (size_t col = 0; col < columns.size(); ++col) {
+						ImGui::TableSetColumnIndex(static_cast<int>(col));
+						ImVec2 cellMin = ImGui::GetItemRectMin();
+						ImVec2 cellMax = ImGui::GetItemRectMax();
+
+						minX = std::min(minX, cellMin.x);
+						maxX = std::max(maxX, cellMax.x);
+						minY = std::min(minY, cellMin.y);
+						maxY = std::max(maxY, cellMax.y);
+					}
+
+					ImVec2 rowStartPos = ImVec2(minX, minY);
+					ImVec2 rowSize = ImVec2(maxX - minX, maxY - minY);
+
+					// Position the button absolutely over the rendered row
+					ImGui::SetCursorScreenPos(rowStartPos);
+					ImGui::PushID(static_cast<int>(rowIdx));
+
+					std::string buttonId = "##row_" + std::to_string(rowIdx);
+					ImGui::InvisibleButton(buttonId.c_str(), rowSize);
+
+					// Handle input events on the invisible button
+					for (const auto& event : inputEvents) {
+						if (!event.enabled)
+							continue;
+
+						bool shouldTrigger = false;
+						switch (event.type) {
+						case TableInputEventType::MouseClick:
+							shouldTrigger = ImGui::IsItemClicked() && event.mouseButton == 0;  // Left click
+							break;
+						case TableInputEventType::MouseDoubleClick:
+							shouldTrigger = ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(event.mouseButton);
+							break;
+						case TableInputEventType::KeyPress:
+							shouldTrigger = ImGui::IsItemFocused() && ImGui::IsKeyPressed(event.key);
+							break;
+						case TableInputEventType::ContextMenu:
+							if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(event.mouseButton)) {
+								std::string popupId = "row_context_" + std::to_string(rowIdx);
+								ImGui::OpenPopup(popupId.c_str());
 							}
-							ImGui::EndPopup();
+							break;
+						}
+
+						if (shouldTrigger && event.callback) {
+							event.callback(row);
 						}
 					}
-				}
 
-				// Row tooltip
-				if (getRowTooltip && ImGui::IsItemHovered()) {
-					if (auto _tt = Util::HoverTooltipWrapper()) {
-						std::string tooltip = getRowTooltip(row);
-						ImGui::Text("%s", tooltip.c_str());
+					// Render context menus
+					for (const auto& event : inputEvents) {
+						if (event.type == TableInputEventType::ContextMenu) {
+							std::string popupId = "row_context_" + std::to_string(rowIdx);
+							if (ImGui::BeginPopup(popupId.c_str())) {
+								if (RoundedMenuItem(event.label.c_str()) && event.callback) {
+									event.callback(row);
+								}
+								ImGui::EndPopup();
+							}
+						}
 					}
-				}
 
-				ImGui::PopID();
+					// Row tooltip
+					if (getRowTooltip && ImGui::IsItemHovered()) {
+						if (auto _tt = Util::HoverTooltipWrapper()) {
+							std::string tooltip = getRowTooltip(row);
+							ImGui::Text("%s", tooltip.c_str());
+						}
+					}
+
+					ImGui::PopID();
+				}
 			}
 			ImGui::EndTable();
 		}
@@ -1970,9 +2535,9 @@ namespace Util
 	}
 
 	/**
-	 * @brief Unified input recording widget
+	 * @brief Unified input recording widget for both VR and Desktop
 	 *
-	 * Handles recording of multi-key sequences for keyboard and mouse.
+	 * Handles recording of multi-key sequences for keyboard, mouse, and VR controllers.
 	 * Supports modifiers, combo sequences, and device-specific rendering.
 	 *
 	 * @param label The label for the input setting
@@ -1987,6 +2552,83 @@ namespace Util
 		std::vector<InputCombo>& combo,
 		bool& isRecording,
 		const char* recordingLabel);
+
+	// Animated hover flyout state shared by the controls in one panel.
+	struct FlyoutState
+	{
+		ImGuiID activeId = 0;
+		bool isOpen = false;
+		bool closing = false;
+		bool measuring = false;
+		bool flyoutHovered = false;
+		bool flyoutHasActiveItem = false;
+		float closeTimer = 0.0f;
+		float openProgress = 0.0f;
+		ImVec2 sourceMin{};
+		ImVec2 sourceMax{};
+		ImVec2 flyoutMin{};
+		ImVec2 flyoutMax{};
+		ImVec2 lastSize{};
+		std::optional<ImVec2> resizeHoverPos;
+		ImGuiID blockedHoverId = 0;
+		ImGuiID pendingFocusReturnId = 0;
+		bool keepOpenForNavigation = false;
+		bool draggedFromFlyout = false;
+		int lastSourceFrame = -1;
+		std::string windowName;
+	};
+
+	struct FlyoutStyle
+	{
+		ImVec2 windowPadding;
+		float windowRounding;
+		float windowBackgroundAlpha;
+		float contentAlpha;
+		float verticalGap = 2.0f;
+		bool centerOnSource = false;
+		bool keepOpenOnSourcePress = false;
+		bool blurBackground = false;
+	};
+
+	enum class ColorChannel : std::uint8_t
+	{
+		Red,
+		Green,
+		Blue
+	};
+
+	/// Returns the standard marker color for an RGB channel.
+	ImU32 GetColorChannelMarker(ColorChannel channel);
+
+	/// Applies the standard colored marker to the next RGB channel slider.
+	void SetNextItemColorMarker(ColorChannel channel);
+
+	class FlyoutScope
+	{
+	public:
+		FlyoutScope(FlyoutState& state, ImGuiID itemId, bool sourcePressed, const FlyoutStyle& style);
+		/// Opens a flyout anchored to an explicit source rectangle.
+		FlyoutScope(FlyoutState& state, ImGuiID itemId, bool sourcePressed,
+			const ImVec2& sourceMin, const ImVec2& sourceMax, const FlyoutStyle& style);
+		~FlyoutScope();
+
+		FlyoutScope(const FlyoutScope&) = delete;
+		FlyoutScope& operator=(const FlyoutScope&) = delete;
+		FlyoutScope(FlyoutScope&&) = delete;
+		FlyoutScope& operator=(FlyoutScope&&) = delete;
+
+		explicit operator bool() const noexcept { return state != nullptr; }
+
+	private:
+		FlyoutState* state = nullptr;
+	};
+
+	bool IsFlyoutWindowName(const char* name) noexcept;
+	/// Returns whether a flyout should be excluded from the shared background blur.
+	bool IsUnblurredFlyoutWindowName(const char* name) noexcept;
+	void RequestCloseFlyout(FlyoutState& state) noexcept;
+	void CloseFlyout(FlyoutState& state) noexcept;
+	float GetFlyoutEasedProgress(const FlyoutState& state) noexcept;
 
 	/**
 	 * @brief Displays a DLL version information table with a clickable folder link.
@@ -2006,6 +2648,25 @@ namespace Util
 		const wchar_t* pluginDir,
 		const std::vector<std::pair<std::string, std::string>>& dllVersions,
 		const char* tableId);
+
+	/**
+	 * Selects a tab of any tab bar drawn this frame or the one before, without a click.
+	 * The label matches as Util::TabLabelMatches describes. The tab takes effect on the next frame,
+	 * so a tab inside another tab appears only after that one is selected; call it again until it
+	 * returns true.
+	 *
+	 * @param label  Visible text or "###" id of the tab.
+	 * @return true when a matching tab was found and queued for selection.
+	 */
+	bool SelectTabByLabel(std::string_view label);
+
+	/**
+	 * Shows a selectable label that opens the given Data-relative directory in the file explorer when clicked.
+	 *
+	 * @param label  Display label for the clickable folder link.
+	 * @param pluginDir  Wide string path to the directory (opened on click).
+	 */
+	void DrawOpenFolderSelectable(const char* label, const wchar_t* pluginDir);
 
 	/**
 	 * @brief Down-arrow joined to the field just drawn that opens a popup anchored under both.

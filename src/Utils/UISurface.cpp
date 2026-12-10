@@ -19,6 +19,14 @@ namespace Util::Surface
 	{
 		constexpr size_t kRoleCount = static_cast<size_t>(Role::Count);
 
+		void DrawBorder(ImDrawList* drawList, const ImVec2& min, const ImVec2& max, ImU32 color, float rounding, float thickness)
+		{
+			// A stroke is centred on its path, so the path is inset by half the thickness to keep the whole stroke inside
+			const float half = thickness * 0.5f;
+			drawList->AddRect(ImVec2(min.x + half, min.y + half), ImVec2(max.x - half, max.y - half), color,
+				std::max(0.0f, rounding - half), ImDrawFlags_None, thickness);
+		}
+
 		/** @brief Clamps a float into [lo, hi]; non-finite values become the fallback. */
 		void ClampField(float& value, float lo, float hi, float fallback)
 		{
@@ -32,7 +40,7 @@ namespace Util::Surface
 		{
 			const ImVec4 window = ImGui::GetStyleColorVec4(ImGuiCol_WindowBg);
 			const ImVec4 lifted = Anim::Lerp(window, ImVec4(1.0f, 1.0f, 1.0f, window.w), settings.fillLift);
-			return ImGui::GetColorU32(ImVec4(lifted.x, lifted.y, lifted.z, std::max(window.w * settings.fillAlpha, minFillAlpha) * alpha));
+			return ImGui::GetColorU32(ImVec4(lifted.x, lifted.y, lifted.z, FillOpacity(std::max(window.w * settings.fillAlpha, minFillAlpha)) * alpha));
 		}
 
 		void ReadBool(const nlohmann::json& j, const char* key, bool& out)
@@ -87,7 +95,7 @@ namespace Util::Surface
 			break;
 		case Role::Toast:
 			// Small spread, offset down-right: reads as a backdrop shadow rather than a dark outline
-			s.shadow = true;
+			s.shadow = false;
 			s.shadowSpread = 2.0f;
 			s.shadowAlpha = 0.30f;
 			s.shadowOffsetX = 3.0f;
@@ -95,7 +103,7 @@ namespace Util::Surface
 			break;
 		case Role::OverlayCard:
 		case Role::Palette:
-			s.shadow = true;
+			s.shadow = false;
 			break;
 		case Role::ListHighlight:
 			s.fillAlpha = Constants::LIST_HIGHLIGHT_FILL_ALPHA;
@@ -209,18 +217,32 @@ namespace Util::Surface
 		return defaults.roles[index];
 	}
 
+	float FillOpacity(float alpha)
+	{
+		return globals::menu && globals::menu->IsBackgroundPeekActive() ?
+		           Constants::PEEK_CONTROL_OPACITY / Constants::PEEK_TEXT_OPACITY :
+		           alpha;
+	}
+
 	void DrawListHighlight(ImDrawList* drawList, const ImVec2& min, const ImVec2& max, float visibility, float selectedness, float press)
 	{
 		const RoleSettings& s = Get(Role::ListHighlight);
 		if (!s.enabled || visibility <= 0.0f)
 			return;
+		ImRect bounds(min, max);
+		bounds.ClipWithFull(ImGui::GetCurrentWindow()->InnerClipRect);
+		if (bounds.GetWidth() <= 0.0f || bounds.GetHeight() <= 0.0f)
+			return;
+		drawList->PushClipRect(bounds.Min, bounds.Max, true);
+		const SKSE::stl::scope_exit restoreClip([&] { drawList->PopClipRect(); });
+
 		const ImVec4 accent = Colors::GetAccent();
 		const float darken = (1.0f - (1.0f - Constants::LIST_HIGHLIGHT_SELECTED_DARKEN) * selectedness) *
 		                     (1.0f - (1.0f - Constants::LIST_HIGHLIGHT_PRESS_DARKEN) * press);
 		const float strength = (Constants::LIST_HIGHLIGHT_HOVER_RATIO + (1.0f - Constants::LIST_HIGHLIGHT_HOVER_RATIO) * selectedness) *
 		                       (1.0f + (Constants::LIST_HIGHLIGHT_PRESS_BOOST - 1.0f) * press);
 		drawList->AddRectFilled(min, max,
-			ImGui::GetColorU32(ImVec4(accent.x * darken, accent.y * darken, accent.z * darken, std::min(1.0f, s.fillAlpha * strength * visibility))),
+			ImGui::GetColorU32(ImVec4(accent.x * darken, accent.y * darken, accent.z * darken, std::min(1.0f, FillOpacity(s.fillAlpha * strength) * visibility))),
 			ImGui::GetStyle().FrameRounding);
 		const float barWidth = ListHighlightBarWidth();
 		if (s.accentBar && barWidth > 0.0f && selectedness > 0.0f) {
@@ -286,7 +308,7 @@ namespace Util::Surface
 				color = ImGui::GetColorU32(ImVec4(s.borderColor.x, s.borderColor.y, s.borderColor.z, s.borderColor.w * options.alpha));
 			else
 				color = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, s.borderAlpha * options.alpha));
-			drawList->AddRect(min, max, color, rounding);
+			DrawBorder(drawList, min, max, color, rounding, Constants::CONTROL_OUTLINE_WIDTH * scale);
 		}
 		drawList->PopClipRect();
 	}
@@ -304,10 +326,7 @@ namespace Util::Surface
 		float stripeWidth)
 	{
 		drawList->PushClipRect(min, max, false);
-		// A stroke is centred on its path, so the path is inset by half the thickness to keep the whole stroke inside
-		const float half = borderThickness * 0.5f;
-		drawList->AddRect(ImVec2(min.x + half, min.y + half), ImVec2(max.x - half, max.y - half), color, std::max(0.0f, rounding - half), 0,
-			borderThickness);
+		DrawBorder(drawList, min, max, color, rounding, borderThickness);
 		if (stripeWidth > 0.0f) {
 			drawList->PushClipRect(min, ImVec2(min.x + stripeWidth, max.y), true);
 			drawList->AddRectFilled(min, max, color, rounding);

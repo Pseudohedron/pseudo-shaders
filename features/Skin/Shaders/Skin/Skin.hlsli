@@ -113,6 +113,7 @@ namespace Skin
 		return D * G * F;
 	}
 
+#	if !defined(TRUE_PBR)
 	float3 CharlieSpecular(float3 N, float3 V, float3 L, float NdotV, MaterialProperties material)
 	{
 		const float3 H = normalize(V + L);
@@ -219,6 +220,7 @@ namespace Skin
 		lobeWeights.diffuse *= diffuseAO;
 		lobeWeights.specular *= specularAO;
 	}
+#	endif
 
 	float FBM(float2 uv, float base_scale, int octaves, float lacunarity, float persistence, float z_offset_multiplier)
 	{
@@ -261,7 +263,7 @@ namespace Skin
 		if (strength > 0.8f) {
 			sweat_intensity = sweat_intensity * saturate(0.99f - (strength - 0.8f) * 5.0f) + (strength - 0.8f) * 5.0f;
 		}
-		return pow(sweat_intensity, 0.1f);
+		return Math::SafePow(sweat_intensity, 0.1f);
 	}
 #endif
 

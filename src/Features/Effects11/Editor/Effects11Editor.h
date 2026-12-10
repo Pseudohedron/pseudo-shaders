@@ -20,34 +20,23 @@ namespace UITree
 	struct ViewOptions;
 }
 
-/**
- * @brief Standalone ENB-style editor for Effects 11 presets.
- *
- * Draws two panels at the screen edges so the scene stays visible while tuning:
- * "Effects 11" for enbseries.ini and weather file settings, and "Shader Parameters"
- * for the preset's .fx files. It is opened from the Effects 11 feature page or the
- * editor hotkey. The Community Shaders menu and the editor are never shown together.
- */
+/** @brief Standalone ENB-style editor for Effects 11 presets. */
 class Effects11Editor
 {
 public:
+	/** @brief Returns the shared preset editor. */
 	static Effects11Editor& GetSingleton();
 
-	/**
-	 * @brief Opens the editor and closes the Community Shaders menu.
-	 * @param a_returnToMenu Reopen the Community Shaders menu when the editor closes.
-	 */
+	/** @brief Opens the editor and closes the Open Shaders menu. */
 	void Open(bool a_returnToMenu);
 
-	/**
-	 * @brief Closes the editor.
-	 * @param a_restoreMenu Reopen the Community Shaders menu if the editor was opened from it.
-	 */
+	/** @brief Closes the editor. */
 	void Close(bool a_restoreMenu = true);
 
 	/** @brief Hotkey entry point: opens the editor (returning to the menu if it was open), or closes it. */
 	void Toggle();
 
+	/** @brief Reports whether the preset editor is visible. */
 	bool IsOpen() const { return open.load(std::memory_order_relaxed); }
 
 	/** @brief Draws the editor windows. Called once per frame by the overlay renderer while open. */
@@ -91,6 +80,7 @@ private:
 	std::vector<const Setting*> CollectRows(const std::string& a_category, const char* a_name) const;
 	void DrawCategory(const std::string& a_category, const char* a_name, const char* a_description, const std::vector<const Setting*>& a_rows);
 	void DrawCategoryWeatherToggle(const std::string& a_category);
+	void DrawParticleOwnershipToggle();
 	void DrawWeatherFileList();
 	void DrawSettingRow(const Setting& a_setting, bool a_categoryActive);
 	void DrawTimeOfDayRows(const Setting& a_setting, const char* a_label, bool a_editable, bool& a_labelHovered);
@@ -102,6 +92,7 @@ private:
 	int CountHiddenPeriodParameters() const;
 
 	// Actions
+	bool HasUnsavedChanges() const;
 	/** @brief Re-resolves the active preset's paths and which part of its layout is missing. */
 	void RefreshPresetPaths();
 	/** @brief Saves the preset and its overlays. @return False when nothing was loaded or an overlay write failed; unsaved changes stay marked. */

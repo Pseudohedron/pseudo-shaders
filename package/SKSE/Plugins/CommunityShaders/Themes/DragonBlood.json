@@ -2,7 +2,7 @@
     "DisplayName": "Dragon Blood",
     "Description": "Dark red theme inspired by dragon lore and ancient power",
     "Version": "1.1.0",
-    "Author": "Community Shaders Team",
+    "Author": "Open Shaders Team",
     "Theme": {
         "FontSize": 0.0,
         "FontName": "CrimsonPro/CrimsonPro-Light.ttf",
@@ -49,7 +49,7 @@
         "Palette": {
             "Background": [0.085, 0.045, 0.05, 0.78],
             "Text": [0.96, 0.92, 0.9, 1.0],
-            "WindowBorder": [0.66, 0.46, 0.45, 0.0],
+            "WindowBorder": [0.66, 0.46, 0.45, 0.28],
             "FrameBorder": [0.17, 0.095, 0.1, 0.95],
             "Separator": [0.66, 0.46, 0.45, 0.22],
             "ResizeGrip": [0.66, 0.46, 0.45, 0.45]
@@ -75,7 +75,7 @@
             "ThumbActive": 0.8
         },
         "Style": {
-            "WindowBorderSize": 0.0,
+            "WindowBorderSize": 1.0,
             "ChildBorderSize": 0.0,
             "FrameBorderSize": 0.0,
             "WindowPadding": [10.0, 10.0],

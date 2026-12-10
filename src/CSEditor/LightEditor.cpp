@@ -472,6 +472,12 @@ namespace
 	{
 		return ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x + ImGui::CalcTextSize(label, nullptr, true).x;
 	}
+
+	int FlagColumnCount(float checkboxWidth)
+	{
+		const float columnWidth = checkboxWidth + ImGui::GetStyle().CellPadding.x * 2.0f;
+		return std::clamp(static_cast<int>(ImGui::GetContentRegionAvail().x / columnWidth), 1, kFlagGridColumns);
+	}
 }
 
 void LightEditor::DrawSettings()
@@ -480,9 +486,12 @@ void LightEditor::DrawSettings()
 		{ { "total", std::to_string(totalLightCount) }, { "shadow", std::to_string(activeShadowLightCount) } },
 		"{total} lights \xC2\xB7 {shadow} casting shadows");
 	BrowserUI::PageHeader(Icons::TI(ICON_TI_BULB), T(TKEY("header"), "Light Editor"), subtitle.c_str());
-	ImGui::SameLine();
-	ImGui::Checkbox(T(TKEY("log_mode"), "Log Mode"), &extendedLogMode);
-	Util::HoverTip(T(TKEY("log_mode_tooltip"), "Extend slider ranges and use a logarithmic scale."));
+	const char* logModeLabel = T(TKEY("log_mode"), "Log Mode");
+	SameLineIfFits(CheckboxWidth(logModeLabel));
+	ImGui::Checkbox(logModeLabel, &extendedLogMode);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("log_mode_tooltip"), "Extend slider ranges and use a logarithmic scale."));
+	}
 
 	const bool isAttaching = (attachPhase != AttachPhase::Idle);
 	if (isAttaching) {
@@ -491,7 +500,7 @@ void LightEditor::DrawSettings()
 	}
 
 	if (selected.isSelected)
-		EditorWindow::GetSingleton()->undoHistory.Watch(MakeUndoTarget());
+		EditorWindow::GetSingleton()->undoHistory.Watch(MakeUndoTarget(), ImGui::GetFrameCount());
 
 	DrawToolbar();
 	ImGui::Spacing();
@@ -499,7 +508,7 @@ void LightEditor::DrawSettings()
 	const auto drawTop = [this](const ImVec2& topSize) {
 		// Bounds the split pane, which sizes itself to the space left.
 		if (ImGui::BeginChild("##LightTop", topSize, ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
-			BrowserUI::SplitPane({ "##LightSplit", kLightInspectorBesideMinWidth, kLightInspectorWidth, kDefaultStackedTableRatio, EditorWindow::GetSingleton()->resetLayout }, stackedTableRatio, [this](const ImVec2& size) { DrawLightTable(size); }, [this](const ImVec2& size) { DrawInspector(size); });
+			BrowserUI::SplitPane({ .id = "##LightSplit", .besideMinWidth = kLightInspectorBesideMinWidth, .detailWidth = kLightInspectorWidth, .defaultStackedRatio = kDefaultStackedTableRatio, .resetLayout = EditorWindow::GetSingleton()->resetLayout }, stackedTableRatio, [this](const ImVec2& size) { DrawLightTable(size); }, [this](const ImVec2& size) { DrawInspector(size); });
 		ImGui::EndChild();
 	};
 	BrowserUI::StackedSplit("##LightAdjustSplit", topPaneRatio, kDefaultTopPaneRatio, EditorWindow::GetSingleton()->resetLayout, drawTop, [this](const ImVec2& size) { DrawAdjustments(size); });
@@ -544,6 +553,25 @@ void LightEditor::DrawToolbar()
 	SameLineIfFits(ImGui::CalcTextSize(T(TKEY("select_mesh"), "Select Mesh")).x + ImGui::GetStyle().FramePadding.x * 2.0f);
 	DrawAddLightButton();
 
+	picker.Update();
+	if (auto hit = picker.TakeResult(); hit.valid) {
+		pickedMesh = hit;
+		lpConfigPaths = ScanLPConfigPaths();
+		GatherAttachedBulbs(PickedRefr());
+		ScanFilterListEntries(PickedRefr(), lpConfigPaths);
+		addSelectedConfig = -1;
+		addAttachMode = -1;
+		addSelectedLighFormId = 0;
+		addPopupMode = -1;
+		addLightSubMode = -1;
+		editBulbComboPendingOpen = false;
+		// Filter-flow selections are mesh-specific: reset them so a remembered "Cell" type or filter
+		// index from the previous pick can't persist for a mesh that can't offer it.
+		addFilterEntryType = 0;  // Reference, always available
+		addSelectedFilterEntry = -1;
+		addLightPopupOpen = true;
+	}
+
 	if (picker.IsPicking()) {
 		ImGui::TextColored(Util::Colors::GetInfo(), "%s", T(TKEY("pick_mesh_prompt"), "Click a mesh to attach a light... (right-click / ESC to cancel)"));
 	}
@@ -577,7 +605,7 @@ void LightEditor::DrawLightTable(const ImVec2& size)
 	const float rowHeight = BrowserUI::RowHeight();
 	const bool otherLights = filterOption == FilterOption::OtherLights;
 	constexpr ImGuiTableFlags kFlags = ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
-	                                   ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_Sortable | ImGuiTableFlags_SortTristate |
+	                                   ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_PadOuterX | ImGuiTableFlags_Sortable | ImGuiTableFlags_SortTristate |
 	                                   ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingFixedFit;
 
 	auto idText = [](const LightInfo& light) {
@@ -758,7 +786,7 @@ void LightEditor::DrawInspector(const ImVec2& size)
 	BrowserUI::EllipsizedText(selected.name.empty() ? T(TKEY("unnamed_light"), "(unnamed)") : selected.name.c_str(), 0.0f,
 		ImGui::GetStyleColorVec4(ImGuiCol_Text));
 	const char* kindLabel = selected.isRef ? T(TKEY("badge_ref"), "Ref") :
-	                                         (selected.isAttached ? T(TKEY("badge_attached"), "Attached") : T(TKEY("badge_other"), "Other"));
+	                                         (selected.isAttached ? T(TKEY("badge_attached"), "Attached") : T(TKEY("badge_misc"), "Other"));
 	Util::Badge(kindLabel, Util::Colors::GetSecondary());
 	if (lpInfo.isLPLight) {
 		ImGui::SameLine();
@@ -859,7 +887,7 @@ void LightEditor::DrawInspector(const ImVec2& size)
 					const char* msg = inList ? (isWhiteList ? T(TKEY("added_to_whitelist"), "Added to whitelist") : T(TKEY("added_to_blacklist"), "Added to blacklist")) : (isWhiteList ? T(TKEY("removed_from_whitelist"), "Removed from whitelist") : T(TKEY("removed_from_blacklist"), "Removed from blacklist"));
 					EditorWindow::GetSingleton()->ShowNotification(msg, Util::Colors::GetInfo());
 				} else {
-					EditorWindow::GetSingleton()->ShowNotification(T(TKEY("filter_update_failed"), "Filter update failed \xe2\x80\x94 see log"), Util::Colors::GetError());
+					EditorWindow::GetSingleton()->ShowNotification(T(TKEY("filter_update_failed"), "Filter update failed - see log"), Util::Colors::GetError());
 				}
 			}
 		};
@@ -876,7 +904,7 @@ void LightEditor::DrawInspector(const ImVec2& size)
 			}
 			NotifyResult(ok,
 				T(TKEY("saved_as_separate_entry"), "Saved as separate entry"),
-				T(TKEY("save_failed"), "Save failed \xe2\x80\x94 see log"));
+				T(TKEY("save_failed"), "Save failed - see log"));
 		}
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::Text(T(TKEY("save_as_separate_entry_tooltip"), "Fork this bulb into a new whitelist entry for %s with the current edits, and blacklist it from the shared entry so the edits apply only to this reference.\nReload LP to apply."),
@@ -903,7 +931,10 @@ void LightEditor::DrawFlags()
 			"InverseSquare", "Flicker", "Linear", "Shadow",
 			"RandomAnimStart", "SyncAddonNodes", "UpdateOnCellTransition", "UpdateOnWaiting"
 		};
-		if (ImGui::BeginTable("##LPFlags", kFlagGridColumns, ImGuiTableFlags_SizingStretchSame)) {
+		float checkboxWidth = 0.0f;
+		for (const char* label : kLPFlagNames)
+			checkboxWidth = std::max(checkboxWidth, CheckboxWidth(label));
+		if (ImGui::BeginTable("##LPFlags", FlagColumnCount(checkboxWidth), ImGuiTableFlags_SizingStretchSame)) {
 			for (const char* flagName : kLPFlagNames) {
 				ImGui::TableNextColumn();
 				const bool isInvSqEntry = (std::string_view(flagName) == "InverseSquare");
@@ -931,39 +962,40 @@ void LightEditor::DrawFlags()
 
 	Section(T(TKEY("light_flags"), "Light Flags"));
 	ImGui::BeginDisabled(lpInfo.isLPLight);
-	if (ImGui::BeginTable("##LightFlags", kFlagGridColumns, ImGuiTableFlags_SizingStretchSame)) {
-		if (!lpInfo.isLPLight) {
-			// Inverse Square is disabled for spotlights since they have their own falloff model.
+	struct FlagCheckbox
+	{
+		const char* label;
+		uint32_t* value;
+		uint32_t mask;
+		bool visible = true;
+		bool disabled = false;
+	};
+	// Inverse Square is disabled for spotlights since they have their own falloff model.
+	// Dynamic and Negative are always shown; Flicker/OmniShadow/PortalStrict are hidden for LP lights.
+	const FlagCheckbox checkboxes[] = {
+		{ T(TKEY("inverse_square"), "Inverse Square"), runtimeFlags, static_cast<uint32_t>(LightLimitFix::LightFlags::InverseSquare), !lpInfo.isLPLight, selected.isSpotlight },
+		{ T(TKEY("linear"), "Linear"), runtimeFlags, static_cast<uint32_t>(LightLimitFix::LightFlags::Linear), !lpInfo.isLPLight },
+		{ T(TKEY("tes_flag_dynamic"), "Dynamic"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kDynamic) },
+		{ T(TKEY("tes_flag_negative"), "Negative"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kNegative) },
+		{ T(TKEY("tes_flag_flicker"), "Flicker"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kFlicker), !lpInfo.isLPLight },
+		{ T(TKEY("tes_flag_flicker_slow"), "Flicker Slow"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kFlickerSlow) },
+		{ T(TKEY("tes_flag_pulse"), "Pulse"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kPulse) },
+		{ T(TKEY("tes_flag_pulse_slow"), "Pulse Slow"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kPulseSlow) },
+		{ T(TKEY("tes_flag_hemi_shadow"), "Hemi Shadow"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kHemiShadow) },
+		{ T(TKEY("tes_flag_omni_shadow"), "Omni Shadow"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kOmniShadow), !lpInfo.isLPLight },
+		{ T(TKEY("tes_flag_portal_strict"), "Portal Strict"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kPortalStrict), !lpInfo.isLPLight },
+	};
+	float checkboxWidth = 0.0f;
+	for (const auto& checkbox : checkboxes)
+		if (checkbox.visible)
+			checkboxWidth = std::max(checkboxWidth, CheckboxWidth(checkbox.label));
+	if (ImGui::BeginTable("##LightFlags", FlagColumnCount(checkboxWidth), ImGuiTableFlags_SizingStretchSame)) {
+		for (const auto& checkbox : checkboxes) {
+			if (!checkbox.visible)
+				continue;
 			ImGui::TableNextColumn();
-			ImGui::BeginDisabled(selected.isSpotlight);
-			ImGui::CheckboxFlags(T(TKEY("inverse_square"), "Inverse Square"), runtimeFlags, static_cast<uint32_t>(LightLimitFix::LightFlags::InverseSquare));
-			ImGui::EndDisabled();
-			ImGui::TableNextColumn();
-			ImGui::CheckboxFlags(T(TKEY("linear"), "Linear"), runtimeFlags, static_cast<uint32_t>(LightLimitFix::LightFlags::Linear));
-		}
-
-		// Dynamic and Negative are always shown; Flicker/OmniShadow/PortalStrict are hidden for LP lights.
-		ImGui::TableNextColumn();
-		ImGui::CheckboxFlags(T(TKEY("tes_flag_dynamic"), "Dynamic"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kDynamic));
-		ImGui::TableNextColumn();
-		ImGui::CheckboxFlags(T(TKEY("tes_flag_negative"), "Negative"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kNegative));
-		if (!lpInfo.isLPLight) {
-			ImGui::TableNextColumn();
-			ImGui::CheckboxFlags(T(TKEY("tes_flag_flicker"), "Flicker"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kFlicker));
-		}
-		ImGui::TableNextColumn();
-		ImGui::CheckboxFlags(T(TKEY("tes_flag_flicker_slow"), "Flicker Slow"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kFlickerSlow));
-		ImGui::TableNextColumn();
-		ImGui::CheckboxFlags(T(TKEY("tes_flag_pulse"), "Pulse"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kPulse));
-		ImGui::TableNextColumn();
-		ImGui::CheckboxFlags(T(TKEY("tes_flag_pulse_slow"), "Pulse Slow"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kPulseSlow));
-		ImGui::TableNextColumn();
-		ImGui::CheckboxFlags(T(TKEY("tes_flag_hemi_shadow"), "Hemi Shadow"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kHemiShadow));
-		if (!lpInfo.isLPLight) {
-			ImGui::TableNextColumn();
-			ImGui::CheckboxFlags(T(TKEY("tes_flag_omni_shadow"), "Omni Shadow"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kOmniShadow));
-			ImGui::TableNextColumn();
-			ImGui::CheckboxFlags(T(TKEY("tes_flag_portal_strict"), "Portal Strict"), flags, static_cast<uint32_t>(RE::TES_LIGHT_FLAGS::kPortalStrict));
+			const auto disabled = Util::DisableGuard(checkbox.disabled);
+			ImGui::CheckboxFlags(checkbox.label, checkbox.value, checkbox.mask);
 		}
 		ImGui::EndTable();
 	}
@@ -1099,10 +1131,19 @@ void LightEditor::LoadPopupPrefs()
 
 void LightEditor::DrawAddLightButton()
 {
-	if (Util::Button(T(TKEY("select_mesh"), "Select Mesh"))) {
-		picker.BeginPick();
+	// Mesh picking ray-casts through the desktop camera at the ImGui cursor; there is no VR equivalent.
+	const bool isVR = globals::game::isVR;
+	{
+		const auto vrGuard = Util::DisableGuard(isVR);
+		if (Util::Button(T(TKEY("select_mesh"), "Select Mesh"))) {
+			picker.BeginPick();
+		}
 	}
-	Util::HoverTip(T(TKEY("select_mesh_tooltip"), "Click a mesh in the world to attach a new bulb, edit an existing bulb, or whitelist/blacklist this reference."));
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", isVR ?
+							  T(TKEY("select_mesh_vr_unsupported"), "Mesh picking is not supported in VR.") :
+							  T(TKEY("select_mesh_tooltip"), "Click a mesh in the world to attach a new bulb, edit an existing bulb, or whitelist/blacklist this reference."));
+	}
 
 	if (picker.IsPicking()) {
 		int pm = static_cast<int>(picker.pickMode);
@@ -1216,13 +1257,27 @@ bool LightEditor::HasUnwrittenChanges() const
 	return selected.isSelected && !(GetEdits() == GetOriginalEdits());
 }
 
+void LightEditor::InvalidateUndoHistory()
+{
+	++selectionGeneration;
+	EditorWindow::GetSingleton()->undoHistory.Forget("light:");
+}
+
+std::string LightEditor::DescribeChanges() const
+{
+	return GetLightName(selected);
+}
+
 UndoHistory::Target LightEditor::MakeUndoTarget()
 {
-	// Valid only once the per-frame update has taken this light on (previous == selected), and only
-	// while it stays selected.
 	const LightInfo light = selected;
-	const auto isCurrent = [this, light] { return selected.isSelected && selected == light && previous == light; };
-	UndoHistory::Target target{ .key = std::format("light:{:X}:{}", light.id, light.index), .label = selected.name };
+	const auto generation = selectionGeneration;
+	const auto* pointer = activeNiLight.get();
+	const auto isCurrent = [this, light, generation, pointer] {
+		return pointer && selectionGeneration == generation && selected.isSelected && selected == light &&
+		       previous == light && activeNiLight.get() == pointer && attachPhase == AttachPhase::Idle;
+	};
+	UndoHistory::Target target{ .key = std::format("light:{:X}:{}:{}", light.id, light.index, generation), .label = DescribeChanges() };
 	target.capture = [this, isCurrent]() -> UndoHistory::SnapshotPtr {
 		return isCurrent() ? UndoHistory::Capture(GetEdits()) : nullptr;
 	};
@@ -1252,13 +1307,13 @@ void LightEditor::RequestSelect(const LightInfo& light)
 
 bool LightEditor::WriteChanges()
 {
-	const bool ok = SaveToLightPlacer(saveColorToLP);
+	const bool ok = CanWriteChanges() && SaveToLightPlacer(saveColorToLP);
 	if (ok) {
 		ReloadLPAndReselect();
 		lpMatchFound = true;
 	}
 	const std::string okMsg = I18n::GetSingleton()->Format(TKEY("saved_to_config"), { { "path", lpInfo.configPath } }, "Saved to {path}");
-	NotifyResult(ok, okMsg.c_str(), T(TKEY("save_failed"), "Save failed \xe2\x80\x94 see log"));
+	NotifyResult(ok, okMsg.c_str(), T(TKEY("save_failed"), "Save failed - see log"));
 	return ok;
 }
 
@@ -1270,6 +1325,7 @@ void LightEditor::NotifyResult(bool ok, const char* okMsg, const char* failMsg)
 
 void LightEditor::ReloadLPAndReselect()
 {
+	InvalidateUndoHistory();
 	QueueReselectCurrentLP();
 	ScheduleConsoleCommand("reloadlp");
 	previous = {};
@@ -1288,7 +1344,7 @@ int LightEditor::DrawAttachedBulbCombo(const char* searchId, bool openNow)
 			if (!MatchesComboFilter(filter, label))
 				continue;
 			const bool isSel = (i == addSelectedBulb);
-			if (Util::Selectable(label.c_str(), isSel)) {
+			if (Util::RoundedSelectable(label.c_str(), isSel)) {
 				addSelectedBulb = i;
 				clicked = i;
 			}
@@ -1312,7 +1368,7 @@ void LightEditor::DrawLightRecordCombo(const char* searchId)
 			if (!MatchesComboFilter(filter, edid))
 				continue;
 			const bool isSel = ligh->GetFormID() == addSelectedLighFormId;
-			if (Util::Selectable(edid.c_str(), isSel))
+			if (Util::RoundedSelectable(edid.c_str(), isSel))
 				addSelectedLighFormId = ligh->GetFormID();
 			if (isSel)
 				ImGui::SetItemDefaultFocus();
@@ -1360,7 +1416,7 @@ void LightEditor::DrawAddLightPopup()
 
 		auto notifyAddFailed = [] {
 			EditorWindow::GetSingleton()->ShowNotification(
-				T(TKEY("add_light_failed"), "Failed to add light \xE2\x80\x94 see log"),
+				T(TKEY("add_light_failed"), "Failed to add light - see log"),
 				Util::Colors::GetError());
 		};
 
@@ -1448,7 +1504,7 @@ void LightEditor::DrawAddLightPopup()
 						if (!MatchesComboFilter(cfgFilter, lpConfigPaths[i]))
 							continue;
 						const bool isSel = (i == addSelectedConfig);
-						if (Util::Selectable(lpConfigPaths[i].c_str(), isSel))
+						if (Util::RoundedSelectable(lpConfigPaths[i].c_str(), isSel))
 							addSelectedConfig = i;
 						if (isSel)
 							ImGui::SetItemDefaultFocus();
@@ -1628,7 +1684,7 @@ void LightEditor::DrawAddLightPopup()
 					ScheduleConsoleCommand("reloadlp");
 				NotifyResult(ok,
 					isWhite ? T(TKEY("added_to_whitelist"), "Added to whitelist") : T(TKEY("added_to_blacklist"), "Added to blacklist"),
-					T(TKEY("filter_update_failed"), "Filter update failed \xe2\x80\x94 see log"));
+					T(TKEY("filter_update_failed"), "Filter update failed - see log"));
 				SavePopupPrefs();
 				ImGui::CloseCurrentPopup();
 			}
@@ -1647,7 +1703,7 @@ void LightEditor::DrawAddLightPopup()
 					if (!MatchesComboFilter(filterSv, lbl))
 						continue;
 					const bool isSel = (i == addSelectedFilterEntry);
-					if (Util::Selectable(lbl.c_str(), isSel))
+					if (Util::RoundedSelectable(lbl.c_str(), isSel))
 						addSelectedFilterEntry = i;
 					if (isSel)
 						ImGui::SetItemDefaultFocus();
@@ -1669,7 +1725,7 @@ void LightEditor::DrawAddLightPopup()
 					ScheduleConsoleCommand("reloadlp");
 				NotifyResult(ok,
 					T(TKEY("removed_from_list"), "Removed from list"),
-					T(TKEY("filter_update_failed"), "Filter update failed \xe2\x80\x94 see log"));
+					T(TKEY("filter_update_failed"), "Filter update failed - see log"));
 				SavePopupPrefs();
 				ImGui::CloseCurrentPopup();
 			}
@@ -1918,25 +1974,6 @@ void LightEditor::GatherLights()
 		savedSelection = {};
 	}
 
-	picker.Update();
-	if (auto hit = picker.TakeResult(); hit.valid) {
-		pickedMesh = hit;
-		lpConfigPaths = ScanLPConfigPaths();
-		GatherAttachedBulbs(PickedRefr());
-		ScanFilterListEntries(PickedRefr(), lpConfigPaths);
-		addSelectedConfig = -1;
-		addAttachMode = -1;
-		addSelectedLighFormId = 0;
-		addPopupMode = -1;
-		addLightSubMode = -1;
-		editBulbComboPendingOpen = false;
-		// Filter-flow selections are mesh-specific: reset them so a remembered "Cell" type or filter
-		// index from the previous pick can't persist for a mesh that can't offer it.
-		addFilterEntryType = 0;  // Reference, always available
-		addSelectedFilterEntry = -1;
-		addLightPopupOpen = true;
-	}
-
 	// Skip a few frames after disruptive operations (reloadlp, Disable/Enable, position change)
 	// so the game has time to rebuild the light list before we resample it.
 	if (waitFrames > 0) {
@@ -2183,6 +2220,8 @@ void LightEditor::ScanFilterListEntries(RE::TESObjectREFR* refr, const std::vect
 
 void LightEditor::ResetOverrides()
 {
+	if (selected.isSelected || activeNiLight)
+		InvalidateUndoHistory();
 	if (selected.isSelected)
 		savedSelection = selected;
 	RestoreOriginal();
@@ -2198,18 +2237,23 @@ void LightEditor::ResetOverrides()
 
 void LightEditor::ApplyShadowDepthBias()
 {
-	if (auto* shadowLight = AsShadowLight(activeBsLight.get()))
-		shadowLight->GetRuntimeData().shadowBiasScale = shadowDepthBias;
+	if (auto* shadowLight = AsShadowLight(activeBsLight.get())) {
+		GET_INSTANCE_MEMBER(shadowBiasScale, shadowLight);
+		shadowBiasScale = shadowDepthBias;
+	}
 }
 
 void LightEditor::UpdateSelectedLight(RE::TESObjectREFR* refr, RE::TESObjectLIGH* ligh, RE::NiLight* niLight, RE::BSLight* bsLight)
 {
 	const auto runtimeData = LLFCommon::RuntimeLightDataExt::Get(niLight);
 	auto tesFlags = ligh ? &ligh->data.flags : nullptr;
+	if (previous == selected && activeNiLight && activeNiLight.get() != niLight)
+		InvalidateUndoHistory();
 
 	// Per-selection initialization: snapshots the light's original state, populates lpInfo,
 	// and runs a dry-run save to determine whether a matching LP JSON entry exists.
 	if (previous != selected) {
+		InvalidateUndoHistory();
 		RestoreOriginal();
 		// The last light's undo steps belong to edits RestoreOriginal just took back.
 		EditorWindow::GetSingleton()->undoHistory.Forget("light:");
@@ -2225,7 +2269,11 @@ void LightEditor::UpdateSelectedLight(RE::TESObjectREFR* refr, RE::TESObjectLIGH
 		current = original;
 
 		auto* originalShadowLight = AsShadowLight(bsLight);
-		originalShadowDepthBias = originalShadowLight ? originalShadowLight->GetRuntimeData().shadowBiasScale : 0.0f;
+		originalShadowDepthBias = 0.0f;
+		if (originalShadowLight) {
+			GET_INSTANCE_MEMBER(shadowBiasScale, originalShadowLight);
+			originalShadowDepthBias = shadowBiasScale;
+		}
 		shadowDepthBias = originalShadowDepthBias;
 		cachedFadeBeforeToggle = 0.0f;
 
@@ -2401,8 +2449,10 @@ void LightEditor::RestoreOriginal()
 		RequestRefRefresh(activeRefr);
 	}
 
-	if (auto* shadowLight = AsShadowLight(activeBsLight.get()))
-		shadowLight->GetRuntimeData().shadowBiasScale = originalShadowDepthBias;
+	if (auto* shadowLight = AsShadowLight(activeBsLight.get())) {
+		GET_INSTANCE_MEMBER(shadowBiasScale, shadowLight);
+		shadowBiasScale = originalShadowDepthBias;
+	}
 
 	activeNiLight.reset();
 	activeBsLight.reset();
@@ -2851,7 +2901,7 @@ void LightEditor::DrawDeleteConfirmation()
 			}
 			NotifyResult(ok,
 				T(TKEY("deleted_entry"), "Deleted entry"),
-				T(TKEY("delete_failed"), "Delete failed \xe2\x80\x94 see log"));
+				T(TKEY("delete_failed"), "Delete failed - see log"));
 			ImGui::CloseCurrentPopup();
 		}
 		ImGui::SameLine();

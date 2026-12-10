@@ -136,7 +136,7 @@ namespace NvPerf
 
 	std::filesystem::path CsvPath()
 	{
-		return Host::LogDirectory() / "CommunityShaders-NvPerf.csv";
+		return Host::CsvPath();
 	}
 
 #ifdef NVPERF_ENABLED

@@ -21,6 +21,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
+#include "Common/ReverseZ.hlsli"
+
 // Hi-Z uses six output mips on D3D11. Extended reductions require more UAVs and a completion counter.
 #ifndef SPD_MAX_MIPS
 #	define SPD_MAX_MIPS 6
@@ -114,7 +116,7 @@ void SpdStore(int2 pix, float value, uint index)
 
 float SpdReduce4(float a, float b, float c, float d)
 {
-	return max(max(a, b), max(c, d));
+	return FrameBuffer::FarthestDepth(float4(a, b, c, d));
 }
 
 void SpdStoreIntermediate(uint x, uint y, float value)

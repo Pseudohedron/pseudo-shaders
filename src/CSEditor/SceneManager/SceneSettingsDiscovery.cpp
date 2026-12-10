@@ -2,9 +2,6 @@
 
 #include "BaselineManager.h"
 #include "CSEditor/FormEditSources.h"
-#include "Features/CSEditor.h"
-#include "Features/Effects11.h"
-#include "Features/Effects11/PresetManager.h"
 #include "PresetExportTransaction.h"
 #include "Presets/UnifiedPresetCatalog.h"
 #include "SceneSettingsInternal.h"
@@ -29,16 +26,17 @@ using namespace SceneSettingsLocationTargets;
 
 void SceneSettingsManager::DiscoverOverwrites(SceneType type)
 {
-	const auto packRoot = GetActiveScenePackRoot();
-	if (!IsEntryListSceneType(type) || packRoot.empty())
+	if (!IsEntryListSceneType(type))
 		return;
 	const auto previousEntryCount = GetEntries(type).size();
-	const auto basePath = GetOverwritesPath(type, packRoot);
-	if (type == SceneType::TimeOfDay) {
-		for (auto period : kPeriods)
-			DiscoverOverwritesInDir(type, GetOverwriteDir(basePath, period), period);
-	} else {
-		DiscoverOverwritesInDir(type, basePath);
+	for (const auto& packRoot : GetSceneOverwriteRoots()) {
+		const auto basePath = GetOverwritesPath(type, packRoot);
+		if (type == SceneType::TimeOfDay) {
+			for (auto period : kPeriods)
+				DiscoverOverwritesInDir(type, GetOverwriteDir(basePath, period), period);
+		} else {
+			DiscoverOverwritesInDir(type, basePath);
+		}
 	}
 
 	if (GetEntries(type).size() != previousEntryCount)
@@ -117,15 +115,13 @@ std::vector<std::filesystem::path> SceneSettingsManager::FindPresetFiles(const s
 	std::vector<std::filesystem::path> found;
 	if (packId.empty())
 		return found;
-	const auto prefix = packId + "_";
 
 	const auto sweepDir = [&](const std::filesystem::path& directory) {
 		std::error_code ec;
 		if (!std::filesystem::exists(directory, ec))
 			return;
 		for (const auto& path : GetSortedJsonFiles(directory, "preset files"))
-			if (Util::PathHelpers::ToUtf8(path.filename()).starts_with(prefix))
-				found.push_back(path);
+			found.push_back(path);
 	};
 	const auto childDirectories = [](const std::filesystem::path& root, std::string_view context) {
 		std::error_code ec;
@@ -150,18 +146,23 @@ std::vector<std::filesystem::path> SceneSettingsManager::FindPresetFiles(const s
 
 bool SceneSettingsManager::ExportPreset(const PresetExportInfo& info)
 try {
+	if (info.type != PresetType::Baseline && HasPendingContextEdit()) {
+		logger::warn("[SceneSettings] Save or discard the retained scene draft before exporting");
+		return false;
+	}
 	if (!IsValidPresetVersion(info.version)) {
 		logger::error("[SceneSettings] Preset '{}' not exported: version '{}' is not MAJOR.MINOR.PATCH", info.name, info.version);
 		return false;
 	}
 
 	const bool exportEffects11 = info.type == PresetType::E11;
+	auto* payloadProvider = UnifiedPresetCatalog::GetPayloadProvider(info.type);
 	const bool hasScenePayload = HasAnyUserEntries() || !GetOverwriteModNames().empty();
 	// CS exports always bake scene files; E11 exports bake them when any scene layer exists. A Baseline
 	// export carries base settings only, so it leaves the pack's scene files alone.
 	bool exportScene = info.type == PresetType::CS || (info.type == PresetType::E11 && hasScenePayload);
 
-	if (exportEffects11 && (!globals::features::effects11.loaded || !PresetManager::GetSingleton().CanExportActivePreset())) {
+	if (exportEffects11 && (!payloadProvider || !payloadProvider->CanExport())) {
 		logger::error("[SceneSettings] Preset '{}' not exported: Effects 11 has no valid active ENB layout to copy", info.name);
 		return false;
 	}
@@ -179,6 +180,15 @@ try {
 		}
 	}
 
+	if (info.selectedSceneSettings) {
+		std::set<std::string> available;
+		for (const auto& setting : GetSceneExportSettings(info.sceneSource)) available.insert(setting.key);
+		if (!std::ranges::includes(available, *info.selectedSceneSettings)) {
+			logger::warn("[Presets] Scene export selection changed; select the settings again");
+			return false;
+		}
+	}
+
 	const auto safeModName = Util::FileHelpers::SanitizeFileName(info.name);
 	if (safeModName.empty() || IsReservedPresetName(safeModName))
 		return false;
@@ -188,6 +198,8 @@ try {
 		return false;
 	}
 
+	if (!UnifiedPresetCatalog::GetSingleton().PreparePackExport(safeModName))
+		return false;
 	const auto targetRoot = Util::PathHelpers::GetUnifiedPackPath(safeModName);
 	PresetExportTransaction transaction(targetRoot);
 	if (!transaction.Prepare())
@@ -233,8 +245,12 @@ try {
 	const bool exportForms = info.type != PresetType::Baseline;
 	std::vector<FormEditSources::FormEdit> formEdits;
 	bool formSourcesRead = true;
-	if (exportForms)
-		wroteAll = formSourcesRead = FormEditSources::ReadEffectiveFormEdits(formEdits);
+	if (exportForms) {
+		if (info.recordFiles)
+			formEdits = *info.recordFiles;
+		else
+			wroteAll = formSourcesRead = FormEditSources::ReadEffectiveFormEdits(formEdits);
+	}
 
 	const auto removeStaleFiles = [&](const std::vector<std::filesystem::path>& paths) {
 		for (const auto& path : paths) {
@@ -313,7 +329,9 @@ try {
 									 const std::filesystem::path& allowedRoot, const std::filesystem::path& baseDir,
 									 std::string_view sceneLabel, const json& extraMetadata = json::object()) {
 			const auto directory = GetOverwriteDir(baseDir, context.period);
-			for (const auto& [identity, entry] : BuildEffectiveContextEntries(sourceEntries, context, true)) {
+			for (const auto& [identity, entry] : BuildEffectiveContextEntries(sourceEntries, context, true, info.sceneSource)) {
+				if (info.selectedSceneSettings && !info.selectedSceneSettings->contains(GetSceneExportKey(context, *entry)))
+					continue;
 				auto& file = files[{ directory, identity.featureShortName }];
 				file.allowedRoot = allowedRoot;
 				file.typeDescription = GetOverwriteTypeDescription(sceneLabel, context.period);
@@ -335,7 +353,7 @@ try {
 		const auto bakeSceneSets = [&](SceneContextId context, const PeriodicSceneConfig& config,
 									   const std::filesystem::path& allowedRoot, const std::filesystem::path& sceneDir,
 									   std::string_view sceneLabel, json metadata = json::object()) {
-			metadata[kTimeOfDayEnabledKey] = config.timeOfDayEnabled;
+			metadata[kTimeOfDayEnabledKey] = GetSceneExportTimeOfDayEnabled(context, info.sceneSource);
 			bakeContext(context, config.entries, allowedRoot, sceneDir, sceneLabel, metadata);
 			for (auto period : kPeriods) {
 				context.period = period;
@@ -400,18 +418,12 @@ try {
 	}
 
 	if (exportEffects11) {
-		const auto effects11Root = packRoot / UnifiedPresetCatalog::kEffects11PackSubdir;
-		if (Util::IsPathWithinDirectory(targetRoot, PresetManager::GetSingleton().GetActivePresetRoot()))
+		if (Util::IsPathWithinDirectory(targetRoot, payloadProvider->GetActiveRoot()))
 			transaction.TrackExternalWrites();
-		if (!PresetManager::GetSingleton().ExportActivePresetTo(effects11Root, true)) {
+		if (!payloadProvider->ExportTo(packRoot, manifest, true)) {
 			logger::error("[SceneSettings] Preset '{}' failed to export Effects 11 files into '{}'",
-				safeModName, Util::PathHelpers::ToUtf8(effects11Root));
+				safeModName, Util::PathHelpers::ToUtf8(packRoot));
 			wroteAll = false;
-		} else {
-			if (!manifest.contains("backends") || !manifest["backends"].is_object())
-				manifest["backends"] = json::object();
-			manifest["backends"]["effects11"] = true;
-			manifest["effects11"] = json{ { "path", UnifiedPresetCatalog::kEffects11PackSubdir } };
 		}
 	}
 
@@ -425,7 +437,7 @@ try {
 		for (size_t index = 0; index < kTransitionControlCount; ++index)
 			manifest[kTransitionControlSpecs[index].key] = transitionControls[index];
 	if (exportEffects11) {
-		if (auto sceneControl = E11Handoff::ToManifest(); sceneControl.empty())
+		if (auto sceneControl = payloadProvider->CaptureSceneControl(); sceneControl.empty())
 			manifest.erase(UnifiedPresetCatalog::kSceneControlKey);
 		else
 			manifest[UnifiedPresetCatalog::kSceneControlKey] = std::move(sceneControl);
@@ -503,7 +515,7 @@ try {
 				std::error_code removeEc;
 				std::filesystem::remove(FormEditSources::GetFilePath(Util::PathHelpers::GetCommunityShaderPath(), edit.key), removeEc);
 			}
-			CSEditor::ReloadFormEdits();
+			FormEditSources::ReloadActivePack();
 		}
 	} catch (const std::exception& e) {
 		logger::error("[SceneSettings] Preset '{}' was exported, but reloading it failed: {}", safeModName, e.what());
@@ -537,6 +549,17 @@ std::optional<SceneSettingsManager::PresetMetadata> SceneSettingsManager::ReadPr
 void SceneSettingsManager::DiscoverPresetMetadata()
 {
 	activePresetMetadata = ReadPresetMetadata(GetActiveScenePackRoot());
+	for (const auto& pack : UnifiedPresetCatalog::GetSingleton().GetPacks()) {
+		if (!UnifiedPresetCatalog::GetSingleton().IsScenePackEnabled(pack.id))
+			continue;
+		if (const auto metadata = ReadPresetMetadata(pack.rootPath)) {
+			if (!activePresetMetadata)
+				activePresetMetadata = metadata;
+			for (size_t index = 0; index < kTransitionControlCount; ++index)
+				if (metadata->transitionControls[index])
+					activePresetMetadata->transitionControls[index] = metadata->transitionControls[index];
+		}
+	}
 	if (activePresetMetadata)
 		logger::info("[SceneSettings] Active scene preset: '{}'", activePresetMetadata->name);
 	RefreshTransitionControls();
@@ -546,12 +569,14 @@ void SceneSettingsManager::DiscoverPresetMetadata()
 
 void SceneSettingsManager::DiscoverLocationOverwrites()
 {
-	const auto root = GetLocationOverwritesDir();
-	std::error_code ec;
-	if (!std::filesystem::exists(root, ec))
-		return;
-	for (const auto& directory : GetSortedDirectoryPaths(root, true, "location overwrite directories"))
-		DiscoverLocationOverwritesForTarget(directory);
+	for (const auto& packRoot : GetSceneOverwriteRoots()) {
+		const auto root = GetLocationOverwritesDir(packRoot);
+		std::error_code ec;
+		if (!std::filesystem::exists(root, ec))
+			continue;
+		for (const auto& directory : GetSortedDirectoryPaths(root, true, "location overwrite directories"))
+			DiscoverLocationOverwritesForTarget(directory);
+	}
 }
 
 void SceneSettingsManager::DiscoverLocationOverwritesForTarget(const std::filesystem::path& targetDir)
@@ -591,6 +616,8 @@ void SceneSettingsManager::DiscoverLocationOverwritesForTarget(const std::filesy
 	FeatureSettingsCache featureSettingsCache;
 	ForEachOverwriteSetDir(targetDir, [&](const std::filesystem::path& directory, TimeOfDayPeriod period) {
 		for (const auto& filePath : GetSortedJsonFiles(directory, "location overwrite files")) {
+			if (!IsPrimarySceneOverwriteFile(filePath))
+				continue;
 			try {
 				json data;
 				if (!ReadBoundedSceneJson(filePath, data)) {
@@ -666,22 +693,21 @@ void SceneSettingsManager::DiscoverWeatherOverwrites()
 	};
 
 	const auto previousEntryCount = countWeatherEntries();
-	auto baseDir = GetWeatherOverwritesDir();
-	std::error_code ec;
-	if (!std::filesystem::exists(baseDir, ec))
-		return;
-
-	logger::info("[SceneSettings] Discovering weather overwrites in: {}", Util::PathHelpers::ToUtf8(baseDir));
-
-	for (const auto& weatherDirectory : GetSortedDirectoryPaths(baseDir, true, "weather overwrite directories")) {
-		auto folderName = Util::PathHelpers::ToUtf8(weatherDirectory.filename());
-		RE::FormID weatherId = Util::SpidToFormId(folderName);
-		if (weatherId == 0) {
-			logger::warn("[SceneSettings] Weather overwrite folder '{}' could not be resolved - skipping", folderName);
+	for (const auto& packRoot : GetSceneOverwriteRoots()) {
+		const auto baseDir = GetWeatherOverwritesDir(packRoot);
+		std::error_code ec;
+		if (!std::filesystem::exists(baseDir, ec))
 			continue;
+		logger::info("[SceneSettings] Discovering weather overwrites in: {}", Util::PathHelpers::ToUtf8(baseDir));
+		for (const auto& weatherDirectory : GetSortedDirectoryPaths(baseDir, true, "weather overwrite directories")) {
+			auto folderName = Util::PathHelpers::ToUtf8(weatherDirectory.filename());
+			RE::FormID weatherId = Util::SpidToFormId(folderName);
+			if (weatherId == 0) {
+				logger::warn("[SceneSettings] Weather overwrite folder '{}' could not be resolved - skipping", folderName);
+				continue;
+			}
+			DiscoverWeatherOverwritesForSpid(weatherId, weatherDirectory);
 		}
-
-		DiscoverWeatherOverwritesForSpid(weatherId, weatherDirectory);
 	}
 
 	if (countWeatherEntries() != previousEntryCount)

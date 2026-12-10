@@ -1,4 +1,5 @@
 #include "Common/FrameBuffer.hlsli"
+#include "Common/ReverseZ.hlsli"
 
 #include "LightLimitFix/Common.hlsli"
 
@@ -10,14 +11,14 @@ cbuffer PerFrame : register(b0)
 	uint4 ClusterSize;
 }
 
-float3 GetPositionVS(float2 texcoord, float depth)
+float3 GetPositionVS(float2 texcoord, float depth, int eyeIndex = 0)
 {
 	float4 clipSpaceLocation;
 	clipSpaceLocation.xy = texcoord * 2.0f - 1.0f;  // convert from [0,1] to [-1,1]
 	clipSpaceLocation.y *= -1;
 	clipSpaceLocation.z = depth;
 	clipSpaceLocation.w = 1.0f;
-	float4 homogenousLocation = mul(FrameBuffer::CameraProjInverse, clipSpaceLocation);
+	float4 homogenousLocation = mul(FrameBuffer::CameraProjInverse[eyeIndex], clipSpaceLocation);
 	return homogenousLocation.xyz / homogenousLocation.w;
 }
 
@@ -46,17 +47,22 @@ float3 IntersectionZPlane(float3 B, float z_dist)
 		return;
 
 	uint sliceSize = ClusterSize.x * ClusterSize.y;
-	uint3 groupId = uint3(clusterIndex % ClusterSize.x, (clusterIndex % sliceSize) / ClusterSize.x, clusterIndex / sliceSize);
+	uint3 clusterCoord = uint3(clusterIndex % ClusterSize.x, (clusterIndex % sliceSize) / ClusterSize.x, clusterIndex / sliceSize);
 
 	float2 clusterSize = rcp(float2(ClusterSize.x, ClusterSize.y));
 
-	float2 texcoordMax = (groupId.xy + 1) * clusterSize;
-	float2 texcoordMin = groupId.xy * clusterSize;
-	float3 maxPointVS = GetPositionVS(texcoordMax, 1.0f);
-	float3 minPointVS = GetPositionVS(texcoordMin, 1.0f);
+	float2 texcoordMax = (clusterCoord.xy + 1) * clusterSize;
+	float2 texcoordMin = clusterCoord.xy * clusterSize;
+#if !defined(VR)
+	float3 maxPointVS = GetPositionVS(texcoordMax, FrameBuffer::FarPlaneDepth());
+	float3 minPointVS = GetPositionVS(texcoordMin, FrameBuffer::FarPlaneDepth());
+#else
+	float3 maxPointVS = max(GetPositionVS(texcoordMax, FrameBuffer::FarPlaneDepth(), 0), GetPositionVS(texcoordMax, FrameBuffer::FarPlaneDepth(), 1));
+	float3 minPointVS = min(GetPositionVS(texcoordMin, FrameBuffer::FarPlaneDepth(), 0), GetPositionVS(texcoordMin, FrameBuffer::FarPlaneDepth(), 1));
+#endif  // !VR
 
-	float clusterNear = LightsNear * pow(abs(LightsFar / LightsNear), groupId.z / float(ClusterSize.z));
-	float clusterFar = LightsNear * pow(abs(LightsFar / LightsNear), (groupId.z + 1) / float(ClusterSize.z));
+	float clusterNear = LightsNear * pow(abs(LightsFar / LightsNear), clusterCoord.z / float(ClusterSize.z));
+	float clusterFar = LightsNear * pow(abs(LightsFar / LightsNear), (clusterCoord.z + 1) / float(ClusterSize.z));
 
 	float3 minPointNear = IntersectionZPlane(minPointVS, clusterNear);
 	float3 minPointFar = IntersectionZPlane(minPointVS, clusterFar);

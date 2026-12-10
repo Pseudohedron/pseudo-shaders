@@ -18,6 +18,6 @@ namespace SceneActionIcons
 	inline constexpr Icons::GlyphRef kPause = Icons::TI(ICON_TI_PLAYER_PAUSE);
 	inline constexpr Icons::GlyphRef kResume = Icons::TI(ICON_TI_PLAYER_PLAY);
 	inline constexpr Icons::GlyphRef kCopy = Icons::TI(ICON_TI_COPY);
-	/// Same share glyph the feature list and settings windows use for their export buttons.
-	inline constexpr Icons::GlyphRef kExport = Icons::TI(ICON_TI_SHARE_2);
+	/// Shared preset export glyph for feature pages and editor windows.
+	inline constexpr Icons::GlyphRef kExport = Icons::TI(ICON_TI_PACKAGE_EXPORT);
 }

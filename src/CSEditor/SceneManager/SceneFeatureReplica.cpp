@@ -45,8 +45,28 @@ void SceneFeatureReplica::Draw(const std::string& featureShortName, const SceneS
 
 	// No SceneLayerGuard here: the replica must show the live, scene-applied values so an active
 	// override reads back as the value it applies.
-	const SceneWidgetInterceptor::Scope scope({ feature, contextId });
-	feature->DrawSettings();
+	if (!SceneWidgetInterceptor::InputMayEditSettings()) {
+		const SceneWidgetInterceptor::Scope scope({ feature, contextId });
+		feature->DrawSettings();
+		return;
+	}
+	SceneSettingsManager::ReplicaSettingsGuard transaction(*feature, contextId);
+	if (transaction.IsValid()) {
+		try {
+			{
+				const SceneWidgetInterceptor::Scope scope({ feature, contextId });
+				feature->DrawSettings();
+			}
+			if (transaction.Finish())
+				return;
+		} catch (const std::exception& error) {
+			logger::error("Could not draw scene replica settings for {}: {}", featureShortName, error.what());
+		} catch (...) {
+			logger::error("Could not draw scene replica settings for {}", featureShortName);
+		}
+	}
+	Util::Text::WrappedError("%s", T(TKEY("scene_replica_edit_failed"),
+									   "Scene settings could not be edited. The feature's original settings will be restored."));
 }
 
 #undef I18N_KEY_PREFIX

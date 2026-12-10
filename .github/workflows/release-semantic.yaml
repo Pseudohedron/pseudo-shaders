@@ -1,12 +1,14 @@
 name: "Release: Semantic Version"
 
-# Dispatch on: dev (RC) | main (stable) | hotfix/X.Y.x (any release line,
-# current or older — released directly and uniformly, no promotion).
+# Dispatch on: dev (RC) | main (stable, current line) | hotfix/X.Y.x
+# (any line, current or older — .releaserc.js scopes each hotfix branch
+# to its own release channel independently, uniformly).
 #
-# Promotion (ff_target on main): FF main to the exact current dev tip, run
-# semantic-release, then FF-reconcile dev to absorb the resulting release
-# commit. main only ever advances this way — hotfixes never touch main, so
-# main can't diverge from dev between promotions.
+# Promotion (ff_target on main): FF main to ff_target, run semantic-
+# release, then reconcile dev. Dev-source reconciles FF-only; hotfix-
+# staging source rebases dev onto the new main so the release tag
+# enters dev's ancestry — the only force-push this workflow performs.
+# `auto-rebase-prs.yaml` then rebases open PRs targeting dev.
 
 on:
     workflow_dispatch:
@@ -15,12 +17,23 @@ on:
                 description: "Promotion mode: dev SHA to fast-forward main to before releasing. Leave empty for a normal release on the dispatched branch."
                 required: false
                 default: ""
+            skip_feature_bumps:
+                description: "Skip the automatic feature .ini version bumps (feature_version_audit.py --apply-bumps). Tick to bypass the bump algorithm and hand-manage feature versions for this release."
+                type: boolean
+                required: false
+                default: false
+            single_phase:
+                description: "Skip two-phase promotion and run with the workflow definitions already on main. Use only to recover from a broken promotion plan."
+                type: boolean
+                required: false
+                default: false
+            base_sha:
+                description: "Set by the promotion re-dispatch: main's SHA before it was fast-forwarded. Leave empty."
+                required: false
+                default: ""
 
 permissions:
     contents: write
-    # actions:write lets this job dispatch release-build.yaml after cutting a
-    # release (the tag push can't trigger it — see the step below).
-    actions: write
 
 concurrency:
     # Serialize promotions so two concurrent dispatches on main can't race
@@ -29,40 +42,190 @@ concurrency:
     cancel-in-progress: false
 
 jobs:
-    release:
+    # Workflow/action files load from the dispatched ref, not ff_target: promote
+    # fast-forwards main first when they differ. Other jobs run only in mode 'release'.
+    plan:
+        name: Plan promotion
         runs-on: ubuntu-latest
+        permissions:
+            contents: read
+        outputs:
+            mode: ${{ steps.plan.outputs.mode }}
+            base_sha: ${{ steps.plan.outputs.base_sha }}
         steps:
-            - name: Generate app token
-              uses: actions/create-github-app-token@v3
-              id: app-token
+            - uses: actions/checkout@v6
               with:
-                  app-id: ${{ secrets.APP_ID }}
-                  private-key: ${{ secrets.APP_PRIVATE_KEY }}
-                  # Least privilege: this job only pushes commits/tags and reads/edits
-                  # releases via the app token (build dispatch uses github.token instead).
-                  permission-contents: write
+                  fetch-depth: 0
 
-            # TEMPORARY DEBUG: verify the generated App token can actually reach
-            # the repo before checkout. Remove once the auth issue is resolved.
-            - name: Verify app token
+            - name: Fetch promotion target
+              if: ${{ inputs.ff_target != '' }}
               env:
-                  TOKEN: ${{ steps.app-token.outputs.token }}
+                  FF_TARGET: ${{ inputs.ff_target }}
+              run: git fetch origin main "${FF_TARGET}"
+
+            - name: Decide mode
+              id: plan
+              env:
+                  FF_TARGET: ${{ inputs.ff_target }}
+                  SINGLE_PHASE: ${{ inputs.single_phase }}
+                  BASE_SHA: ${{ inputs.base_sha }}
+                  REF_NAME: ${{ github.ref_name }}
+                  HEAD_SHA: ${{ github.sha }}
+              run: |
+                  python tools/release_plan.py decide \
+                    --ref-name "${REF_NAME}" \
+                    --ff-target "${FF_TARGET}" \
+                    --single-phase "${SINGLE_PHASE}" \
+                    --base-sha "${BASE_SHA}" \
+                    --head-sha "${HEAD_SHA}"
+
+    promote:
+        name: Promote main and re-dispatch
+        needs: plan
+        if: needs.plan.outputs.mode == 'promote'
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+            actions: write
+        steps:
+            - uses: actions/checkout@v6
+              with:
+                  fetch-depth: 0
+                  persist-credentials: false
+                  token: ${{ secrets.RELEASE_PAT }}
+
+            - name: Validate ff_target
+              uses: ./.github/actions/validate-ff-target
+              with:
+                  ff-target: ${{ inputs.ff_target }}
+                  ref-name: ${{ github.ref_name }}
+
+            - name: Fast-forward main to ff_target
+              env:
+                  TOKEN: ${{ secrets.RELEASE_PAT }}
+                  FF_TARGET: ${{ inputs.ff_target }}
               run: |
                   set -euo pipefail
-                  if [ -z "${TOKEN}" ]; then
-                    echo "::error::App token is EMPTY — create-github-app-token produced no token (check APP_ID / APP_PRIVATE_KEY)."
+                  REMOTE="https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git"
+                  CURRENT_MAIN=$(git rev-parse origin/main)
+                  git push --force-with-lease="main:${CURRENT_MAIN}" "${REMOTE}" "${FF_TARGET}:refs/heads/main"
+
+            - name: Re-dispatch release on the promoted main
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  GH_REPO: ${{ github.repository }}
+                  FF_TARGET: ${{ inputs.ff_target }}
+                  BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+                  SKIP_FEATURE_BUMPS: ${{ inputs.skip_feature_bumps }}
+              run: |
+                  set -euo pipefail
+                  mapfile -t DISPATCH_ARGS < <(python tools/release_plan.py dispatch-args \
+                    --ff-target "${FF_TARGET}" --base-sha "${BASE_SHA}" --skip-feature-bumps "${SKIP_FEATURE_BUMPS}")
+                  if ! gh workflow run release-semantic.yaml --ref main "${DISPATCH_ARGS[@]}"; then
+                    RECOVERY="gh workflow run release-semantic.yaml --ref main ${DISPATCH_ARGS[*]}"
+                    {
+                      echo "## ⚠️ Promotion re-dispatch failed"
+                      echo "main is already at \`${FF_TARGET}\` but no release was cut. Run:"
+                      echo ""
+                      echo '```bash'
+                      echo "${RECOVERY}"
+                      echo '```'
+                    } >> "$GITHUB_STEP_SUMMARY"
+                    echo "::error::main was promoted but the release re-dispatch failed. Recover with: ${RECOVERY}"
                     exit 1
                   fi
-                  echo "Token length: ${#TOKEN}"
-                  echo "--- repo visibility & permissions ---"
-                  curl -sS -H "Authorization: Bearer ${TOKEN}" \
-                    "https://api.github.com/repos/${{ github.repository }}" \
-                    | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("full_name") or d); print("perms:", d.get("permissions"))'
-                  echo "--- repos this installation can reach ---"
-                  curl -sS -H "Authorization: Bearer ${TOKEN}" \
-                    "https://api.github.com/installation/repositories" \
-                    | python3 -c 'import sys,json; d=json.load(sys.stdin); print("total:", d.get("total_count")); print([r["full_name"] for r in d.get("repositories",[])])'
+                  {
+                    echo "## Promoted main, release re-dispatched"
+                    echo "If the queued run is superseded by another dispatch, recover with:"
+                    echo ""
+                    echo '```bash'
+                    echo "gh workflow run release-semantic.yaml --ref main ${DISPATCH_ARGS[*]}"
+                    echo '```'
+                  } >> "$GITHUB_STEP_SUMMARY"
 
+    # origin/main's tip is always a sound "last validated state" baseline: main only
+    # ever advances via this same validated-release-promotion path (base_sha in phase 2).
+    check-changes:
+        name: Check for shader/build changes since main
+        needs: plan
+        if: needs.plan.outputs.mode == 'release'
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+        outputs:
+            hlsl-should-build: ${{ steps.check.outputs.hlsl-should-build }}
+        steps:
+            - uses: actions/checkout@v6
+              with:
+                  fetch-depth: 0
+
+            - name: Resolve baseline and target SHAs
+              id: resolve
+              env:
+                  TARGET_REF: ${{ inputs.ff_target || github.sha }}
+                  BASE_REF: ${{ needs.plan.outputs.base_sha }}
+              run: |
+                  set -euo pipefail
+                  git fetch origin main "${TARGET_REF}"
+                  echo "main_sha=$(git rev-parse "${BASE_REF:-origin/main}")" >> "$GITHUB_OUTPUT"
+                  echo "target_sha=$(git rev-parse "${TARGET_REF}")" >> "$GITHUB_OUTPUT"
+
+            - name: Check for build/shader changes
+              id: check
+              uses: ./.github/actions/check-build-changes
+              with:
+                  base-sha: ${{ steps.resolve.outputs.main_sha }}
+                  head-sha: ${{ steps.resolve.outputs.target_sha }}
+
+    # Reuse the rolling dev build's release-parity compile when it built this exact SHA;
+    # otherwise validate-shaders compiles as before.
+    reuse-dev-shaders:
+        needs: check-changes
+        if: needs.check-changes.outputs.hlsl-should-build != 'false'
+        permissions:
+            contents: read
+            actions: read
+        uses: ./.github/workflows/_reuse-dev-shaders.yaml
+        with:
+            ref: ${{ inputs.ff_target || github.sha }}
+
+    # Gate the version cut on the release-parity shader validation the cache build
+    # enforces (/O3 + default-install profile), and produce the compiled binaries
+    # build-artifacts reuses below. Shader-only (no C++ build), so it adds
+    # zero PR-phase cost and runs once per release cut. Catches /O3-only warnings (e.g.
+    # X4000 uninitialized return) before semantic-release tags a version whose caches
+    # would then fail to build. Validates the about-to-be-released ref: ff_target in
+    # promotion mode, else the dispatched SHA.
+    # check-changes skip is binary, never partial: it either runs this full pass or none of it.
+    validate-shaders:
+        needs: [check-changes, reuse-dev-shaders]
+        if: needs.reuse-dev-shaders.outputs.run-id == ''
+        uses: ./.github/workflows/_shared-build.yaml
+        with:
+            ref: ${{ inputs.ff_target || github.sha }}
+            repository: ${{ github.repository }}
+            run-cpp: false
+            run-shader-validation: ${{ needs.check-changes.outputs.hlsl-should-build != 'false' }}
+            run-shader-tests: false
+            run-cpp-tests: false
+            release-parity-validation: true
+            # Info.ini (version-sensitive) is still finalized for real in
+            # build-artifacts below -- only the compile itself is reused.
+            upload-compiled-shaders: ${{ needs.check-changes.outputs.hlsl-should-build != 'false' }}
+            # Gate matches the shipped set only; the full-config pass is a PR concern.
+            run-full-config-validation: false
+
+    release:
+        needs: [plan, validate-shaders, check-changes, reuse-dev-shaders]
+        # An all-skipped validate-shaders (no shader/cmake/build-ci changes) reports
+        # "skipped", same as a failed check-changes blocking it -- check-changes must
+        # be checked directly here, not inferred from validate-shaders alone.
+        if: always() && !cancelled() && needs.plan.outputs.mode == 'release' && needs.check-changes.result == 'success' && needs.validate-shaders.result != 'failure' && needs.reuse-dev-shaders.result != 'failure'
+        runs-on: ubuntu-latest
+        outputs:
+            new-release-published: ${{ steps.semantic.outputs.new_release_published }}
+            new-release-tag: ${{ steps.semantic.outputs.new_release_git_tag }}
+        steps:
             - name: Checkout repository
               uses: actions/checkout@v6
               with:
@@ -70,117 +233,63 @@ jobs:
                   persist-credentials: false
                   # Token used for the working checkout. The actual pushes
                   # (FF main, semantic-release commit/tag, FF dev) all go
-                  # through the app token below so they can bypass branch
+                  # through RELEASE_PAT below so they can bypass branch
                   # protection and fire downstream workflows.
-                  token: ${{ steps.app-token.outputs.token }}
+                  token: ${{ secrets.RELEASE_PAT }}
 
             - name: Configure git identity
               run: |
                   git config user.name "github-actions[bot]"
                   git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-            - name: Require ff_target when dispatched on main
-              # main only ever releases via promotion. Skipping this guard
-              # would let every `if: inputs.ff_target != ''` gate below
-              # (including the dev reconcile) silently no-op, publishing a
-              # release on main without reconciling dev.
-              if: ${{ github.ref_name == 'main' && inputs.ff_target == '' }}
-              run: |
-                  echo "::error::main only releases via promotion — set ff_target to the current dev tip SHA. Dispatching on main with no ff_target is not supported."
-                  exit 1
-
             - name: Validate ff_target (promotion mode)
               id: validate
               if: ${{ inputs.ff_target != '' }}
-              env:
-                  FF_TARGET: ${{ inputs.ff_target }}
-              run: |
-                  set -euo pipefail
-                  if [[ '${{ github.ref_name }}' != 'main' ]]; then
-                    echo "::error::ff_target is only valid when this workflow is dispatched on 'main' (got '${{ github.ref_name }}')."
-                    exit 1
-                  fi
-                  # --tags: the collision guard below needs the hotfix lines'
-                  # tags, which are unreachable from main and dev.
-                  git fetch --tags origin main dev
-                  if ! git rev-parse --verify "${FF_TARGET}^{commit}" >/dev/null 2>&1; then
-                    echo "::error::ff_target SHA ${FF_TARGET} does not exist."
-                    exit 1
-                  fi
-                  # main only ever advances by fast-forwarding to dev's tip, so
-                  # ff_target must be the CURRENT dev tip exactly. A stale
-                  # (ancestor-but-not-tip) dev SHA would drop newer dev commits
-                  # when dev is FF-reconciled back to main after the release.
-                  FF_RESOLVED="$(git rev-parse "${FF_TARGET}^{commit}")"
-                  DEV_TIP="$(git rev-parse origin/dev^{commit})"
-                  if [[ "${FF_RESOLVED}" != "${DEV_TIP}" ]]; then
-                    echo "::error::ff_target ${FF_TARGET} is not the current dev tip ($(git rev-parse --short=9 origin/dev)). Promote the current dev tip (or cut a fresh RC first)."
-                    exit 1
-                  fi
-                  # Hotfix tags are unreachable from main, so a patch-level
-                  # promotion can recompute a version the current line already
-                  # published and then die at `git tag`, with main already
-                  # fast-forwarded. A minor/major moves to a line no hotfix can
-                  # occupy, so it is exempt.
-                  # `|| true`: no match on a repo with no stable tag yet.
-                  MAIN_MAX="$(git tag -l 'v*' --merged origin/main | grep -Ev -- '-(rc|pr|alpha|beta)' | sort -V | tail -1 || true)"
-                  if [[ -n "${MAIN_MAX}" ]]; then
-                    MAIN_LINE="$(sed -E 's/^v([0-9]+\.[0-9]+)\..*/\1/' <<<"${MAIN_MAX}")"
-                    LINE_MAX="$(git tag -l "v${MAIN_LINE}.*" | grep -Ev -- '-(rc|pr|alpha|beta)' | sort -V | tail -1 || true)"
-                    # Range from the last stable tag (what semantic-release analyzes), so a
-                    # retry after main was already fast-forwarded still sees the bumps.
-                    # Capture first: `git log | grep -q` takes SIGPIPE on match,
-                    # which pipefail would surface as a false negative.
-                    SUBJECTS="$(git log "${MAIN_MAX}..${FF_TARGET}" --format='%s')"
-                    BODIES="$(git log "${MAIN_MAX}..${FF_TARGET}" --format='%b')"
-                    BUMPS_LINE=0
-                    grep -qE '^feat(\([^)]+\))?:' <<<"${SUBJECTS}" && BUMPS_LINE=1
-                    grep -qE '^[a-zA-Z]+(\([^)]+\))?!:' <<<"${SUBJECTS}" && BUMPS_LINE=1
-                    grep -qE '(^|[[:space:]])BREAKING[ -]CHANGE:' <<<"${BODIES}" && BUMPS_LINE=1
-                    if [[ "${LINE_MAX}" != "${MAIN_MAX}" && "${BUMPS_LINE}" -eq 0 ]]; then
-                      echo "::error::hotfix/${MAIN_LINE}.x has shipped ${LINE_MAX}, which is not reachable from main (${MAIN_MAX}). The promoted range carries no feat:/breaking commit, so this promotion would recompute an already-published version. Ship the remaining fixes from hotfix/${MAIN_LINE}.x instead, or promote once dev carries a minor."
-                      exit 1
-                    fi
-                  fi
-                  echo "main_before=$(git rev-parse origin/main^{commit})" >> "$GITHUB_OUTPUT"
-                  {
-                    echo "## Promotion plan"
-                    echo "- Target SHA: \`$(git rev-parse --short=9 "${FF_TARGET}")\`"
-                    PRERELEASE_TAG=$(git tag --points-at "${FF_TARGET}" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-(rc|pr)[.0-9]+$' | head -n1 || true)
-                    echo "- Prerelease tag at target: \`${PRERELEASE_TAG:-<none>}\`"
-                    echo "- Commits being promoted ($(git rev-list --count "origin/main..${FF_TARGET}")):"
-                    echo ""
-                    # 4-space indent renders the commits as a code block under the preceding list item in GitHub-flavored markdown.
-                    git log --oneline "origin/main..${FF_TARGET}" | sed 's/^/    /'
-                  } >> "$GITHUB_STEP_SUMMARY"
+              uses: ./.github/actions/validate-ff-target
+              with:
+                  ff-target: ${{ inputs.ff_target }}
+                  range-start: ${{ inputs.base_sha }}
+                  ref-name: ${{ github.ref_name }}
 
             - name: Fast-forward main to ff_target
               if: ${{ inputs.ff_target != '' }}
               env:
-                  TOKEN: ${{ steps.app-token.outputs.token }}
+                  TOKEN: ${{ secrets.RELEASE_PAT }}
                   FF_TARGET: ${{ inputs.ff_target }}
               run: |
                   set -euo pipefail
                   REMOTE="https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git"
+                  # FF-only push: --force-with-lease guards against concurrent
+                  # changes; if main moved we abort rather than overwrite.
                   CURRENT_MAIN=$(git rev-parse origin/main)
-                  # --force-with-lease only guards against a concurrent change
-                  # to main's remote tip; it does not require FF_TARGET to
-                  # actually descend from CURRENT_MAIN. Verify that ourselves
-                  # before force-pushing.
-                  if ! git merge-base --is-ancestor "${CURRENT_MAIN}" "${FF_TARGET}"; then
-                    echo "::error::${FF_TARGET} is not a fast-forward of main (${CURRENT_MAIN}) — refusing to force-push a non-fast-forward."
-                    exit 1
-                  fi
                   git push --force-with-lease="main:${CURRENT_MAIN}" "${REMOTE}" "${FF_TARGET}:refs/heads/main"
                   # Re-point our local working tree at the new main tip so
                   # semantic-release runs against the promoted history.
                   git checkout -B main "${FF_TARGET}"
 
+            # Escape hatch: the audit runs from the dispatched branch here (not
+            # under pull_request_target), but a misfiring bump algorithm can still
+            # apply a wrong version. Tick skip_feature_bumps to hand-manage instead.
+            #
+            # Repo-relative output: the Semantic Release step below reads
+            # this file from the checkout to build the release notes.
             - name: Apply feature version bumps
+              if: ${{ !inputs.skip_feature_bumps }}
               run: |
                   python tools/feature_version_audit.py \
                     --apply-bumps \
-                    --output /tmp/feature-version-audit.txt
+                    --output feature-audit-notes.md
+
+            # Blocking gate (PR check above is informative only): catches a
+            # misfiring bump algorithm or a gap left by skip_feature_bumps.
+            - name: Verify feature versions
+              run: |
+                  set +e
+                  python tools/feature_version_audit.py --ci --output feature-audit-verify.md
+                  EXIT_CODE=$?
+                  set -e
+                  cat feature-audit-verify.md
+                  exit $EXIT_CODE
 
             - name: Semantic Release
               id: semantic
@@ -190,99 +299,19 @@ jobs:
                       @google/semantic-release-replace-plugin
                       @semantic-release/git
                       @semantic-release/github
-                      conventional-changelog-conventionalcommits@9
                   tag_format: "v${version}"
               env:
-                  # App token required for two reasons:
+                  # RELEASE_PAT required for two reasons:
                   # 1. Allows pushing the version commit and tag to the protected
                   #    target branch (GITHUB_TOKEN cannot bypass branch protection).
-                  #    Prerequisite: the GitHub App must be in the bypass actor
-                  #    list for main and dev — the token alone is not sufficient.
-                  # 2. An app-token tag push triggers downstream workflows
+                  # 2. A PAT-sourced tag push triggers downstream workflows
                   #    (release-build.yaml); GITHUB_TOKEN pushes do not.
-                  GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+                  GITHUB_TOKEN: ${{ secrets.RELEASE_PAT }}
 
-            - name: Build artifacts for the new release
-              # The release tag does NOT auto-trigger release-build.yaml: it sits
-              # on a `chore(release): … [skip ci]` commit (the tag push is skipped)
-              # and the GitHub release is created as a draft (no `release: created`
-              # event fires). So dispatch the build explicitly here to populate the
-              # draft with .zip artifacts. Publishing the draft later does NOT
-              # rebuild — release-build.yaml skips its build job on the
-              # `release: published` event — it just publishes the already-attached
-              # artifacts and fires the Nexus dry-run via `release: published`.
-              if: steps.semantic.outputs.new_release_published == 'true'
+            - name: Reconcile dev with release commit (promotion mode, dev source only)
+              if: ${{ inputs.ff_target != '' && steps.semantic.outputs.new_release_published == 'true' && steps.validate.outputs.source == 'dev' }}
               env:
-                  GH_TOKEN: ${{ github.token }}
-                  TAG: ${{ steps.semantic.outputs.new_release_git_tag }}
-              run: |
-                  gh workflow run release-build.yaml \
-                    --repo "${{ github.repository }}" \
-                    --ref "${TAG}"
-
-            - name: Dedup release notes (drop interim hotfix entries)
-              # Best-effort: a fix already shipped as a patch (cherry-picked
-              # with -x onto some hotfix/X.Y.x branch and released) is still
-              # part of dev's own history, so it would otherwise be listed
-              # again in this minor/major's notes. Match commits being
-              # promoted from dev against hotfix branches' cherry-pick
-              # trailers by exact SHA, then dedupe by that commit's own PR
-              # number. continue-on-error so notes cosmetics never block a
-              # release.
-              if: ${{ inputs.ff_target != '' && steps.semantic.outputs.new_release_published == 'true' }}
-              continue-on-error: true
-              env:
-                  GH_TOKEN: ${{ steps.app-token.outputs.token }}
-                  GH_REPO: ${{ github.repository }}
-                  MAIN_BEFORE: ${{ steps.validate.outputs.main_before }}
-                  DEV_BEFORE: ${{ inputs.ff_target }}
-                  TAG: ${{ steps.semantic.outputs.new_release_git_tag }}
-              run: |
-                  set -euo pipefail
-                  git fetch origin --tags --force '+refs/heads/hotfix/*:refs/remotes/origin/hotfix/*'
-                  mapfile -t HOTFIX_REFS < <(git for-each-ref --format='%(refname)' 'refs/remotes/origin/hotfix/*')
-                  KEYS="$(mktemp)"
-                  : > "${KEYS}"
-                  if (( ${#HOTFIX_REFS[@]} > 0 )); then
-                    mapfile -t SHIPPED_SHAS < <(git log "${HOTFIX_REFS[@]}" --format=%B \
-                      | grep -oE 'cherry picked from commit [0-9a-f]{40}' \
-                      | awk '{print $NF}' | sort -u)
-                    if (( ${#SHIPPED_SHAS[@]} > 0 )); then
-                      printf '%s\n' "${SHIPPED_SHAS[@]}" > /tmp/shipped_shas.txt
-                      # Notes render the squash suffix as a link, so the key is
-                      # `[#420]`; a literal `(#420)` never appears. The closing
-                      # bracket still stops #420 matching inside #4205.
-                      git log "${MAIN_BEFORE}..${DEV_BEFORE}" --format='%H %s' \
-                        | awk 'NR==FNR{s[$1];next} ($1 in s)' /tmp/shipped_shas.txt - \
-                        | sed -nE 's/.*\(#([0-9]+)\)$/[#\1]/p' >> "${KEYS}" || true
-                    fi
-                  fi
-                  sort -u -o "${KEYS}" "${KEYS}"
-                  if [[ ! -s "${KEYS}" ]]; then
-                    echo "no interim hotfix keys; nothing to dedup"; exit 0
-                  fi
-                  # semantic-release already created the draft with notes; drop
-                  # any line referencing an already-shipped key, then update it.
-                  BODY="$(mktemp)"
-                  gh release view "${TAG}" --json body -q .body > "${BODY}" 2>/dev/null || true
-                  grep -vF -f "${KEYS}" "${BODY}" > "${BODY}.new" || true
-                  # A section that lost every entry would render as a bare
-                  # heading; pass 1 marks headings that kept one, pass 2 prints.
-                  awk 'NR==FNR { if (/^### /) h = $0; else if (/^\* /) keep[h] = 1; next }
-                       /^### / { skip = !keep[$0] }
-                       !skip' "${BODY}.new" "${BODY}.new" > "${BODY}.trimmed"
-                  mv "${BODY}.trimmed" "${BODY}.new"
-                  if ! diff -q "${BODY}" "${BODY}.new" >/dev/null; then
-                    gh release edit "${TAG}" --notes-file "${BODY}.new"
-                    echo "deduped release notes for ${TAG}"
-                  else
-                    echo "no shipped keys found in ${TAG} notes"
-                  fi
-
-            - name: Reconcile dev with release commit (promotion mode)
-              if: ${{ inputs.ff_target != '' && steps.semantic.outputs.new_release_published == 'true' }}
-              env:
-                  TOKEN: ${{ steps.app-token.outputs.token }}
+                  TOKEN: ${{ secrets.RELEASE_PAT }}
               run: |
                   set -euo pipefail
                   git fetch origin main dev
@@ -299,8 +328,8 @@ jobs:
                       echo "git fetch && git checkout dev && git merge --ff-only origin/main && git push"
                       echo '```'
                     } >> "$GITHUB_STEP_SUMMARY"
-                    # Fail loud: tag is on main but dev isn't reconciled, so the
-                    # next RC would compute its floor against the wrong prior tag.
+                    # Fail loud: tag is on main but dev isn't reconciled
+                    # (same invariant break as the hotfix-staging path).
                     echo "::error::dev moved during promotion — dev is unreconciled. See job summary for manual remediation."
                     exit 1
                   fi
@@ -309,3 +338,144 @@ jobs:
                   CURRENT_DEV=$(git rev-parse origin/dev)
                   git push --force-with-lease="dev:${CURRENT_DEV}" "${REMOTE}" "${NEW_MAIN}:refs/heads/dev"
                   echo "::notice::Reconciled dev to main ($NEW_MAIN)."
+
+            - name: Rebase-reconcile dev with release commit (promotion mode, hotfix-staging source)
+              if: ${{ inputs.ff_target != '' && steps.semantic.outputs.new_release_published == 'true' && steps.validate.outputs.source != 'dev' && steps.validate.outputs.source != '' }}
+              env:
+                  TOKEN: ${{ secrets.RELEASE_PAT }}
+              run: |
+                  set -euo pipefail
+                  git fetch origin main dev
+                  NEW_MAIN=$(git rev-parse origin/main)
+                  CURRENT_DEV=$(git rev-parse origin/dev)
+
+                  # FF-only won't work: dev and main diverged. Rebase
+                  # preserves linear history; patch-id dedup drops the
+                  # cherry-picked-fix commits automatically.
+                  git checkout -B dev "${CURRENT_DEV}"
+                  if ! git rebase "${NEW_MAIN}"; then
+                    git rebase --abort || true
+                    {
+                      echo ""
+                      echo "## ⚠️ Dev reconcile FAILED — manual intervention required"
+                      echo ""
+                      echo "Rebasing \`dev\` onto the new \`main\` (\`$(git rev-parse --short=9 "${NEW_MAIN}")\`) hit a conflict."
+                      echo "The hotfix release is live on \`main\`, but \`dev\` has NOT absorbed it."
+                      echo "Until reconciled, the next RC cut on \`dev\` will compute the wrong version floor."
+                      echo ""
+                      echo "**Recover by running locally:**"
+                      echo ""
+                      echo '```bash'
+                      echo "git fetch origin"
+                      echo "git checkout dev && git reset --hard origin/dev"
+                      echo "git rebase origin/main      # resolve conflicts, git rebase --continue"
+                      echo "git push --force-with-lease origin dev"
+                      echo '```'
+                    } >> "$GITHUB_STEP_SUMMARY"
+                    echo "::error::Dev rebase-reconcile failed — see job summary for remediation."
+                    exit 1
+                  fi
+
+                  REMOTE="https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git"
+                  # --force-with-lease guards against a concurrent push to
+                  # dev: if someone landed a commit during the release,
+                  # abort instead of overwriting their work.
+                  if ! git push --force-with-lease="dev:${CURRENT_DEV}" "${REMOTE}" "HEAD:refs/heads/dev"; then
+                    {
+                      echo ""
+                      echo "## ⚠️ Dev push rejected (lease check failed)"
+                      echo ""
+                      echo "Dev was pushed to during the release. Reconcile manually:"
+                      echo ""
+                      echo '```bash'
+                      echo "git fetch origin && git checkout dev && git reset --hard origin/dev"
+                      echo "git rebase origin/main && git push --force-with-lease origin dev"
+                      echo '```'
+                    } >> "$GITHUB_STEP_SUMMARY"
+                    # Fail loud: tag is on main but dev's history doesn't
+                    # contain it, so the next RC would compute its floor
+                    # and changelog against the wrong prior tag.
+                    echo "::error::Dev moved during release — dev is unreconciled. See job summary for manual remediation."
+                    exit 1
+                  fi
+
+                  {
+                    echo ""
+                    echo "## Dev reconciled (rebase-forward)"
+                    echo "- Source: hotfix-staging \`${{ steps.validate.outputs.source }}\`"
+                    echo "- New main: \`$(git rev-parse --short=9 "${NEW_MAIN}")\`"
+                    echo "- Dev rebased linearly onto new main; identical-patch commits auto-dropped by \`git rebase\`."
+                    echo "- Open PRs against dev are auto-rebased by the \`Auto-rebase open PRs\` workflow."
+                  } >> "$GITHUB_STEP_SUMMARY"
+                  echo "::notice::Reconciled dev onto main via rebase (linear history preserved)."
+
+    # Attaches real artifacts to the draft before a human publishes it.
+    # Publishing before this finishes races release-build.yaml's own
+    # fallback build -- wait for attach-artifacts to finish first.
+    build-artifacts:
+        needs: [plan, release, check-changes, reuse-dev-shaders]
+        # always()/!cancelled(): new-release-published reflects only the
+        # Semantic Release step, which can succeed even if a LATER step
+        # (dev reconciliation) fails the job's overall result.
+        if: always() && !cancelled() && needs.plan.outputs.mode == 'release' && needs.release.outputs.new-release-published == 'true'
+        uses: ./.github/workflows/_shared-build.yaml
+        with:
+            ref: ${{ needs.release.outputs.new-release-tag }}
+            repository: ${{ github.repository }}
+            cache-artifacts: true
+            generate-flip-impact: false
+            run-full-config-validation: false
+            # Info.ini still finalizes fresh here (not skipped) -- only the
+            # compile validate-shaders already uploaded is reused.
+            reuse-compiled-shaders: ${{ needs.check-changes.outputs.hlsl-should-build != 'false' }}
+
+    # Off the critical path: only the timing reports from stage 1 (or the imported dev run) are needed,
+    # so it runs beside build-artifacts and attach-artifacts waits for it.
+    feature-flip-impact:
+        needs: [plan, release, check-changes, validate-shaders, reuse-dev-shaders]
+        if: >
+            always() && !cancelled() && needs.plan.outputs.mode == 'release' &&
+            needs.release.outputs.new-release-published == 'true' &&
+            needs.check-changes.outputs.hlsl-should-build != 'false' &&
+            (needs.validate-shaders.result == 'success' || needs.reuse-dev-shaders.outputs.run-id != '')
+        permissions:
+            contents: read
+        uses: ./.github/workflows/_feature-flip-impact.yaml
+        with:
+            ref: ${{ needs.release.outputs.new-release-tag }}
+            repository: ${{ github.repository }}
+
+    attach-artifacts:
+        needs: [plan, release, build-artifacts, feature-flip-impact]
+        # Publishing requires the plugin and validated caches from this build.
+        if: >
+            always() && !cancelled() &&
+            needs.plan.outputs.mode == 'release' &&
+            needs.release.outputs.new-release-published == 'true' &&
+            needs.build-artifacts.outputs.cpp-built == 'true' &&
+            needs.build-artifacts.outputs.cache-validated == 'true'
+        permissions:
+            contents: write
+            id-token: write
+            attestations: write
+        uses: ./.github/workflows/_attach-release-artifacts.yaml
+        with:
+            tag: ${{ needs.release.outputs.new-release-tag }}
+            draft: "true"
+        secrets:
+            token: ${{ secrets.GITHUB_TOKEN }}
+
+    # RELEASE_PAT, not GITHUB_TOKEN: a GITHUB_TOKEN-authored release event
+    # won't trigger release-build.yaml's downstream Nexus Upload run.
+    publish:
+        name: Publish release draft
+        needs: [plan, release, attach-artifacts]
+        if: always() && !cancelled() && needs.plan.outputs.mode == 'release' && needs.attach-artifacts.result == 'success'
+        runs-on: ubuntu-latest
+        steps:
+            - name: Publish draft release
+              env:
+                  GH_TOKEN: ${{ secrets.RELEASE_PAT }}
+                  GH_REPO: ${{ github.repository }}
+                  RELEASE_TAG: ${{ needs.release.outputs.new-release-tag }}
+              run: gh release edit "$RELEASE_TAG" --draft=false

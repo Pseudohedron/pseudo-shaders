@@ -12,35 +12,15 @@
 #include "Utils/LegitProfiler.h"
 
 /**
- * @brief Renders the Profiling page, GPU and CPU profiling statistics, timing graphs, and per-feature timer breakdowns.
+ * @brief Renders GPU and CPU profiling statistics, timing graphs, and per-feature timer breakdowns.
  *
- * Provides the Profiling page in the menu: a card per tool (Pass Timings, and the Performance Overlay feature's
- * settings) over the selected tool's panel. Pass Timings holds the frame time graphs and sortable timing tables
- * grouped by rendering pass. Also draws the cost chip in each feature's header with its per-feature popover, and
- * the Performance Overlay's filtered render-pass graph.
+ * Provides the Profiling page in the menu with frame time graphs, sortable
+ * timing tables grouped by rendering pass, and per-feature timer views that
+ * can be embedded in individual feature settings panels.
  */
 class ProfilingRenderer
 {
 public:
-	/** @brief The Profiling page's tools, one card each. */
-	enum class Tab : int
-	{
-		PassTimings,
-		PerformanceOverlay,
-		Count
-	};
-
-	/**
-	 * @brief Renders the Profiling page: a status card per tool, then the selected tool's panel.
-	 */
-	static void RenderPage();
-
-	/**
-	 * @brief Selects the Profiling page's tool, shown the next time the page is drawn.
-	 * @param tab The tool to show.
-	 */
-	static void SelectTab(Tab tab);
-
 	/** @brief Selects whether profiling displays GPU or CPU timing data. */
 	enum class TimingMode
 	{
@@ -58,6 +38,8 @@ public:
 	 * @param showModeToggle If true, renders the GPU/CPU timing mode toggle.
 	 */
 	static void RenderStatistics(bool showTable = true, bool showModeToggle = true);
+	/** @brief Draws the current profiling graph without its legend or controls, respecting the profiling switch. */
+	static void RenderCompactGraph(float height);
 
 	/**
 	 * @brief Draws a feature's cost chip at the cursor: its total average time, which opens a popover with the
@@ -81,12 +63,14 @@ public:
 	static float MeasureFeatureCostChip(const std::string& featurePrefix);
 
 	/**
-	 * @brief Checks whether any profiler timer results exist for the given feature.
+	 * @brief Checks whether per-feature profiling can be shown.
 	 *
-	 * @param featurePrefix The profiler timer name prefix to search for.
-	 * @return true if at least one timer result matches the prefix, false otherwise.
+	 * True when an executed GPU pass declared this feature prefix or a legacy
+	 * profiler timer has produced a matching result.
+	 *
+	 * @param featurePrefix The profiler timer name prefix identifying the feature.
 	 */
-	static bool HasFeatureTimers(const std::string& featurePrefix);
+	static bool IsFeatureProfilingAvailable(const std::string& featurePrefix);
 
 	/**
 	 * @brief Renders the Performance Overlay's render-pass graph, leaving out the groups it hides.
@@ -121,8 +105,6 @@ public:
 
 private:
 	static inline TimingMode timingMode = TimingMode::GPU;
-	// UI state only: the Profiling page's selected tool
-	static inline Tab selectedTab = Tab::PassTimings;
 	static inline float timeSinceLastUpdate = 0.0f;
 	static inline float lastFrameTime = 0.0f;
 
@@ -142,90 +124,73 @@ private:
 		std::vector<PassEntry> passes;
 	};
 	static inline float cachedTotalAvgMs = 0.0f;
-	static inline float cachedTotalP95Ms = 0.0f;
-	static inline float cachedTotalP99Ms = 0.0f;
 	static inline float cachedMaxAvgMs = 0.0f;
 	static inline float cachedMaxP95Ms = 0.0f;
 	static inline float cachedMaxP99Ms = 0.0f;
 	static inline std::vector<GroupEntry> cachedGroups;
 
-	struct PassStatistics
-	{
-		float avgMs;
-		float p95Ms;
-		float p99Ms;
-		float cpuAvgMs;
-		float cpuP95Ms;
-		float cpuP99Ms;
-	};
+	static inline ImGuiUtils::ProfilerGraph gpuGraph{ Profiler::kHistorySize };
+	static inline Util::GraphSampleGate gpuGraphGate;
 
-	struct GraphState
-	{
-		ImGuiUtils::ProfilerGraph graph;
-		Util::GraphSampleGate gate;
-		double lastStatisticsUpdate = -1.0;
-		std::unordered_map<std::string, PassStatistics> statistics;
+	static inline ImGuiUtils::ProfilerGraph overlayGraph{ Profiler::kHistorySize };
+	static inline Util::GraphSampleGate overlayGraphGate;
 
-		// User-provided so the static members below can default-construct it in-class.
-		GraphState() :
-			graph(Profiler::kHistorySize) {}
-
-		/** @brief Records this frame's tasks, if the gate allows. */
-		void Record(const std::vector<legit::ProfilerTask>& tasks);
-
-		/** @brief Draws the recorded history. */
-		void Draw(float baseLegendWidth, float baseHeight, float minFrameTimeSec);
-
-		/** @brief Records this frame's tasks (if the gate allows) and draws the graph. */
-		void Render(const std::vector<legit::ProfilerTask>& tasks, float baseLegendWidth, float baseHeight, float minFrameTimeSec);
-	};
-	static inline GraphState gpuGraph;
-	static inline GraphState overlayGraph;
-	static inline std::unordered_map<std::string, GraphState> featureGraphs;
-
-	/** @brief One of a feature's passes, timed in the current mode. */
-	struct FeatureTimerEntry
+	struct FeatureTimingEntry
 	{
 		std::string label;
+		/// Feature-qualified name, so two features' same-named passes (e.g.
+		/// both having a "Downsample") don't collide onto the same color.
+		std::string colorKey;
 		float timeMs;
 		float avgMs;
 		float p95Ms;
 		float p99Ms;
 	};
-
-	/** @brief A feature's passes this frame with their totals and column maxima. */
-	struct FeatureTimings
+	struct FeatureTimingData
 	{
-		std::vector<FeatureTimerEntry> entries;
-		float totalAvgMs = 0.0f;
-		float totalP95Ms = 0.0f;
-		float totalP99Ms = 0.0f;
-		float maxAvgMs = 0.0f;
-		float maxP95Ms = 0.0f;
-		float maxP99Ms = 0.0f;
+		std::vector<FeatureTimingEntry> entries;
+		float totalAvg = 0.0f;
+		float totalP95 = 0.0f;
+		float totalP99 = 0.0f;
+		float maxAvg = 0.0f;
+		float maxP95 = 0.0f;
+		float maxP99 = 0.0f;
 	};
+	struct FeatureGraphState
+	{
+		ImGuiUtils::ProfilerGraph gpuGraph{ Profiler::kHistorySize };
+		ImGuiUtils::ProfilerGraph cpuGraph{ Profiler::kHistorySize };
+		Util::GraphSampleGate gpuGate;
+		Util::GraphSampleGate cpuGate;
+		FeatureTimingData data;
+		int dataFrame = -1;
+	};
+	static inline std::unordered_map<std::string, FeatureGraphState> featureGraphs;
 
 	/** @brief Group the Profiling page expands and scrolls to on its next draw; empty when none. */
 	static inline std::string focusGroup;
 
-	static inline std::unordered_map<std::string, ImU32> groupColorMap;
-	static inline size_t nextColorIndex = 0;
-
-	static ImU32 GetGroupColor(const std::string& groupName);
+	static ImU32 GetGroupColor(std::string_view groupName);
 	static uint32_t ToLegitColor(ImU32 imColor);
 	static ImVec4 HeatColor(float value, float maxValue);
 	static void TextHeat(const char* fmt, float value, float maxValue);
 	static void RenderTimingModeToggle();
-	static void SetupTimingTableColumns(bool includePercentColumn);
-	static void RenderGraph();
+	static void SetupTimingTableColumns(float passColumnWidth, bool includePercentColumn);
+	static bool RenderGraph(float height, bool showLegend);
+	static void UpdateStatistics(bool cpuMode);
 	static std::string GetFeatureTimerPrefix(const std::string& featurePrefix);
 	static std::string GetGroupName(std::string_view timerName);
-	/** @brief Gathers a feature's timings in the current mode, refreshing its cached statistics once a second. */
-	static FeatureTimings CollectFeatureTimings(const std::string& featurePrefix, GraphState& state);
-	/** @brief The cost chip's text: the timing mode and the feature's total average time. */
-	static std::string FeatureCostChipLabel(const FeatureTimings& timings);
-	static std::vector<legit::ProfilerTask> BuildFeatureTasks(const std::string& featurePrefix, const FeatureTimings& timings);
-	/** @brief The popover's body: mode toggle, graph, per-pass table, overlay toggle and the Profiling page link. */
-	static void RenderFeatureTimersPopover(const std::string& featurePrefix, GraphState& state, const FeatureTimings& timings);
 	static bool IsFeatureTimerResult(const Profiler::TimerResult& result, std::string_view prefix);
+
+	static FeatureTimingData CollectFeatureTimingData(const std::string& featurePrefix, bool cpuMode);
+	/** @brief The feature's timings in the current mode, collected at most once a frame; requests their capture. */
+	static const FeatureTimingData& GetFeatureTimings(const std::string& featurePrefix);
+	static int ComputeFeatureGraphLegendWidth(const FeatureTimingData& data, int totalWidth);
+	/** @brief Records this frame's passes into the graph history, if the gate allows. */
+	static void RecordFeatureTimingGraph(const FeatureTimingData& data, ImGuiUtils::ProfilerGraph& graph, Util::GraphSampleGate& gate);
+	static void DrawFeatureTimingGraph(const FeatureTimingData& data, ImGuiUtils::ProfilerGraph& graph, float graphHeight);
+	/** @brief The cost chip's text: the timing mode and the feature's total average time. */
+	static std::string FeatureCostChipLabel(const FeatureTimingData& data);
+	/** @brief The popover's body: mode toggle, graph, per-pass table, overlay toggle and the Profiling page link. */
+	static void RenderFeatureTimersPopover(const std::string& featurePrefix, FeatureGraphState& state, const FeatureTimingData& data);
 };

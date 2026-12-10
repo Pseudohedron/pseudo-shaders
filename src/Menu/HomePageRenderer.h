@@ -4,15 +4,16 @@
 #include <string>
 
 /**
- * @brief Renders the Home page of the in-game menu and the first-time setup dialog.
+ * @brief Renders the Home dashboard and first-time setup.
  *
- * Home is a status dashboard: a card grid with the active preset, the scene and CS Editor, the shader
- * cache, what needs attention, quick access to features and the community links. Also manages the first-time setup dialog shown on initial launch.
+ * Displays performance, presets, shader cache, hardware, quick links, and issue details.
+ * Also manages the first-time setup dialog shown on initial launch.
  */
 class HomePageRenderer
 {
 public:
 	// Constants
+	static constexpr float TITLE_FONT_SCALE = 2.0f;
 	static constexpr float HOTKEY_TEXT_SCALE = 1.6f;
 	static constexpr float HOTKEY_TEXT_SCALE_CAPTURING = 2.0f;
 	static constexpr float HOTKEY_HOVER_DIM_FACTOR = 0.7f;
@@ -23,38 +24,17 @@ public:
 	// First-time setup dialog layout (1080p baseline, scaled by GetUIScale)
 	static constexpr float DIALOG_MIN_WIDTH = 390.0f;
 	static constexpr float DIALOG_MAX_WIDTH = 470.0f;
-	static constexpr float DIALOG_CORNER_ROUNDING = 6.0f;
-	static constexpr float DIALOG_LINE_TIGHTEN = 3.0f;
 
-	/** @brief True while the Home dashboard was drawn this frame or the last, for the header's Home button highlight. */
-	static bool IsShowing();
+	// Discord banner scaling constants
+	static constexpr float DISCORD_BANNER_TARGET_WIDTH_RATIO = 0.85f;
+	static constexpr float DISCORD_BANNER_MIN_WIDTH = 150.0f;
+	static constexpr float DISCORD_BANNER_MAX_WIDTH = 1200.0f;
+	static constexpr float DISCORD_BANNER_PADDING_MARGIN = 40.0f;
 
-	/** @brief Opens the keyboard shortcuts and help popover on the next frame it is drawn (F1). */
-	static void RequestHelpPopover();
-
-	/** @brief Width the status bar's help button takes, for laying out the row around it. */
-	static float GetHelpButtonWidth();
-
-	/**
-	 * @brief Draws the small ? button at the cursor, plus the shortcuts and help popover it opens. The status bar
-	 * calls it at the right end of its row; F1 opens the popover through it too.
-	 */
-	static void RenderHelpButton();
-
-	/**
-	 * @brief Opens Home scrolled to the Needs Attention card and outlines it briefly.
-	 * Used by the header and footer issues indicators and by the Issues page ID.
-	 */
-	static void FocusNeedsAttention();
-
-	/** @brief True while the Needs Attention outline from FocusNeedsAttention is still showing. */
-	static bool IsAttentionFocused();
-
-	/** @brief Seconds left on the Needs Attention outline; zero or negative when it is over. */
-	static double GetAttentionFocusRemaining();
-
-	/** @brief Renders the Home dashboard: an unsaved-changes banner when needed, then the card grid. */
+	/** @brief Renders the Home dashboard, navigation links, and issue details. */
 	static void RenderHomePage();
+	/** @brief Opens the Home attention details after navigation. */
+	static void FocusNeedsAttention();
 
 	// First-time setup management
 	/** @brief Returns true if the first-time setup dialog should be displayed to the user. */
@@ -67,12 +47,12 @@ public:
 	static void MarkFirstTimeSetupComplete();
 
 private:
-	static void RenderHelpPopover();
+	static bool attentionRequested;
+	static void RenderQuickLinksSection();
+	static void RenderCacheMismatchSection();
+	static void RenderWrongRuntimeCacheSection();
+	static void RenderActiveConstraintsSection();
 
 	// State
 	static bool isFirstTimeSetupShown;
-	static int lastShownFrame;
-	static bool helpPopoverRequested;
-	static bool attentionScrollPending;
-	static double attentionFocusUntil;
 };

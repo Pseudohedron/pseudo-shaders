@@ -18,6 +18,10 @@ namespace Util::Settings
 	std::string NormalizeDisplayPart(std::string part);
 	/** @brief Returns the translated display hierarchy shared by settings selectors. */
 	std::vector<std::string> GetCatalogDisplayPath(const SceneSettingsCatalog::SettingMetadata& setting);
+	/** @brief Returns the translated subfeature hierarchy used by settings selectors. */
+	std::vector<std::string> GetCatalogSelectorPath(const SceneSettingsCatalog::SettingMetadata& setting);
+	/** @brief Returns setting context without repeating its selected subfeature. */
+	std::vector<std::string> GetCatalogContextPath(const SceneSettingsCatalog::SettingMetadata& setting);
 	/** @brief Returns the translated setting label shared by settings selectors. */
 	std::string GetCatalogLeafDisplayName(const SceneSettingsCatalog::SettingMetadata& setting);
 
@@ -30,6 +34,21 @@ namespace Util::Settings
 	/** @brief Writes overlay onto target, merging objects key by key; any other value replaces, so a setting
 	 *  whose shape changed (unlike json::update) never throws. */
 	void MergeSettings(nlohmann::json& target, const nlohmann::json& overlay);
+
+	/** @brief Locates a catalogued setting (and its array component) in a serialized feature blob; null when absent. */
+	nlohmann::json* GetCatalogSerializedValue(nlohmann::json& data, const SceneSettingsCatalog::SettingMetadata& setting);
+	/** @copydoc GetCatalogSerializedValue(nlohmann::json&, const SceneSettingsCatalog::SettingMetadata&) */
+	const nlohmann::json* GetCatalogSerializedValue(const nlohmann::json& data, const SceneSettingsCatalog::SettingMetadata& setting);
+
+	/** @brief Binds a catalogue control to a value within a detached settings subtree. */
+	struct ValueControlBinding
+	{
+		const SceneSettingsCatalog::SettingMetadata* setting;
+		nlohmann::json::json_pointer path;
+	};
+	/** @brief Finds persisted controls for a selected serialized setting or aggregate. */
+	std::vector<ValueControlBinding> GetValueControlBindings(std::string_view featureShortName,
+		const nlohmann::json& document, const std::string& selectedPath);
 
 	/** @brief One exportable setting: its JSON pointer path and display label. */
 	struct ExportSetting
@@ -51,7 +70,7 @@ namespace Util::Settings
 	/**
 	 * @brief Erases the keys of incoming that known has no counterpart for, or holds with another type,
 	 * recursing into groups. Either one would make the feature's LoadSettings throw or drop it.
-	 * @param incoming Partial settings object to prune; `_`-prefixed metadata keys are kept.
+	 * @param incoming Partial settings object to prune; top-level `_`-prefixed metadata keys are kept.
 	 * @param known Canonical settings blob, as written by the feature's SaveSettings.
 	 * @param prefix Dotted path of incoming within the whole blob.
 	 * @param unknownKeys Receives the erased paths; a type mismatch is marked as such.

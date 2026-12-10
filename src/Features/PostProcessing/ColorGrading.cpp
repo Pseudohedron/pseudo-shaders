@@ -1,27 +1,256 @@
 #include "ColorGrading.h"
 
-#include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
+#include "GpuPass.h"
 #include "RasterPass.h"
 #include "ShaderCache.h"
 #include "State.h"
 #include "Util.h"
+#include "Utils/SettingsControl.h"
+#include "Utils/UI.h"
+#include "Utils/UILayout.h"
 
-#include "ColorSpace.h"
 #include "Features/HDRDisplay.h"
 #include "Features/LinearLighting.h"
 #include "Features/PostProcessing.h"
 #include "OpenDRTIo.h"
+#include "PostProcessingUI.h"
+#include "RasterPass.h"
+#include "Utils/ColorSpace.h"
 
 #include <DDSTextureLoader.h>
 #include <DirectXPackedVector.h>
 #include <DirectXTex.h>
 
-#include "IconsFontAwesome5.h"
+#include <algorithm>
+#include <cmath>
+
 #include "IconsTabler.h"
 #include "Menu/Icons/helpers/IconFonts.h"
 #include "Menu/MenuIcons.h"
 
 #define I18N_KEY_PREFIX "feature.post_processing.color_grading."
+
+namespace
+{
+	using ColorSettings = ColorGrading::Settings;
+
+	struct ColorMixerHue
+	{
+		const char* label;
+		std::array<float, 4> color;
+	};
+
+	constexpr size_t ColorMixerHueCount = 7;
+	constexpr int AllRGBChannelCount = 3;
+	constexpr float AllRGBAllSliderWeight = 2.f;
+	constexpr float AllRGBChannelSliderWeight = 1.f;
+	constexpr float AllRGBSliderWeight = AllRGBAllSliderWeight + AllRGBChannelSliderWeight * AllRGBChannelCount;
+	constexpr float AllRGBDragSpeed = 1e-3f;
+	constexpr float ColorMixerSwatchHeight = 22.f;
+	constexpr float ColorMixerSwatchRounding = 4.f;
+	constexpr float ColorMixerSwatchSpacing = 8.f;
+	constexpr float SelectedSwatchThickness = 2.f;
+	constexpr float ZeroAllNeutral = 0.f;
+	constexpr float UnitAllNeutral = 1.f;
+
+	struct AllRGBControl
+	{
+		const char* id;
+		const char* label;
+		float4 ColorSettings::* value;
+		float min;
+		float max;
+		const char* format;
+	};
+
+	std::array<ColorMixerHue, ColorMixerHueCount> GetColorMixerHues()
+	{
+		return {
+			ColorMixerHue{ T(TKEY("reds"), "Reds"), { 1.f, 0.f, 0.f, 1.f } },
+			ColorMixerHue{ T(TKEY("oranges"), "Oranges"), { 0.714f, 0.486f, 0.004f, 1.f } },
+			ColorMixerHue{ T(TKEY("greens"), "Greens"), { 0.341f, 0.624f, 0.f, 1.f } },
+			ColorMixerHue{ T(TKEY("cyans"), "Cyans"), { 0.f, 0.631f, 0.569f, 1.f } },
+			ColorMixerHue{ T(TKEY("blues"), "Blues"), { 0.f, 0.584f, 0.851f, 1.f } },
+			ColorMixerHue{ T(TKEY("purples"), "Purples"), { 0.522f, 0.392f, 1.f, 1.f } },
+			ColorMixerHue{ T(TKEY("magentas"), "Magentas"), { 1.f, 0.137f, 0.741f, 1.f } },
+		};
+	}
+
+	std::array<AllRGBControl, 3> GetAscCdlControls()
+	{
+		return {
+			AllRGBControl{ "Slope", T(TKEY("slope"), "Slope"), &ColorSettings::slope, 0.f, 2.f, "%.2f" },
+			AllRGBControl{ "Power", T(TKEY("power"), "Power"), &ColorSettings::power, 0.f, 2.f, "%.2f" },
+			AllRGBControl{ "Offset", T(TKEY("offset"), "Offset"), &ColorSettings::cdlOffset, -1.f, 1.f, "%.2f" },
+		};
+	}
+
+	std::array<AllRGBControl, 6> GetShadowsMidtonesHighlightsControls()
+	{
+		return {
+			AllRGBControl{ "ShadowsGain", T(TKEY("shadows_gain"), "Shadows Gain"), &ColorSettings::shadowsGain, 0.f, 2.f, "%.3f" },
+			AllRGBControl{ "ShadowsOffset", T(TKEY("shadows_offset"), "Shadows Offset"), &ColorSettings::shadowsOffset, -0.5f, 0.5f, "%.3f" },
+			AllRGBControl{ "MidtonesGain", T(TKEY("midtones_gain"), "Midtones Gain"), &ColorSettings::midtonesGain, 0.f, 2.f, "%.3f" },
+			AllRGBControl{ "MidtonesOffset", T(TKEY("midtones_offset"), "Midtones Offset"), &ColorSettings::midtonesOffset, -0.5f, 0.5f, "%.3f" },
+			AllRGBControl{ "HighlightsGain", T(TKEY("highlights_gain"), "Highlights Gain"), &ColorSettings::highlightsGain, 0.f, 2.f, "%.3f" },
+			AllRGBControl{ "HighlightsOffset", T(TKEY("highlights_offset"), "Highlights Offset"), &ColorSettings::highlightsOffset, -0.5f, 0.5f, "%.3f" },
+		};
+	}
+
+	std::array<AllRGBControl, 2> GetContrastControls()
+	{
+		return {
+			AllRGBControl{ "Contrast", T(TKEY("contrast"), "Contrast"), &ColorSettings::contrast, 0.f, 2.f, "%.3f" },
+			AllRGBControl{ "Pivot", T(TKEY("pivot"), "Pivot"), &ColorSettings::pivot, 0.f, 1.f, "%.3f" },
+		};
+	}
+
+	std::array<AllRGBControl, 3> GetLiftGammaGainControls()
+	{
+		return {
+			AllRGBControl{ "Lift", T(TKEY("lift"), "Lift"), &ColorSettings::lift, -1.f, 1.f, "%.3f" },
+			AllRGBControl{ "Gamma", T(TKEY("gamma"), "Gamma"), &ColorSettings::gamma, -1.5f, 1.5f, "%.3f" },
+			AllRGBControl{ "Gain", T(TKEY("gain"), "Gain"), &ColorSettings::gain, 0.f, 2.f, "%.3f" },
+		};
+	}
+
+	float AverageRGB(const float4& value)
+	{
+		float total = 0.f;
+		for (int i = 0; i < AllRGBChannelCount; i++)
+			total += (&value.x)[i];
+		return total / static_cast<float>(AllRGBChannelCount);
+	}
+
+	void SetRGB(float4& value, float rgb)
+	{
+		for (int i = 0; i < AllRGBChannelCount; i++)
+			(&value.x)[i] = rgb;
+	}
+
+	float4 ApplyStoredAllRGB(const float4& value, float neutral)
+	{
+		const float commonOffset = value.x - neutral;
+		return { value.y + commonOffset, value.z + commonOffset, value.w + commonOffset, value.x };
+	}
+
+	float4 PackLiftGammaGainAllRGB(const float4& value, float neutral)
+	{
+		const auto applied = ApplyStoredAllRGB(value, neutral);
+		return { applied.w, applied.x, applied.y, applied.z };
+	}
+
+	float GetAllSliderWidth()
+	{
+		const auto& style = ImGui::GetStyle();
+		const float spacingWidth = style.ItemSpacing.x + style.ItemInnerSpacing.x * static_cast<float>(AllRGBChannelCount - 1);
+		const float availableWidth = ImGui::CalcItemWidth() - spacingWidth;
+		return std::max(availableWidth * AllRGBAllSliderWeight / AllRGBSliderWeight, ImGui::GetFrameHeight());
+	}
+
+	template <class OnAllChanged>
+	void DrawAllRGBSliders(const AllRGBControl& control, float& allValue, float* rgbValues, OnAllChanged onAllChanged)
+	{
+		ImGui::PushID(control.id);
+
+		const auto& style = ImGui::GetStyle();
+		const float allWidth = GetAllSliderWidth();
+		const float rgbWidth = ImGui::CalcItemWidth() - allWidth - style.ItemSpacing.x;
+
+		ImGui::SetNextItemWidth(allWidth);
+		if (ImGui::SliderFloat("##All", &allValue, control.min, control.max, control.format))
+			onAllChanged(allValue);
+		ImGui::SameLine(0.f, style.ItemSpacing.x);
+		ImGui::SetNextItemWidth(rgbWidth);
+		PostProcessingUI::RGBFloatDrag3("##RGB", rgbValues, AllRGBDragSpeed, control.min, control.max, control.format);
+		ImGui::SameLine();
+		ImGui::TextUnformatted(control.label);
+
+		ImGui::PopID();
+	}
+
+	void DrawRGBAll(ColorSettings& settings, const AllRGBControl& control)
+	{
+		auto& value = settings.*control.value;
+		float allValue = AverageRGB(value);
+
+		DrawAllRGBSliders(control, allValue, &value.x, [&](float newAll) {
+			SetRGB(value, newAll);
+		});
+	}
+
+	void DrawStoredAllRGB(ColorSettings& settings, const AllRGBControl& control)
+	{
+		auto& value = settings.*control.value;
+		DrawAllRGBSliders(control, value.x, &value.y, [](float) {});
+	}
+
+	template <size_t N>
+	void DrawRGBAllControls(ColorSettings& settings, const std::array<AllRGBControl, N>& controls)
+	{
+		for (const auto& control : controls)
+			DrawRGBAll(settings, control);
+	}
+
+	template <size_t N>
+	void DrawStoredAllRGBControls(ColorSettings& settings, const std::array<AllRGBControl, N>& controls)
+	{
+		for (const auto& control : controls)
+			DrawStoredAllRGB(settings, control);
+	}
+
+	float Scaled(float value)
+	{
+		return value * Util::GetUIScale();
+	}
+
+	ImVec2 ColorMixerSwatchSize()
+	{
+		const float spacingWidth = Scaled(ColorMixerSwatchSpacing) * static_cast<float>(ColorMixerHueCount - 1);
+		const float width = (ImGui::CalcItemWidth() - spacingWidth) / static_cast<float>(ColorMixerHueCount);
+		return { std::max(width, Scaled(ColorMixerSwatchHeight)), Scaled(ColorMixerSwatchHeight) };
+	}
+
+	void DrawColorMixerSwatch(const ColorMixerHue& hue, size_t index, int& hueId, const ImVec2& swatchSize)
+	{
+		const ImVec4 color{ hue.color[0], hue.color[1], hue.color[2], hue.color[3] };
+		const float rounding = Scaled(ColorMixerSwatchRounding);
+
+		ImGui::PushID(static_cast<int>(index));
+		ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, rounding);
+		if (ImGui::ColorButton("##Hue", color, ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop, swatchSize))
+			hueId = static_cast<int>(index);
+		ImGui::PopStyleVar();
+
+		if (hueId == static_cast<int>(index)) {
+			auto* drawList = ImGui::GetWindowDrawList();
+			drawList->AddRect(
+				ImGui::GetItemRectMin(),
+				ImGui::GetItemRectMax(),
+				ImGui::GetColorU32(ImGuiCol_CheckMark),
+				rounding,
+				0,
+				Scaled(SelectedSwatchThickness));
+		}
+
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextUnformatted(hue.label);
+		ImGui::PopID();
+	}
+
+	void DrawColorMixerSelectors(int& hueId)
+	{
+		const auto hues = GetColorMixerHues();
+		const ImVec2 swatchSize = ColorMixerSwatchSize();
+		const float swatchSpacing = Scaled(ColorMixerSwatchSpacing);
+
+		for (size_t i = 0; i < hues.size(); i++) {
+			if (i != 0)
+				ImGui::SameLine(0.f, swatchSpacing);
+			DrawColorMixerSwatch(hues[i], i, hueId, swatchSize);
+		}
+	}
+}
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	ColorGrading::Settings,
@@ -88,8 +317,7 @@ void drawHDRStatus()
 	if (hdr.loaded && hdr.settings.enableHDR) {
 		Icons::Text(Icons::TI(ICON_TI_CHECK));
 		ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
-		ImGui::TextColored(Util::Colors::GetSuccess(), "%s",
-			T("feature.post_processing.color_grading.hdr_output_active", "HDR Output Active"));
+		ImGui::TextColored(Util::Colors::GetSuccess(), "%s", T("feature.post_processing.color_grading.hdr_output_active", "HDR Output Active"));
 		ImGui::Text(T("feature.post_processing.color_grading.paper_white_nits_from_hdr_settings", "Paper White: %.0f nits (from HDR settings)"), static_cast<float>(hdr.settings.hdrPaperWhite));
 		ImGui::Text(T("feature.post_processing.color_grading.peak_brightness_nits_from_hdr_settings", "Peak Brightness: %.0f nits (from HDR settings)"), static_cast<float>(hdr.settings.hdrPeakNits));
 	} else {
@@ -122,7 +350,7 @@ struct TonemapperInfo
 			{ "Reinhard"sv, "Reinhard"sv,
 				T(TKEY("tonemapper.reinhard.description"), "Mapping proposed in \"Photographic Tone Reproduction for Digital Images\" by Reinhard et al. 2002."), 0, 0, false, 0, 0,
 				[](CTP& params) { exposureSlider(&params[0].x); },
-				{ f4{ 1.f, 0.f, 0.f, 0.f } } },
+				{ f4{ 1.f, 0.f, 0.f, 0.f } }, {} },
 
 			{ "Reinhard Extended"sv, "ReinhardExt"sv,
 				T(TKEY("tonemapper.reinhard_extended.description"),
@@ -132,7 +360,7 @@ struct TonemapperInfo
 				[](CTP& params) {
 					exposureSlider(&params[0].x);
 					ImGui::SliderFloat(T(TKEY("white_point"), "White Point"), &params[0].y, 0.f, 10.f, "%.2f"); },
-				{ f4{ 1.f, 2.f, 0.f, 0.f } } },
+				{ f4{ 1.f, 2.f, 0.f, 0.f } }, {} },
 
 			{ "Hejl Burgess-Dawson Filmic"sv, "HejlBurgessDawsonFilmic"sv,
 				T(TKEY("tonemapper.hejl_burgess_dawson_filmic.description"),
@@ -140,7 +368,7 @@ struct TonemapperInfo
 					"See his blog post about \"Approximating Film with Tonemapping\"."),
 				0, 0, false, 0, 0,
 				[](CTP& params) { exposureSlider(&params[0].x); },
-				{ f4{ 1.f, 0.f, 0.f, 0.f } } },
+				{ f4{ 1.f, 0.f, 0.f, 0.f } }, {} },
 
 			{ "Aldridge Filmic"sv, "AldridgeFilmic"sv,
 				T(TKEY("tonemapper.aldridge_filmic.description"),
@@ -150,7 +378,7 @@ struct TonemapperInfo
 				[](CTP& params) {
 					exposureSlider(&params[0].x);
 					ImGui::SliderFloat(T(TKEY("cutoff"), "Cutoff"), &params[0].y, 0.f, .5f, "%.2f"); },
-				{ f4{ 1.f, .19f, 0.f, 0.f } } },
+				{ f4{ 1.f, .19f, 0.f, 0.f } }, {} },
 
 			{ "Lottes Filmic/AMD Curve"sv, "LottesFilmic"sv,
 				T(TKEY("tonemapper.lottes_filmic.description"),
@@ -165,7 +393,7 @@ struct TonemapperInfo
 					ImGui::SliderFloat(T(TKEY("input_mid_level"), "Input Mid-Level"), &params[1].x, 0.f, 1.f, "%.2f");
 					ImGui::SliderFloat(T(TKEY("output_mid_level"), "Output Mid-Level"), &params[1].y, 0.f, 1.f, "%.2f");
 					drawHDRStatus(); },
-				{ f4{ 1.f, 1.6f, 0.977f, 8.f }, f4{ 0.18f, 0.267f, 0.f, 0.f } } },
+				{ f4{ 1.f, 1.6f, 0.977f, 8.f }, f4{ 0.18f, 0.267f, 0.f, 0.f } }, {} },
 
 			{ "Day Filmic/Insomniac Curve"sv, "DayFilmic"sv,
 				T(TKEY("tonemapper.day_filmic.description"),
@@ -186,7 +414,7 @@ struct TonemapperInfo
 					ImGui::SliderFloat(T(TKEY("toe_strength"), "Toe Strength"), &params[1].y, 0.f, 1.f, "%.2f");
 					if (auto _tt = Util::HoverTooltipWrapper())
 						ImGui::TextUnformatted(T(TKEY("toe_strength_tooltip"), "Amount of blending between a straight-line curve and a purely asymptotic curve for the toe.")); },
-				{ f4{ 1.f, 0.f, 2.f, 0.3f }, f4{ 0.8f, 0.7f, 0.f, 0.f } } },
+				{ f4{ 1.f, 0.f, 2.f, 0.3f }, f4{ 0.8f, 0.7f, 0.f, 0.f } }, {} },
 
 			{ "Uchimura/Grand Turismo Curve"sv, "UchimuraFilmic"sv,
 				T(TKEY("tonemapper.uchimura_filmic.description"),
@@ -202,7 +430,7 @@ struct TonemapperInfo
 					ImGui::SliderFloat(T(TKEY("black_tightness_shape"), "Black Tightness Shape"), &params[1].y, 1.f, 3.f, "%.2f");
 					ImGui::SliderFloat(T(TKEY("black_tightness_offset"), "Black Tightness Offset"), &params[1].z, 0.f, 1.f, "%.2f");
 					drawHDRStatus(); },
-				{ f4{ 1.f, 1.f, 1.f, .22f }, f4{ 0.4f, 1.33f, 0.f, 0.f } } },
+				{ f4{ 1.f, 1.f, 1.f, .22f }, f4{ 0.4f, 1.33f, 0.f, 0.f } }, {} },
 
 			{ "AgX Minimal"sv, "AgxMinimal"sv,
 				T(TKEY("tonemapper.agx_minimal.description"),
@@ -215,17 +443,17 @@ struct TonemapperInfo
 					ImGui::SliderFloat(T(TKEY("power"), "Power"), &params[0].z, 0.f, 2.f, "%.2f");
 					ImGui::SliderFloat(T(TKEY("offset"), "Offset"), &params[0].w, -1.f, 1.f, "%.2f");
 					ImGui::SliderFloat(T(TKEY("saturation"), "Saturation"), &params[1].x, 0.f, 2.f, "%.2f"); },
-				{ f4{ 1.f, 1.f, 1.f, 0.f }, f4{ 1.f, 0.f, 0.f, 0.f } } },
+				{ f4{ 1.f, 1.f, 1.f, 0.f }, f4{ 1.f, 0.f, 0.f, 0.f } }, {} },
 
 			{ "Melon"sv, "MelonTonemap"sv,
 				T(TKEY("tonemapper.melon.description"), "Tonemapper designed by TripleMelon to fix the ACES issue of intense colour being shifted."), 0, 0, false, 0, 0,
 				[](CTP& params) { exposureSlider(&params[0].x); },
-				{ f4{ 1.f, 0.f, 0.f, 0.f } } },
+				{ f4{ 1.f, 0.f, 0.f, 0.f } }, {} },
 
 			{ "Kajiya"sv, "KajiyaTonemap"sv,
 				T(TKEY("tonemapper.kajiya.description"), "Tonemapper designed by Tomasz Stachowiak/Embark for their real time ray tracing engine Kajiya."), 0, 0, false, 0, 0,
 				[](CTP& params) { exposureSlider(&params[0].x); },
-				{ f4{ 1.f, 0.f, 0.f, 0.f } } },
+				{ f4{ 1.f, 0.f, 0.f, 0.f } }, {} },
 
 			{ "GT7"sv, "GT7ToneMapping"sv,
 				T(TKEY("tonemapper.gt7.description"), "Tonemapper designed for Gran Turismo 7."), 2, 2, true, 2, 2,
@@ -233,7 +461,7 @@ struct TonemapperInfo
 					exposureSlider(&params[0].x);
 					drawHDRStatus();
 				},
-				{ f4{ 1.f, 0.f, 1000.f, 0.f } } },
+				{ f4{ 1.f, 0.f, 1000.f, 0.f } }, {} },
 
 			{ "PsychoV"sv, "PsychoVTonemap"sv,
 				T(TKEY("tonemapper.psychov.description"), "PsychoV 30 tonemapper by Carlos Lopez, from RenoDX."),
@@ -255,7 +483,7 @@ struct TonemapperInfo
 						ImGui::TextUnformatted(T(TKEY("compression_tooltip"), "Finite-response compression power. 0 selects automatic compression; positive values select a manual power."));
 					drawHDRStatus();
 				},
-				{ f4{ 1.f, 1.f, 1.f, 1.f }, f4{ 1.f, 1.f, 1.f, 1.f } } },
+				{ f4{ 1.f, 1.f, 1.f, 1.f }, f4{ 1.f, 1.f, 1.f, 1.f } }, {} },
 
 			{ "Neutwo"sv, "NeutwoTonemap"sv,
 				T(TKEY("tonemapper.neutwo.description"), "Neutwo tonemapper by Carlos Lopez, from RenoDX."),
@@ -265,7 +493,7 @@ struct TonemapperInfo
 					ImGui::SliderFloat(T(TKEY("clip_point"), "Clip Point"), &params[0].y, 1.f, 100.f, "%.2f");
 					drawHDRStatus();
 				},
-				{ f4{ 1.f, 100.f, 0.f, 0.f } } },
+				{ f4{ 1.f, 100.f, 0.f, 0.f } }, {} },
 
 			{ "ACES"sv, "ACESTonemap"sv,
 				T(TKEY("tonemapper.aces.description"), "ACES RRT+ODT tonemapper implementation from RenoDX."),
@@ -275,7 +503,7 @@ struct TonemapperInfo
 					ImGui::SliderFloat(T(TKEY("min_luminance"), "Min Luminance"), &params[0].y, 0.0001f, 1.f, "%.4f");
 					drawHDRStatus();
 				},
-				{ f4{ 1.f, 0.0001f, 0.f, 0.f } } },
+				{ f4{ 1.f, 0.0001f, 0.f, 0.f } }, {} },
 
 			{ "Frostbite"sv, "FrostbiteTonemap"sv,
 				T(TKEY("tonemapper.frostbite.description"), "Frostbite HDR display mapping implementation from RenoDX, based on EA's Frostbite color grading and display presentation work."),
@@ -287,7 +515,7 @@ struct TonemapperInfo
 					ImGui::SliderFloat(T(TKEY("hue_correction"), "Hue Correction"), &params[0].w, 0.f, 1.f, "%.2f");
 					drawHDRStatus();
 				},
-				{ f4{ 1.f, 0.25f, 0.3f, 0.6f } } },
+				{ f4{ 1.f, 0.25f, 0.3f, 0.6f } }, {} },
 
 			{ "Hermite Spline"sv, "HermiteSplineTonemap"sv,
 				T(TKEY("tonemapper.hermite_spline.description"), "Hermite spline tonemapper by Musa, from RenoDX."),
@@ -297,7 +525,7 @@ struct TonemapperInfo
 					ImGui::SliderFloat(T(TKEY("white_clip"), "White Clip"), &params[0].y, 1.f, 500.f, "%.2f");
 					drawHDRStatus();
 				},
-				{ f4{ 1.f, 100.f, 0.f, 0.f } } }
+				{ f4{ 1.f, 100.f, 0.f, 0.f } }, {} }
 		};
 
 		static std::once_flag flag;
@@ -339,9 +567,7 @@ void ColorGrading::DrawSettings()
 		}
 
 		if (ImGui::TreeNode(T(TKEY("asc_cdl"), "ASC CDL"))) {
-			Util::ShiftSlider(T(TKEY("slope"), "Slope"), &settings.slope.x, 0.f, 2.f, "%.2f");
-			Util::ShiftSlider(T(TKEY("power"), "Power"), &settings.power.x, 0.f, 2.f, "%.2f");
-			Util::ShiftSlider(T(TKEY("offset"), "Offset"), &settings.cdlOffset.x, -1.f, 1.f, "%.2f");
+			DrawRGBAllControls(settings, GetAscCdlControls());
 			ImGui::TreePop();
 		}
 
@@ -364,21 +590,8 @@ void ColorGrading::DrawSettings()
 				{ 255, 35, 189 },
 			} };
 			static int hueId = 0;
-			if (ImGui::BeginTable("##HueTable", 7)) {
-				for (int i = 0; i < 7; i++) {
-					ImGui::TableNextColumn();
-
-					ImGui::PushID(i);
-					ImGui::PushStyleColor(ImGuiCol_Text, hues[i].Value);
-					{
-						Icons::FontGuard font(Icons::Family::FontAwesome);
-						ImGui::RadioButton(ICON_FA_SQUARE, &hueId, i);
-					}
-					ImGui::PopStyleColor();
-					ImGui::PopID();
-				}
-				ImGui::EndTable();
-			}
+			hueId = std::clamp(hueId, 0, static_cast<int>(ColorMixerHueCount) - 1);
+			DrawColorMixerSelectors(hueId);
 			ImGui::SliderFloat(T(TKEY("hue_shift"), "Hue Shift"), &settings.oklchColorMixer[hueId].x, -1.f, 1.f, "%.3f");
 			ImGui::SliderFloat(T(TKEY("vibrance"), "Vibrance"), &settings.oklchColorMixer[hueId].y, 0.f, 3.f, "%.3f");
 			ImGui::SliderFloat(T(TKEY("brightness"), "Brightness"), &settings.oklchColorMixer[hueId].z, -1.f, 1.f, "%.3f");
@@ -386,29 +599,21 @@ void ColorGrading::DrawSettings()
 		}
 
 		if (ImGui::TreeNode(T(TKEY("shadows_midtones_highlights"), "Shadows/Midtones/Highlights"))) {
-			Util::ShiftSlider(T(TKEY("shadows_gain"), "Shadows Gain"), &settings.shadowsGain.x, 0.f, 2.f, "%.3f");
-			Util::ShiftSlider(T(TKEY("shadows_offset"), "Shadows Offset"), &settings.shadowsOffset.x, -0.5f, 0.5f, "%.3f");
-			Util::ShiftSlider(T(TKEY("midtones_gain"), "Midtones Gain"), &settings.midtonesGain.x, 0.f, 2.f, "%.3f");
-			Util::ShiftSlider(T(TKEY("midtones_offset"), "Midtones Offset"), &settings.midtonesOffset.x, -0.5f, 0.5f, "%.3f");
-			Util::ShiftSlider(T(TKEY("highlights_gain"), "Highlights Gain"), &settings.highlightsGain.x, 0.f, 2.f, "%.3f");
-			Util::ShiftSlider(T(TKEY("highlights_offset"), "Highlights Offset"), &settings.highlightsOffset.x, -0.5f, 0.5f, "%.3f");
+			DrawRGBAllControls(settings, GetShadowsMidtonesHighlightsControls());
 			ImGui::InputFloat2(T(TKEY("shadows_start_end"), "Shadows Start/End"), &settings.shadowsHighlightsRange.x, "%.3f");
 			ImGui::InputFloat2(T(TKEY("highlights_start_end"), "Highlights Start/End"), &settings.shadowsHighlightsRange.z, "%.3f");
 			ImGui::TreePop();
 		}
 
 		if (ImGui::TreeNode(T(TKEY("contrast"), "Contrast"))) {
-			Util::ShiftSlider(T(TKEY("contrast"), "Contrast"), &settings.contrast.x, 0.f, 2.f, "%.3f");
-			Util::ShiftSlider(T(TKEY("pivot"), "Pivot"), &settings.pivot.x, 0.f, 1.f, "%.3f");
+			DrawRGBAllControls(settings, GetContrastControls());
 			ImGui::TreePop();
 		}
 
 		ImGui::Spacing();
 		ImGui::TextDisabled("%s", T(TKEY("post_tonemapping_settings"), "Post-Tonemapping Settings"));
 		if (ImGui::TreeNode(T(TKEY("lift_gamma_gain"), "Lift Gamma Gain"))) {
-			ImGui::DragFloat4(T(TKEY("lift"), "Lift"), &settings.lift.x, 1e-3f, -1.f, 1.f, "%.3f");
-			ImGui::DragFloat4(T(TKEY("gamma"), "Gamma"), &settings.gamma.x, 1e-3f, -1.5f, 1.5f, "%.3f");
-			ImGui::DragFloat4(T(TKEY("gain"), "Gain"), &settings.gain.x, 1e-3f, 0.f, 2.f, "%.3f");
+			DrawStoredAllRGBControls(settings, GetLiftGammaGainControls());
 			ImGui::TreePop();
 		}
 	}
@@ -433,45 +638,55 @@ void ColorGrading::DrawSettings()
 		} else {
 			auto& tonemappers = TonemapperInfo::GetTonemappers();
 
-			ImGui::BeginDisabled(SceneWidgetInterceptor::IsArmed());
-			if (ImGui::BeginCombo(T(TKEY("tonemapper"), "Tonemapper"), tonemappers[tonemapperType].name.data(), ImGuiComboFlags_HeightLargest)) {
-				for (int i = 0; i < (int)tonemappers.size(); ++i) {
-					ImGui::PushID(i);
-					const bool selected = i == tonemapperType;
-					const bool supportsHDR = tonemappers[i].supportsHDR;
-					const char* tonemapperName = tonemappers[i].name.data();
+			if (SettingsControl::StringChoice(T(TKEY("tonemapper"), "Tonemapper"), settings.currentTonemapper,
+					[&](std::string& selectedName) {
+						const auto selectedEntry = std::ranges::find(tonemappers, selectedName, &TonemapperInfo::name);
+						const int selectedTonemapper = selectedEntry == tonemappers.end() ? tonemapperType : static_cast<int>(selectedEntry - tonemappers.begin());
+						bool changed = false;
+						if (ImGui::BeginCombo(T(TKEY("tonemapper"), "Tonemapper"), tonemappers[selectedTonemapper].name.data(), ImGuiComboFlags_HeightLargest)) {
+							for (int i = 0; i < (int)tonemappers.size(); ++i) {
+								ImGui::PushID(i);
+								const bool selected = i == selectedTonemapper;
+								const bool supportsHDR = tonemappers[i].supportsHDR;
+								const char* tonemapperName = tonemappers[i].name.data();
 
-					const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
-					const ImVec2 nameSize = ImGui::CalcTextSize(tonemapperName);
-					const float badgeW = Util::MeasureHdrSdrCapabilityPillWidth(supportsHDR);
-					const float rowW = nameSize.x + gap + badgeW;
+								const float gap = ImGui::GetStyle().ItemInnerSpacing.x;
+								const ImVec2 nameSize = ImGui::CalcTextSize(tonemapperName);
+								const float rowHeight = ImGui::GetFrameHeight();
+								const float rowWidth = std::max(ImGui::GetContentRegionAvail().x,
+									Util::GetSelectableTextInset() + nameSize.x + gap + Util::MeasureHdrSdrCapabilityPillWidth(supportsHDR) + ImGui::GetStyle().FramePadding.x);
 
-					if (Util::Selectable("##tm", selected, 0, ImVec2(rowW, 0))) {
-						tonemappers[tonemapperType].cached_settings = settings.tonemapParams;
-						settings.tonemapParams = tonemappers[i].cached_settings;
-						tonemapperType = i;
-						recompileFlag = true;
-					}
+								if (Util::RoundedSelectable("##tm", selected, ImGuiSelectableFlags_NoPadWithHalfSpacing, ImVec2(rowWidth, rowHeight))) {
+									selectedName = tonemappers[i].name;
+									changed = true;
+								}
 
-					{
-						const ImVec2 min = ImGui::GetItemRectMin();
-						const float rowH = ImGui::GetItemRectSize().y;
-						const float textY = min.y + (rowH - nameSize.y) * 0.5f;
-						ImGui::GetWindowDrawList()->AddText(ImVec2(min.x, textY), ImGui::GetColorU32(ImGuiCol_Text), tonemapperName);
-						Util::DrawHdrSdrCapabilityPillAt(ImVec2(min.x + nameSize.x + gap, min.y), rowH, supportsHDR);
-					}
+								{
+									const ImVec2 min = ImGui::GetItemRectMin();
+									const float rowH = ImGui::GetItemRectSize().y;
+									const float textX = min.x + Util::GetSelectableTextInset();
+									const float textY = Util::CenterTextTopY(min.y, rowH);
+									ImGui::GetWindowDrawList()->AddText(ImVec2(textX, textY), ImGui::GetColorU32(ImGuiCol_Text), tonemapperName);
+									Util::DrawHdrSdrCapabilityPillAt(ImVec2(textX + nameSize.x + gap, min.y), rowH, supportsHDR);
+								}
 
-					if (selected)
-						ImGui::SetItemDefaultFocus();
+								if (selected)
+									ImGui::SetItemDefaultFocus();
 
-					if (auto _tt = Util::HoverTooltipWrapper())
-						ImGui::Text(tonemappers[i].desc.data());
-					ImGui::PopID();
-				}
-				ImGui::EndCombo();
+								if (auto _tt = Util::HoverTooltipWrapper())
+									ImGui::TextUnformatted(tonemappers[i].desc.data());
+								ImGui::PopID();
+							}
+							ImGui::EndCombo();
+						}
+						return changed;
+					})) {
+				tonemappers[tonemapperType].cached_settings = settings.tonemapParams;
+				ResolveTonemapperFromSettings();
+				settings.tonemapParams = tonemappers[tonemapperType].cached_settings;
+				recompileFlag = true;
 			}
-			ImGui::EndDisabled();
-			ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+			Util::SameLineIfFits(Util::MeasureHdrSdrCapabilityPillWidth(tonemappers[tonemapperType].supportsHDR));
 			Util::DrawHdrSdrCapabilityPill(tonemappers[tonemapperType].supportsHDR);
 			Util::SettingHint(tonemappers[tonemapperType].desc.data(), false);
 			ImGui::Spacing();
@@ -486,7 +701,7 @@ void ColorGrading::DrawSettings()
 				ImGui::Spacing();
 			}
 
-			ImGui::BeginDisabled(SceneWidgetInterceptor::IsArmed());
+			ImGui::BeginDisabled(SettingsControl::IsReplicating());
 			if (Util::LabeledButton("##ResetTonemapper", Icons::TI(MenuIcons::kRestore), T(TKEY("reset"), "Reset")))
 				settings.tonemapParams = tonemappers[tonemapperType].default_settings;
 			ImGui::EndDisabled();
@@ -504,7 +719,7 @@ void ColorGrading::DrawSettings()
 			curveReadbackRequestFrame = static_cast<int64_t>(globals::state->frameCount);
 
 			if (settings.skipLUT) {
-				ImGui::TextDisabled(T(TKEY("curve_preview_requires_lut"), "Enable LUT generation to see curve preview (uncheck 'Skip LUT')"));
+				ImGui::TextDisabled("%s", T(TKEY("curve_preview_requires_lut"), "Enable LUT generation to see curve preview (uncheck 'Skip LUT')"));
 			} else {
 				// Determine Y-axis max from data
 				float yMax = 1.f;
@@ -517,8 +732,12 @@ void ColorGrading::DrawSettings()
 				}
 
 				// Plot area
+				const float uiScale = Util::GetUIScale();
+				constexpr float kCurvePreviewHeight = 180.f;
+				const float lineThickness = uiScale;
+				const float curveThickness = 1.5f * uiScale;
 				float plotW = ImGui::GetContentRegionAvail().x;
-				float plotH = 180.f;
+				float plotH = kCurvePreviewHeight * uiScale;
 				ImVec2 canvasPos = ImGui::GetCursorScreenPos();
 				ImVec2 canvasSize = { plotW, plotH };
 				ImGui::InvisibleButton("##curve_canvas", canvasSize);
@@ -528,18 +747,18 @@ void ColorGrading::DrawSettings()
 
 				// Background
 				dl->AddRectFilled(canvasPos, { canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y }, ImGui::GetColorU32(IM_COL32(20, 20, 20, 255)));
-				dl->AddRect(canvasPos, { canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y }, ImGui::GetColorU32(IM_COL32(80, 80, 80, 255)));
+				dl->AddRect(canvasPos, { canvasPos.x + canvasSize.x, canvasPos.y + canvasSize.y }, ImGui::GetColorU32(IM_COL32(80, 80, 80, 255)), 0.f, 0, lineThickness);
 
 				// Grid lines
 				auto gridColor = ImGui::GetColorU32(IM_COL32(50, 50, 50, 255));
 				for (int g = 1; g <= 3; g++) {
 					float gy = canvasPos.y + canvasSize.y * (1.f - (float)g / 4.f);
-					dl->AddLine({ canvasPos.x, gy }, { canvasPos.x + canvasSize.x, gy }, gridColor);
+					dl->AddLine({ canvasPos.x, gy }, { canvasPos.x + canvasSize.x, gy }, gridColor, lineThickness);
 				}
 				// Vertical grid at input = 1.0
 				{
 					float gx = canvasPos.x + canvasSize.x * (1.f / CurveMaxInput);
-					dl->AddLine({ gx, canvasPos.y }, { gx, canvasPos.y + canvasSize.y }, gridColor);
+					dl->AddLine({ gx, canvasPos.y }, { gx, canvasPos.y + canvasSize.y }, gridColor, lineThickness);
 				}
 
 				// Identity line (input = output, clamped to plot range)
@@ -549,7 +768,7 @@ void ColorGrading::DrawSettings()
 					float y0 = canvasPos.y + canvasSize.y;
 					float x1 = canvasPos.x + canvasSize.x * identityEndX;
 					float y1 = canvasPos.y + canvasSize.y * (1.f - std::min(1.f, yMax) / yMax);
-					dl->AddLine({ x0, y0 }, { x1, y1 }, ImGui::GetColorU32(IM_COL32(80, 80, 80, 128)));
+					dl->AddLine({ x0, y0 }, { x1, y1 }, ImGui::GetColorU32(IM_COL32(80, 80, 80, 128)), lineThickness);
 				}
 
 				// Draw RGB curves
@@ -559,7 +778,7 @@ void ColorGrading::DrawSettings()
 						float x1 = canvasPos.x + canvasSize.x * ((float)(i + 1) / (CurveSamples - 1));
 						float y0 = canvasPos.y + canvasSize.y * (1.f - std::clamp(data[i] / yMax, 0.f, 1.f));
 						float y1 = canvasPos.y + canvasSize.y * (1.f - std::clamp(data[i + 1] / yMax, 0.f, 1.f));
-						dl->AddLine({ x0, y0 }, { x1, y1 }, ImGui::GetColorU32(color), 1.5f);
+						dl->AddLine({ x0, y0 }, { x1, y1 }, ImGui::GetColorU32(color), curveThickness);
 					}
 				};
 
@@ -575,7 +794,7 @@ void ColorGrading::DrawSettings()
 					float preValue = t * CurveMaxInput;
 
 					// Vertical cursor line
-					dl->AddLine({ mousePos.x, canvasPos.y }, { mousePos.x, canvasPos.y + canvasSize.y }, ImGui::GetColorU32(IM_COL32(200, 200, 200, 100)));
+					dl->AddLine({ mousePos.x, canvasPos.y }, { mousePos.x, canvasPos.y + canvasSize.y }, ImGui::GetColorU32(IM_COL32(200, 200, 200, 100)), lineThickness);
 
 					ImGui::BeginTooltip();
 					ImGui::Text(T(TKEY("curve_preview_pre"), "Pre:  %.3f"), preValue);
@@ -595,7 +814,17 @@ void ColorGrading::DrawSettings()
 	}
 
 	ImGui::SeparatorText(T(TKEY("game_color_grading"), "Game Color Grading"));
-	ImGui::SliderFloat3(T(TKEY("cinematic_blend"), "Cinematic Blend"), &settings.gameCinematicBlend.x, 0.f, 1.f, "%.3f");
+	const std::array cinematicBlendLabels = {
+		T(TKEY("saturation_short"), "SAT"),
+		T(TKEY("brightness_short"), "BRT"),
+		T(TKEY("contrast_short"), "CON")
+	};
+	PostProcessingUI::LabeledSliderFloat3(
+		T(TKEY("cinematic_blend"), "Cinematic Blend"),
+		&settings.gameCinematicBlend.x,
+		cinematicBlendLabels,
+		0.f,
+		1.f);
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::TextUnformatted(T(TKEY("cinematic_blend_tooltip"), "Saturation, Brightness and Contrast."));
 	ImGui::SliderFloat(T(TKEY("fade_blend"), "Fade Blend"), &settings.gameFadeBlend, 0.f, 1.f, "%.3f");
@@ -615,9 +844,9 @@ void ColorGrading::DrawSettings()
 			bool invertLog = settings.invertLog;
 			if (settings.enableTonemap)
 				invertLog = true;
-			const SceneWidgetInterceptor::ProxyScope proxy(&settings.invertLog, 1.0f);
+			const SettingsControl::ProxyScope proxy(&settings.invertLog, 1.0f);
 			ImGui::BeginDisabled(settings.enableTonemap);
-			if (ImGui::Checkbox(T(TKEY("convert_log_to_linear_after_hdr_color_grading"), "Convert Log to Linear After HDR Color Grading"), &invertLog) && !SceneWidgetInterceptor::IsArmed())
+			if (ImGui::Checkbox(T(TKEY("convert_log_to_linear_after_hdr_color_grading"), "Convert Log to Linear After HDR Color Grading"), &invertLog) && !SettingsControl::IsReplicating())
 				settings.invertLog = invertLog;
 			ImGui::EndDisabled();
 		}
@@ -626,7 +855,7 @@ void ColorGrading::DrawSettings()
 			T(TKEY("log_type_arrilogc4"), "ARRILogC4"),
 			T(TKEY("log_type_sonyslog3"), "SonySLog3"),
 		};
-		ImGui::Combo(T(TKEY("log_type"), "Log Type"), (int*)&settings.logType, logTypes, IM_ARRAYSIZE(logTypes));
+		Util::Combo(T(TKEY("log_type"), "Log Type"), &settings.logType, logTypes);
 	}
 
 	ImGui::SeparatorText(T(TKEY("color_space_transform"), "Color Space Transform"));
@@ -639,15 +868,16 @@ void ColorGrading::DrawSettings()
 		constexpr int kSDRColorSpace = 0;  // sRGB / BT709 gamut
 		const int outputColorSpace = hdrEnabled ? kHDRColorSpace : kSDRColorSpace;
 
-		const bool wideGamutActive = globals::features::linearLighting.IsACEScgActive();
+		auto& linearLighting = globals::features::linearLighting;
+		const bool wideGamutActive = linearLighting.settings.enableACEScg && linearLighting.IsLinearLightingActive();
 		const char* inputSpaceName = wideGamutActive ? spaces[5] : spaces[0];
 		ImGui::TextDisabled(T(TKEY("input_color_space"), "Input Color Space: %s (%s)"), inputSpaceName, wideGamutActive ? T(TKEY("input_color_space_auto_detected"), "auto-detected from Linear Lighting ACEScg") : T(TKEY("input_color_space_fixed"), "fixed"));
-		ImGui::Combo(T(TKEY("working_color_space"), "Working Color Space"), &settings.processColorSpace, spaces.data(), (int)spaces.size());
+		Util::Combo(T(TKEY("working_color_space"), "Working Color Space"), &settings.processColorSpace, spaces);
 		ImGui::TextDisabled(T(TKEY("output_color_space"), "Output Color Space: %s (auto from HDR Display)"), spaces[outputColorSpace]);
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::TextUnformatted(T(TKEY("output_color_space_tooltip"), "Output switches automatically: SDR -> sRGB, HDR -> BT2020."));
 
-		UpdateColorSpaceTransforms(hdrEnabled);
+		UpdateColorSpaceTransforms(hdrEnabled, wideGamutActive ? Gamut::ACEScg : Gamut::Rec709);
 	}
 
 	ImGui::Spacing();
@@ -662,7 +892,39 @@ void ColorGrading::RestoreDefaultSettings()
 {
 	settings = {};
 	TonemapperInfo::GetDefaultParams(tonemapperType, settings.tonemapParams);
+	settings.currentTonemapper = TonemapperInfo::GetTonemappers()[tonemapperType].name.data();
 	recompileFlag = true;
+}
+
+void ColorGrading::ResolveTonemapperFromSettings()
+{
+	auto& tonemappers = TonemapperInfo::GetTonemappers();
+	if (auto it = std::ranges::find_if(tonemappers, [&](TonemapperInfo& x) { return settings.currentTonemapper == x.name; });
+		it != tonemappers.end()) {
+		tonemapperType = static_cast<int>(it - tonemappers.begin());
+		if (it->name == "PsychoV"sv) {
+			auto& params = settings.tonemapParams;
+			// PsychoV 17 saves only carried exposure; PsychoV 30 divides by contrast.
+			if (params[0].w <= 0.f) {
+				const float exposure = params[0].x;
+				params = it->default_settings;
+				params[0].x = exposure;
+			}
+			// The shader trusts its inputs: hand-edited values past the slider ranges (e.g. Shadows > 2
+			// flips a pow() exponent negative) blow up near black, so clamp to the slider ranges.
+			params[0].y = std::clamp(params[0].y, 0.f, 2.f);
+			params[0].z = std::clamp(params[0].z, 0.f, 2.f);
+			params[0].w = std::clamp(params[0].w, 0.01f, 2.f);
+			params[1].x = std::clamp(params[1].x, 0.f, 2.f);
+			params[1].y = std::clamp(params[1].y, 0.f, 2.f);
+			params[1].z = std::clamp(params[1].z, 0.f, 1.f);
+			params[1].w = std::clamp(params[1].w, 0.f, 2.f);
+		}
+		return;
+	}
+
+	TonemapperInfo::GetDefaultParams(tonemapperType, settings.tonemapParams);
+	settings.currentTonemapper = tonemappers[tonemapperType].name.data();
 }
 
 void ColorGrading::ApplyContextualDefaults(json& a_settings) const
@@ -696,32 +958,7 @@ void ColorGrading::LoadSettings(json& o_json)
 		settings = o_json;
 		auto& spaces = getAvailableColorSpaces();
 		settings.processColorSpace = std::clamp(settings.processColorSpace, 0, static_cast<int>(spaces.size()) - 1);
-
-		auto& tonemappers = TonemapperInfo::GetTonemappers();
-		if (auto it = std::ranges::find_if(tonemappers, [&](TonemapperInfo& x) { return settings.currentTonemapper == x.name; });
-			it != tonemappers.end()) {
-			tonemapperType = (int)(it - tonemappers.begin());
-			if (it->name == "PsychoV"sv) {
-				auto& params = settings.tonemapParams;
-				// PsychoV 17 saves only carried exposure; PsychoV 30 divides by contrast.
-				if (params[0].w <= 0.f) {
-					const float exposure = params[0].x;
-					params = it->default_settings;
-					params[0].x = exposure;
-				}
-				// The shader trusts its inputs: hand-edited values past the slider ranges (e.g. Shadows > 2
-				// flips a pow() exponent negative) blow up near black, so clamp to the slider ranges.
-				params[0].y = std::clamp(params[0].y, 0.f, 2.f);
-				params[0].z = std::clamp(params[0].z, 0.f, 2.f);
-				params[0].w = std::clamp(params[0].w, 0.01f, 2.f);
-				params[1].x = std::clamp(params[1].x, 0.f, 2.f);
-				params[1].y = std::clamp(params[1].y, 0.f, 2.f);
-				params[1].z = std::clamp(params[1].z, 0.f, 1.f);
-				params[1].w = std::clamp(params[1].w, 0.f, 2.f);
-			}
-		} else {
-			TonemapperInfo::GetDefaultParams(tonemapperType, settings.tonemapParams);
-		}
+		ResolveTonemapperFromSettings();
 	} catch (const json::exception& e) {
 		logger::error("Failed to load Color Grading settings: {}", e.what());
 		RestoreDefaultSettings();
@@ -747,6 +984,10 @@ void ColorGrading::LoadSettings(json& o_json)
 void ColorGrading::SaveSettings(json& o_json)
 {
 	auto& tonemappers = TonemapperInfo::GetTonemappers();
+	// tonemapperType is only ever set by validated lookups, but re-validate before
+	// indexing anyway -- an out-of-range value here is an unchecked read, not a throw.
+	if (tonemapperType < 0 || tonemapperType >= static_cast<int>(tonemappers.size()))
+		ResolveTonemapperFromSettings();
 	settings.currentTonemapper = tonemappers[tonemapperType].name.data();
 	o_json = settings;
 
@@ -761,24 +1002,23 @@ void ColorGrading::SaveSettings(json& o_json)
 	o_json["ODRT2"] = part2;
 }
 
-void ColorGrading::UpdateColorSpaceTransforms(bool hdrEnabled)
+void ColorGrading::UpdateColorSpaceTransforms(bool hdrEnabled, Gamut inputGamut)
 {
 	auto& spaces = getAvailableColorSpaces();
 	settings.processColorSpace = std::clamp(settings.processColorSpace, 0, static_cast<int>(spaces.size()) - 1);
 
 	auto& tonemappers = TonemapperInfo::GetTonemappers();
 
-	// Auto-detect input color space: ACEScg when wide gamut mode is active, otherwise sRGB
-	const bool wideGamutActive = globals::features::linearLighting.IsACEScgActive();
-	const int kInputColorSpace = wideGamutActive ? 5 : 0;  // 5 = ACEScg, 0 = sRGB
-	constexpr int kHDRColorSpace = 2;                      // BT2020
-	constexpr int kSDRColorSpace = 0;                      // sRGB / BT709 gamut
+	constexpr int kHDRColorSpace = 2;
+	constexpr int kSDRColorSpace = 0;
+	constexpr int kACEScgColorSpace = 5;
+	constexpr int kXYZColorSpace = 4;
+	const int inputColorSpace = inputGamut == Gamut::ACEScg ? kACEScgColorSpace : inputGamut == Gamut::Rec2020 ? kHDRColorSpace :
+	                                                                                                             kSDRColorSpace;
 	const int outputColorSpace = hdrEnabled ? kHDRColorSpace : kSDRColorSpace;
-	// OpenDRT consumes XYZ D65 and outputs linear Rec.709 (SDR) or Rec.2020 (HDR).
-	// Bypassing tonemapping keeps both intermediate spaces in the working gamut.
 	const int tonemapInputSpace =
 		!settings.enableTonemap ? settings.processColorSpace :
-		settings.useOpenDrt     ? 4 :
+		settings.useOpenDrt     ? kXYZColorSpace :
 								  ((hdrEnabled && tonemappers[tonemapperType].supportsHDR) ?
 										  tonemappers[tonemapperType].nativeInputSpaceHDR :
 										  tonemappers[tonemapperType].nativeInputSpace);
@@ -797,7 +1037,7 @@ void ColorGrading::UpdateColorSpaceTransforms(bool hdrEnabled)
 		};
 	};
 
-	storeMatrix(getWhiteAdaptedRGBMatrix(spaces[kInputColorSpace], spaces[settings.processColorSpace]), inputToWorkingMatrix);
+	storeMatrix(getWhiteAdaptedRGBMatrix(spaces[inputColorSpace], spaces[settings.processColorSpace]), inputToWorkingMatrix);
 	storeMatrix(getWhiteAdaptedRGBMatrix(spaces[settings.processColorSpace], spaces[tonemapInputSpace]), workingToTonemapMatrix);
 	storeMatrix(getWhiteAdaptedRGBMatrix(spaces[tonemapOutputSpace], spaces[outputColorSpace]), tonemapToOutputMatrix);
 }
@@ -807,9 +1047,11 @@ void ColorGrading::SetupResources()
 	auto device = globals::d3d::device;
 	auto context = globals::d3d::context;
 
+	ResolveTonemapperFromSettings();
+
 	logger::debug("Creating buffers...");
 	{
-		colorCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<ColorCB>());
+		colorCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<ColorCB>(), "Post Processing Color Grading CB");
 	}
 
 	logger::debug("Creating 2D textures...");
@@ -838,7 +1080,7 @@ void ColorGrading::SetupResources()
 			.Texture3D = { .MipSlice = 0, .FirstWSlice = 0, .WSize = lutTexDesc.Depth }
 		};
 
-		texLUT = std::make_unique<Texture3D>(lutTexDesc);
+		texLUT = std::make_unique<Texture3D>(lutTexDesc, "Post Processing Color Grading LUT");
 		lutValid = false;
 		texLUT->CreateSRV(lutSrvDesc);
 		texLUT->CreateUAV(lutUavDesc);
@@ -856,6 +1098,7 @@ void ColorGrading::SetupResources()
 			.MaxLOD = D3D11_FLOAT32_MAX
 		};
 		DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, linearSampler.put()));
+		Util::SetResourceName(linearSampler.get(), "Post Processing Color Grading Linear Sampler");
 	}
 
 	// Curve preview textures: 256x1 ramp for GPU-based curve evaluation
@@ -883,10 +1126,10 @@ void ColorGrading::SetupResources()
 			.Texture2D = { .MipSlice = 0 }
 		};
 
-		texCurveInput = eastl::make_unique<Texture2D>(curveTexDesc);
+		texCurveInput = eastl::make_unique<Texture2D>(curveTexDesc, "Post Processing Color Grading Curve Input");
 		texCurveInput->CreateSRV(curveSrvDesc);
 
-		texCurveOutput = eastl::make_unique<Texture2D>(curveTexDesc);
+		texCurveOutput = eastl::make_unique<Texture2D>(curveTexDesc, "Post Processing Color Grading Curve Output");
 		texCurveOutput->CreateSRV(curveSrvDesc);
 		texCurveOutput->CreateRTV(curveRtvDesc);
 
@@ -908,51 +1151,30 @@ void ColorGrading::SetupResources()
 		stagingDesc.Usage = D3D11_USAGE_STAGING;
 		stagingDesc.BindFlags = 0;
 		stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-		device->CreateTexture2D(&stagingDesc, nullptr, curveStaging.put());
+		DX::ThrowIfFailed(device->CreateTexture2D(&stagingDesc, nullptr, curveStaging.put()));
+		Util::SetResourceName(curveStaging.get(), "Post Processing Color Grading Curve Staging");
 	}
 
 	CompileShaders();
 }
 
-/** @brief Binds the grading constants to VS slot 1 (the grading VS reads them) and restores the previous buffer on scope exit. */
-static auto BindVertexConstants(ID3D11DeviceContext* context, ID3D11Buffer* constants)
-{
-	// RasterPass does not save VS constant buffers.
-	winrt::com_ptr<ID3D11Buffer> previous;
-	context->VSGetConstantBuffers(1, 1, previous.put());
-	context->VSSetConstantBuffers(1, 1, &constants);
-	return SKSE::stl::scope_exit([context, previous] {
-		auto* previousBuffer = previous.get();
-		context->VSSetConstantBuffers(1, 1, &previousBuffer);
-	});
-}
-
 void ColorGrading::ReleaseActiveShaders()
 {
 	BumpShaderGeneration();
-	const auto shaderPtrs = std::array{ &colorgradingPS };
-	const auto computeShaderPtrs = std::array{ &lutgenCS };
-
-	std::lock_guard lock(shaderMutex);
-	if (colorgradingVS) {
-		colorgradingVS->Release();
-		colorgradingVS.detach();
+	{
+		std::lock_guard lock(shaderMutex);
+		Util::ClearShaders<ID3D11ComputeShader>({ lutgenCS });
+		Util::ClearShaders<ID3D11VertexShader>({ colorgradingVS });
+		Util::ClearShaders<ID3D11PixelShader>({ colorgradingPS, colorgradingMirrorPS });
 	}
-	for (auto shader : shaderPtrs)
-		if ((*shader)) {
-			(*shader)->Release();
-			shader->detach();
-		}
-	for (auto shader : computeShaderPtrs)
-		if ((*shader)) {
-			(*shader)->Release();
-			shader->detach();
-		}
 }
 
 void ColorGrading::ClearShaderCache()
 {
 	ReleaseActiveShaders();
+	// Explicit "Recompile Shaders" / force path: wipe ColorGrading disk variants so
+	// source edits and define changes are rebuilt from scratch.
+	globals::shaderCache->ClearStandaloneComputeCache(L"PostProcessing/ColorGrading");
 	CompileShaders();
 }
 
@@ -982,12 +1204,29 @@ void ColorGrading::CompileShaders()
 	};
 	const std::vector<PixelShaderCompileInfo> rasterInfos = {
 		{ &colorgradingPS, "colorgrading.hlsl", { { "TONEMAP_FUNC", tonemapFuncName } }, "PSColorGrading" },
+		{ &colorgradingMirrorPS, "colorgrading.hlsl", { { "TONEMAP_FUNC", tonemapFuncName } }, "PSColorGradingMirror" },
 	};
-
 	CompileRasterShadersAsync(L"Data\\Shaders\\PostProcessing\\ColorGrading", vertexInfos, rasterInfos);
 
 	recompileFlag = false;
 	curveNeedsUpdate = true;  // shader changed, curve must update
+}
+
+bool ColorGrading::IsReadyForTonemapping() const
+{
+	std::lock_guard lock(shaderMutex);
+	return !recompileFlag && colorgradingVS && colorgradingPS && lutgenCS;
+}
+
+PostProcessFeature::Gamut ColorGrading::GetDisplayGamut() const
+{
+	const auto& hdr = globals::features::hdrDisplay;
+	return hdr.loaded && hdr.settings.enableHDR ? Gamut::Rec2020 : Gamut::Rec709;
+}
+
+void ColorGrading::Draw(TextureInfo& inout_tex)
+{
+	DrawToTarget(inout_tex, {}, nullptr);
 }
 
 bool ColorGrading::PrepareDraw()
@@ -995,10 +1234,12 @@ bool ColorGrading::PrepareDraw()
 	if (recompileFlag)
 		ReloadActiveShaders();
 
-	return owner && AllShadersReady({ &colorgradingVS }) && AllShadersReady({ &colorgradingPS }) && AllShadersReady({ &lutgenCS });
+	if (!owner || !AllShadersReady({ &colorgradingVS }) || !AllShadersReady({ &colorgradingPS }) || !AllShadersReady({ &lutgenCS }))
+		return false;
+	return !settings.enableTonemap || globals::state->GetTonemapOwner() == State::TonemapOwner::kPostProcessing;
 }
 
-void ColorGrading::UpdateConstantsAndLUT()
+void ColorGrading::UpdateConstantsAndLUT(Gamut inputGamut)
 {
 	auto context = globals::d3d::context;
 	auto& pp = globals::features::postProcessing;
@@ -1006,7 +1247,7 @@ void ColorGrading::UpdateConstantsAndLUT()
 	RE::ImageSpaceData imageSpaceData = pp.imageSpaceManager->gameISData;
 	auto& hdr = globals::features::hdrDisplay;
 	const bool hdrEnabled = hdr.loaded && hdr.settings.enableHDR;
-	UpdateColorSpaceTransforms(hdrEnabled);
+	UpdateColorSpaceTransforms(hdrEnabled, inputGamut);
 
 	// Always compute XYZ matrices for white balance
 	{
@@ -1025,8 +1266,21 @@ void ColorGrading::UpdateConstantsAndLUT()
 
 	ColorCB colorCBData = {
 		.asccdl = { settings.slope, settings.power, settings.cdlOffset },
-		.liftgammagain = { settings.lift, settings.gamma, settings.gain },
+		.liftgammagain = { PackLiftGammaGainAllRGB(settings.lift, ZeroAllNeutral),
+			PackLiftGammaGainAllRGB(settings.gamma, ZeroAllNeutral),
+			PackLiftGammaGainAllRGB(settings.gain, UnitAllNeutral) },
 		.inOutGamma = settings.inOutGamma,
+		.inputLuminance = [&]() {
+			static const auto luminanceVectors = []() {
+				constexpr std::array spaces{ "sRGB", "ACEScg", "BT2020" };
+				std::array<float4, spaces.size()> vectors;
+				for (size_t i = 0; i < spaces.size(); ++i) {
+					const auto toXYZ = getRGBMatrix(spaces[i], "XYZ");
+					vectors[i] = float4{ toXYZ(1, 0), toXYZ(1, 1), toXYZ(1, 2), 0.f };
+				}
+				return vectors;
+			}();
+			return luminanceVectors[static_cast<size_t>(inputGamut)]; }(),
 		.oklchSaturation = settings.oklchSaturation,
 		.oklchColorMixer = { settings.oklchColorMixer[0], settings.oklchColorMixer[1], settings.oklchColorMixer[2], settings.oklchColorMixer[3], settings.oklchColorMixer[4], settings.oklchColorMixer[5], settings.oklchColorMixer[6] },
 		.contrast = settings.contrast,
@@ -1042,14 +1296,15 @@ void ColorGrading::UpdateConstantsAndLUT()
 		.tonemapToOutput = { float4{ tonemapToOutputMatrix[0].x, tonemapToOutputMatrix[0].y, tonemapToOutputMatrix[0].z, 0.f }, float4{ tonemapToOutputMatrix[1].x, tonemapToOutputMatrix[1].y, tonemapToOutputMatrix[1].z, 0.f }, float4{ tonemapToOutputMatrix[2].x, tonemapToOutputMatrix[2].y, tonemapToOutputMatrix[2].z, 0.f } },
 		.workingToXYZ = { float4{ workingToXYZMatrix[0].x, workingToXYZMatrix[0].y, workingToXYZMatrix[0].z, 0.f }, float4{ workingToXYZMatrix[1].x, workingToXYZMatrix[1].y, workingToXYZMatrix[1].z, 0.f }, float4{ workingToXYZMatrix[2].x, workingToXYZMatrix[2].y, workingToXYZMatrix[2].z, 0.f } },
 		.xyzToWorking = { float4{ xyzToWorkingMatrix[0].x, xyzToWorkingMatrix[0].y, xyzToWorkingMatrix[0].z, 0.f }, float4{ xyzToWorkingMatrix[1].x, xyzToWorkingMatrix[1].y, xyzToWorkingMatrix[1].z, 0.f }, float4{ xyzToWorkingMatrix[2].x, xyzToWorkingMatrix[2].y, xyzToWorkingMatrix[2].z, 0.f } },
-		.workingWhitePoint = float4{ 0.3127f, 0.3290f, 0.f, 0.f },  // XYZ matrices are adapted to D65.
+		.workingWhitePoint = [&]() {
+			const auto whitePoint = getWhitePoint("XYZ");
+			return float4{ whitePoint.x, whitePoint.y, 0.f, 0.f }; }(),
 		.shadowsOffset = settings.shadowsOffset,
 		.midtonesOffset = settings.midtonesOffset,
 		.highlightsOffset = settings.highlightsOffset,
 		.cinematic = float4{ std::lerp(1.f, imageSpaceData.baseData.cinematic.saturation, settings.gameCinematicBlend.x), std::lerp(1.f, imageSpaceData.baseData.cinematic.brightness, settings.gameCinematicBlend.y), std::lerp(1.f, imageSpaceData.baseData.cinematic.contrast, settings.gameCinematicBlend.z), imageSpaceData.baseAmount },
 		.fade = float4{ imageSpaceData.modData.data[RE::ImageSpaceModData::kFadeR], imageSpaceData.modData.data[RE::ImageSpaceModData::kFadeG], imageSpaceData.modData.data[RE::ImageSpaceModData::kFadeB], imageSpaceData.modData.data[RE::ImageSpaceModData::kFadeAmount] * settings.gameFadeBlend },
 		.tint = float4{ imageSpaceData.baseData.tint.color.red, imageSpaceData.baseData.tint.color.green, imageSpaceData.baseData.tint.color.blue, imageSpaceData.baseData.tint.amount * settings.gameTintBlend },
-		// Tonemappers and their gamut matrices require scene-linear input.
 		.logType = settings.useLog ? ((1u << settings.logType) | ((settings.invertLog || settings.enableTonemap) ? (1u << 3u) : 0u)) : 0u,
 		.skipLDR = settings.skipLDR,
 		.skipLUT = settings.skipLUT,
@@ -1075,13 +1330,17 @@ void ColorGrading::UpdateConstantsAndLUT()
 		memcpy(prevCurveCB.data(), &colorCBData, sizeof(ColorCB));
 	}
 
-	// The LUT depends only on ColorCB and the generator shader, so regenerate it only when either changed.
+	ID3D11Buffer* cb = colorCB->CB();
+	context->CSSetConstantBuffers(1, 1, &cb);
+
+	std::array<ID3D11SamplerState*, 1> samplers = { linearSampler.get() };
+	context->CSSetSamplers(0, 1, samplers.data());
+	ID3D11UnorderedAccessView* uav = nullptr;
+
 	const uint64_t generation = shaderGeneration.load(std::memory_order_relaxed);
 	if (!settings.skipLUT && (!lutValid || lutShader != lutgenCS.get() || lutGeneration != generation || memcmp(&colorCBData, lutKey.data(), sizeof(ColorCB)) != 0)) {
 		// LUT Gen
-		ID3D11Buffer* cb = colorCB->CB();
-		context->CSSetConstantBuffers(1, 1, &cb);
-		ID3D11UnorderedAccessView* uav = texLUT->uav.get();
+		uav = texLUT->uav.get();
 		context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 		context->CSSetShader(lutgenCS.get(), nullptr, 0);
 		context->Dispatch(LUTDim >> 3, LUTDim >> 3, LUTDim >> 3);
@@ -1089,70 +1348,93 @@ void ColorGrading::UpdateConstantsAndLUT()
 		uav = nullptr;
 		context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 		context->CSSetShader(nullptr, nullptr, 0);
-		cb = nullptr;
-		context->CSSetConstantBuffers(1, 1, &cb);
 
-		lutValid = lutgenCS.get() != nullptr;
+		lutValid = true;
 		lutShader = lutgenCS.get();
 		lutGeneration = generation;
 		memcpy(lutKey.data(), &colorCBData, sizeof(ColorCB));
 	}
+
+	cb = nullptr;
+	samplers.fill(nullptr);
+	context->CSSetConstantBuffers(1, 1, &cb);
+	context->CSSetSamplers(0, 1, samplers.data());
 }
 
-void ColorGrading::Draw(TextureInfo& inout_tex)
+void ColorGrading::DrawGradingPass(ID3D11RenderTargetView* drawTarget, ID3D11RenderTargetView* mirror,
+	ID3D11ShaderResourceView* source, float width, float height)
+{
+	auto context = globals::d3d::context;
+	PostProcessingRaster::RasterPass pass(context);
+	auto* cb = colorCB->CB();
+	auto* sampler = linearSampler.get();
+	const std::array srvs{ source, texLUT ? texLUT->srv.get() : nullptr };
+	winrt::com_ptr<ID3D11Buffer> previousVertexCB;
+	context->VSGetConstantBuffers(1, 1, previousVertexCB.put());
+	const SKSE::stl::scope_exit restoreVertexCB([&] {
+		auto* previous = previousVertexCB.get();
+		context->VSSetConstantBuffers(1, 1, &previous);
+	});
+	context->VSSetConstantBuffers(1, 1, &cb);
+	context->PSSetConstantBuffers(1, 1, &cb);
+	context->PSSetSamplers(0, 1, &sampler);
+	context->PSSetShaderResources(0, settings.skipLUT ? 1u : 2u, srvs.data());
+	if (mirror)
+		pass.SetTargets({ drawTarget, mirror }, width, height);
+	else
+		pass.SetTargets({ drawTarget }, width, height);
+	pass.SetShaders(colorgradingVS.get(), mirror ? colorgradingMirrorPS.get() : colorgradingPS.get());
+	pass.Draw();
+}
+
+bool ColorGrading::DrawToTarget(TextureInfo& inout_tex, const TextureInfo& target, ID3D11RenderTargetView* targetView,
+	ID3D11Texture2D* alternate, ID3D11RenderTargetView* alternateView)
 {
 	if (!PrepareDraw())
-		return;
+		return false;
 
-	auto* texColor = owner->GetColorTarget(inout_tex.tex, DXGI_FORMAT_R16G16B16A16_FLOAT);
-	if (!texColor)
-		return;
+	constexpr auto kOutputFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+	D3D11_TEXTURE2D_DESC sourceDesc{};
+	inout_tex.tex->GetDesc(&sourceDesc);
+	const auto compatibleTarget = [&](ID3D11Texture2D* texture, ID3D11RenderTargetView* view) {
+		return texture != inout_tex.tex &&
+		       PostProcessingRaster::IsDirectTarget(texture, view, sourceDesc.Width, sourceDesc.Height, kOutputFormat);
+	};
 
-	auto context = globals::d3d::context;
-	auto state = globals::state;
-	globals::profiler->BeginPass("PostProcessing::ColorGrading");
-	state->BeginPerfEvent("Color Grading and Tonemapping");
-
-	UpdateConstantsAndLUT();
-
-	// Apply Color Grading (via LUT or direct)
-	{
-		PostProcessingRaster::RasterPass pass(context);
-
-		std::array<ID3D11ShaderResourceView*, 2> srvs = { inout_tex.srv, texLUT->srv.get() };
-
-		ID3D11Buffer* psCB = colorCB->CB();
-		std::array<ID3D11SamplerState*, 1> psSamplers = { linearSampler.get() };
-		const auto restoreVertexCB = BindVertexConstants(context, psCB);
-		context->PSSetConstantBuffers(1, 1, &psCB);
-		context->PSSetSamplers(0, 1, psSamplers.data());
-		context->PSSetShaderResources(0, (UINT)(settings.skipLUT ? 1 : 2), srvs.data());
-		pass.SetTargets({ texColor->rtv.get() }, (float)texColor->desc.Width, (float)texColor->desc.Height);
-		pass.SetShaders(colorgradingVS.get(), colorgradingPS.get());
-		pass.Draw();
-
-		// clean up
-		srvs.fill(nullptr);
-		psCB = nullptr;
-		psSamplers.fill(nullptr);
-		context->PSSetShaderResources(0, 2, srvs.data());
-		context->PSSetConstantBuffers(1, 1, &psCB);
-		context->PSSetSamplers(0, 1, psSamplers.data());
+	TextureInfo output{ target.tex, target.srv, GetDisplayGamut() };
+	auto* outputView = targetView;
+	Texture2D* scratch = nullptr;
+	bool wroteAlternate = false;
+	if (target.srv && !saveImagesFlag && compatibleTarget(target.tex, targetView)) {
+		wroteAlternate = alternate != target.tex && compatibleTarget(alternate, alternateView) &&
+		                 AllShadersReady({ &colorgradingMirrorPS });
+	} else {
+		scratch = owner->GetColorTarget(inout_tex.tex, kOutputFormat);
+		if (!scratch)
+			return false;
+		output = { scratch->resource.get(), scratch->srv.get(), output.gamut };
+		outputView = scratch->rtv.get();
 	}
 
-	inout_tex = { texColor->resource.get(), texColor->srv.get() };
-	globals::profiler->EndPass();
+	{
+		// Debug curve readback stays outside the grading pass's profiled GPU cost.
+		CS_GPU_PASS("PostProcessing::ColorGrading");
+		UpdateConstantsAndLUT(inout_tex.gamut);
+		DrawGradingPass(outputView, wroteAlternate ? alternateView : nullptr, inout_tex.srv,
+			static_cast<float>(sourceDesc.Width), static_cast<float>(sourceDesc.Height));
+		inout_tex = output;
+	}
 
-	FinishDraw(*texColor);
-	state->EndPerfEvent();
+	FinishDraw(scratch);
+	return wroteAlternate;
 }
 
-void ColorGrading::FinishDraw(const Texture2D& colorOutput)
+void ColorGrading::FinishDraw(const Texture2D* colorOutput)
 {
 	auto context = globals::d3d::context;
-	if (saveImagesFlag) {
+	if (saveImagesFlag && colorOutput) {
 		saveImagesFlag = false;
-		OutputTextures(colorOutput);
+		OutputTextures(*colorOutput);
 	}
 
 	const bool curveReadbackActive =
@@ -1164,29 +1446,9 @@ void ColorGrading::FinishDraw(const Texture2D& colorOutput)
 
 	// Debug: evaluate color grading pipeline on a neutral ramp for curve preview
 	if (curveReadbackActive && curveNeedsUpdate && texCurveInput && texCurveOutput && colorgradingVS && colorgradingPS) {
+		CS_GPU_PASS("PostProcessing::ColorGradingCurve");
 		curveNeedsUpdate = false;
-		// Render the curve with the same PS on the 256x1 ramp input (same CB, same LUT)
-		PostProcessingRaster::RasterPass pass(context);
-
-		ID3D11Buffer* curveCB = colorCB->CB();
-		std::array<ID3D11SamplerState*, 1> curveSamplers = { linearSampler.get() };
-		std::array<ID3D11ShaderResourceView*, 2> curveSRVs = { texCurveInput->srv.get(), texLUT ? texLUT->srv.get() : nullptr };
-
-		const auto restoreVertexCB = BindVertexConstants(context, curveCB);
-		context->PSSetConstantBuffers(1, 1, &curveCB);
-		context->PSSetSamplers(0, 1, curveSamplers.data());
-		context->PSSetShaderResources(0, (UINT)(settings.skipLUT ? 1 : 2), curveSRVs.data());
-		pass.SetTargets({ texCurveOutput->rtv.get() }, (float)CurveSamples, 1.f);
-		pass.SetShaders(colorgradingVS.get(), colorgradingPS.get());
-		pass.Draw();
-
-		// Clean up
-		curveSRVs.fill(nullptr);
-		curveCB = nullptr;
-		curveSamplers.fill(nullptr);
-		context->PSSetShaderResources(0, 2, curveSRVs.data());
-		context->PSSetConstantBuffers(1, 1, &curveCB);
-		context->PSSetSamplers(0, 1, curveSamplers.data());
+		DrawGradingPass(texCurveOutput->rtv.get(), nullptr, texCurveInput->srv.get(), static_cast<float>(CurveSamples), 1.f);
 
 		// Readback
 		if (curveStaging) {

@@ -2,10 +2,10 @@
 
 #include <DirectXTex.h>
 
+#include "Features/LinearLighting.h"
+
 namespace
 {
-	/** @brief Matches ColorManagement::LEGACY_TEXTURE_GAMMA, the decode TextureToWorking applies under Linear Lighting. */
-	constexpr float kLegacyTextureGamma = 1.8f;
 	constexpr std::string_view kDataPrefix = "data\\";
 	constexpr auto kDecodeFormat = DXGI_FORMAT_R32G32B32A32_FLOAT;
 
@@ -44,10 +44,12 @@ namespace
 			const auto* row = reinterpret_cast<const float*>(image.pixels + y * image.rowPitch);
 			for (size_t x = 0; x < image.width; ++x) {
 				const float* texel = row + x * 4;
-				for (size_t channel = 0; channel < sum.size(); ++channel) {
-					const float value = std::max(texel[channel], 0.f);
-					sum[channel] += (linearLighting ? std::pow(value, kLegacyTextureGamma) : value) * texel[3];
-				}
+				RE::NiColor color{ std::max(texel[0], 0.f), std::max(texel[1], 0.f), std::max(texel[2], 0.f) };
+				if (linearLighting)
+					color = LinearLighting::DecodeAuthoredColor(color);
+				sum[0] += color.red * texel[3];
+				sum[1] += color.green * texel[3];
+				sum[2] += color.blue * texel[3];
 			}
 		}
 		const double texelCount = static_cast<double>(image.width * image.height);

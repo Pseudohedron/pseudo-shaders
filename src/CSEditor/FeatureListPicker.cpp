@@ -69,6 +69,7 @@ namespace
 			drawList->AddRectFilled(rowMin, rowMax, ImGui::GetColorU32(accent), style.FrameRounding);
 			drawList->PopClipRect();
 
+			// Right-aligned so the name and its dot keep their place.
 			const Icons::GlyphRef star = Icons::TI(ICON_TI_PIN);
 			const ImVec2 starSize = Icons::CalcGlyphSize(star);
 			const float starX = rowMax.x - starSize.x - edgeInset;
@@ -83,11 +84,14 @@ namespace
 		ImGui::PushStyleColor(ImGuiCol_Text, color);
 		ImGui::RenderTextEllipsis(drawList, textPos, ImVec2(textMaxX, textPos.y + nameSize.y), textMaxX, name.c_str(), nullptr, &nameSize);
 		ImGui::PopStyleColor();
+		if (nameSize.x > textMaxX - textPos.x && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal))
+			ImGui::SetTooltip("%s", name.c_str());
 
 		const Marker marker = options.marker ? options.marker(*feature) : Marker::None;
 		if (marker == Marker::None)
 			return;
 
+		// Painted rather than laid out: the selectable spans the row, so a following item would sit past its edge.
 		const float radius = lineHeight * ThemeManager::Constants::SCENE_INDICATOR_RADIUS_RATIO;
 		const ImVec2 center(std::min(textPos.x + nameSize.x, textMaxX) + style.ItemSpacing.x + radius, (rowMin.y + rowMax.y) * 0.5f);
 		Util::DrawIconCircle(center, radius, ImGui::GetColorU32(Util::Colors::GetInfo()), marker == Marker::Filled);
@@ -135,8 +139,7 @@ void FeatureListPicker::Draw(std::span<Feature* const> features, std::string& se
 		auto& expanded = options.categories->try_emplace(categoryKey, true).first->second;
 		{
 			MenuFonts::FontRoleGuard fontGuard(Menu::FontRole::Heading);
-			Util::DrawCategoryHeader(categoryKey.c_str(), FeatureListRenderer::TranslateCategory(category).c_str(), expanded,
-				static_cast<int>(grouped.size()));
+			Util::DrawCategoryHeader(categoryKey.c_str(), FeatureListRenderer::TranslateCategory(category).c_str(), expanded, static_cast<int>(grouped.size()));
 		}
 		if (!expanded)
 			continue;

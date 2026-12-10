@@ -1,3 +1,5 @@
+#include "BuildInfo.h"
+#include "Compatibility.h"
 #include "Deferred.h"
 #include "Features/Upscaling.h"
 #include "FrameAnnotations.h"
@@ -11,6 +13,9 @@
 #include "ShaderCache.h"
 #include "State.h"
 #include "Utils/EditorIDCache.h"
+#include "Utils/FileSystem.h"
+#include "Utils/VersionGate.h"
+#include "VRAPI/CSpluginapi.h"
 
 std::list<std::string> errors;
 
@@ -21,13 +26,12 @@ void InitializeLog([[maybe_unused]] spdlog::level::level_enum a_level = spdlog::
 #ifndef NDEBUG
 	auto sink = std::make_shared<spdlog::sinks::msvc_sink_mt>();
 #else
-	auto path = logger::log_directory();
-	if (!path) {
+	const auto path = Util::PathHelpers::GetLogPath();
+	if (path.empty()) {
 		util::report_and_fail("Failed to find standard logging directory"sv);
 	}
 
-	*path /= std::format("{}.log"sv, Plugin::NAME);
-	auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path->string(), true);
+	auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.string(), true);
 #endif
 
 #ifndef NDEBUG
@@ -50,14 +54,11 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 	while (!REX::W32::IsDebuggerPresent()) {};
 #endif
 	InitializeLog();
-	SKSE::Init(a_skse);
-	logger::info("Community Shaders {} | branch: {} | describe: {} | hash: {}{}",
-		Util::GetFormattedVersion(Plugin::VERSION),
-		Plugin::BUILD_BRANCH.empty() ? "(detached)" : Plugin::BUILD_BRANCH,
-		Plugin::BUILD_DESCRIBE,
-		Plugin::BUILD_HASH.empty() ? "unknown" : Plugin::BUILD_HASH,
-		Plugin::BUILD_DIRTY ? " (dirty)" : "");
-	SKSE::AllocTrampoline(1 << 10);
+	logger::info("Loaded {} {}", Plugin::NAME, Plugin::VERSION.string());
+	SKSE::Init(a_skse, { .log = false });
+	if (Plugin::BUILD_DESCRIBE != std::format("v{}", Util::GetFormattedVersion(Plugin::VERSION)))
+		logger::info("Build {}", Util::GetBuildLabel());
+	SKSE::AllocTrampoline(1 << 12);
 	return Load();
 }
 
@@ -81,6 +82,17 @@ SKSE_PLUGIN_QUERY(const SKSE::QueryInterface*, SKSE::PluginInfo* pluginInfo)
 void MessageHandler(SKSE::MessagingInterface::Message* message)
 {
 	switch (message->type) {
+	case SKSE::MessagingInterface::kPostLoad:
+		{
+			// Null sender: consumer plugins dispatch the interface request to us by name.
+			auto messaging = SKSE::GetMessagingInterface();
+			if (!messaging || !messaging->RegisterListener(nullptr, CSPluginAPI::ModMessageHandler))
+				logger::error("Failed to register Community Shaders API message listener");
+			else
+				logger::info("Registered Community Shaders API message listener during PostLoad");
+
+			break;
+		}
 	case SKSE::MessagingInterface::kPreLoadGame:
 	case SKSE::MessagingInterface::kNewGame:
 		{
@@ -104,6 +116,9 @@ void MessageHandler(SKSE::MessagingInterface::Message* message)
 
 				auto shaderCache = globals::shaderCache;
 
+				for (auto* feature : Feature::GetFeatureList())
+					feature->RegisterUxActions();
+
 				// Run feature PostPostLoad() first so features can disable themselves if needed
 				Feature::ForEachLoadedFeature("PostPostLoad", [](Feature* feature) { feature->PostPostLoad(); });
 
@@ -120,11 +135,12 @@ void MessageHandler(SKSE::MessagingInterface::Message* message)
 		{
 			for (auto it = errors.begin(); it != errors.end(); ++it) {
 				auto& errorMessage = *it;
-				RE::DebugMessageBox(std::format("Community Shaders\n{}, will disable all hooks and features", errorMessage).c_str());
+				RE::DebugMessageBox(std::format("{}\n{}\nAll hooks and features are disabled.", Plugin::DISPLAY_NAME, errorMessage).c_str());
 			}
 
 			if (errors.empty()) {
 				globals::OnDataLoaded();
+				Feature::RegisterSceneTransitionEvents();
 				EngineFix::InstallOnDataLoadedFixes();
 				FrameAnnotations::OnDataLoaded();
 
@@ -140,11 +156,14 @@ void MessageHandler(SKSE::MessagingInterface::Message* message)
 					break;
 				}
 
-				if (shaderCache->IsDiskCache()) {
+				if (shaderCache->HasFeatureSetChanges()) {
+					shaderCache->CommitFeatureSetChange();
+				} else if (shaderCache->IsDiskCacheActive()) {
 					shaderCache->WriteDiskCacheInfo();
 				}
 
 				Feature::ForEachLoadedFeature("DataLoaded", [](Feature* feature) { feature->DataLoaded(); });
+				globals::state->startupMenuInitializationComplete.store(true, std::memory_order_release);
 
 				NativeMenu::Register();
 			}
@@ -163,9 +182,25 @@ void MessageHandler(SKSE::MessagingInterface::Message* message)
 
 bool Load()
 {
+	if (REL::Module::IsVR()) {  // Pre-ReInit check; globals::game::isVR not populated yet
+		REL::IDDB::get().IsVRAddressLibraryAtLeastVersion("0.311.0", true);
+	}
+
 	auto privateProfileRedirectorVersion = Util::GetDllVersion(L"Data/SKSE/Plugins/PrivateProfileRedirector.dll");
 	if (privateProfileRedirectorVersion.has_value() && privateProfileRedirectorVersion.value().compare(REL::Version(0, 6, 2)) == std::strong_ordering::less) {
 		stl::report_and_fail("Old version of PrivateProfileRedirector detected, 0.6.2+ required if using it."sv);
+	}
+
+	// Frame generation is flatrim-only; the DRS reset must precede any D3D device.
+	if (!REL::Module::IsVR()) {
+		Streamline::EnsureDriverProfileAllowsDLSSG();
+
+		if (Streamline::IsSmoothMotionEnabledForProfile())
+			logger::warn(
+				"NVIDIA Smooth Motion is enabled for this profile. It is known to crash "
+				"alongside D3D11 hooking mods (including this plugin). Disable Smooth "
+				"Motion for Skyrim Special Edition in the NVIDIA App if you experience "
+				"crashes at startup.");
 	}
 
 	auto messaging = SKSE::GetMessagingInterface();
@@ -190,64 +225,44 @@ bool Load()
 	auto log = spdlog::default_logger();
 	log->set_level(state->GetLogLevel());
 
-	const std::array incompatibleDLLs = {
-		L"Data/SKSE/Plugins/ShaderTools.dll",
-		L"Data/SKSE/Plugins/SSEShaderTools.dll",
-		L"Data/SKSE/Plugins/SkyrimUpscaler.dll",
-		L"Data/SKSE/Plugins/EVLaS.dll",
-		L"Data/SKSE/Plugins/AELAS.dll",
-		L"Data/SKSE/Plugins/SSEReShadeHelper.dll",
-		L"Data/SKSE/Plugins/TAASharpen.dll",
-		L"Data/SKSE/Plugins/NVIDIA_Reflex.dll",
-		L"Data/SKSE/Plugins/MARA.dll",
-		L"Data/SKSE/Plugins/NativeWaterLightStabilizer.dll",
-		L"Data/SKSE/Plugins/DynamicWetness.dll",
-		L"Data/SKSE/Plugins/NMN_DeformableTerrain.dll",
-		L"Data/SKSE/Plugins/NativeMeshLightFlickerFix.dll",
-		L"Data/SKSE/Plugins/DripSim.dll",
-		L"Data/SKSE/Plugins/DripSimRain.dll"
-	};
-
-	for (const auto dll : incompatibleDLLs) {
-		if (std::filesystem::exists(dll)) {
-			auto errorMessage = std::format("Incompatible DLL {} detected", stl::utf16_to_utf8(dll).value_or("<unicode conversion error>"s));
+	for (const auto& plugin : Compatibility::GetIncompatiblePlugins()) {
+		if (std::filesystem::exists(plugin.dll)) {
+			auto dllName = stl::utf16_to_utf8(plugin.dll).value_or("<unicode conversion error>"s);
+			auto errorMessage = plugin.reason.empty() ?
+			                        std::format("Incompatible DLL {} detected. Remove it to use {}.", dllName, Plugin::DISPLAY_NAME) :
+			                        std::format("Incompatible DLL {} detected ({}). Remove it to use {}.", dllName, plugin.reason, Plugin::DISPLAY_NAME);
 			logger::error("{}", errorMessage);
 			errors.push_back(errorMessage);
 		}
 	}
 
-	const auto path = std::filesystem::path("Data/SKSE/Plugins/SexLabUtil.dll");
-
-	DWORD dummy;
-	const auto size = GetFileVersionInfoSizeW(path.c_str(), &dummy);
-
-	if (size) {
-		std::vector<std::byte> data(size);
-
-		if (GetFileVersionInfoW(path.c_str(), 0, size, data.data())) {
-			VS_FIXEDFILEINFO* info = nullptr;
-			UINT infoSize = 0;
-
-			if (VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&info), &infoSize) && info) {
-				const auto major = HIWORD(info->dwFileVersionMS);
-
-				if (major < 2) {
-					auto errorMessage = std::format("Incompatible version of SexLabUtil.dll detected. Use SexLab P+ instead");
-					logger::error("{}", errorMessage);
-					errors.push_back(errorMessage);
-				}
-			}
+	for (const auto& plugin : Compatibility::outdatedPlugins) {
+		const auto version = Util::GetDllVersion(plugin.dll);
+		if (Util::IsBelowMinimum(version, plugin.minimumVersion)) {
+			auto dllName = stl::utf16_to_utf8(plugin.dll).value_or("<unicode conversion error>"s);
+			auto errorMessage = plugin.reason.empty() ?
+			                        std::format("Incompatible version {} of {} detected ({} or newer required). Update or remove it to use {}.", version->string("."), dllName, plugin.minimumVersion.string("."), Plugin::DISPLAY_NAME) :
+			                        std::format("Incompatible version {} of {} detected ({} or newer required; {}). Update or remove it to use {}.", version->string("."), dllName, plugin.minimumVersion.string("."), plugin.reason, Plugin::DISPLAY_NAME);
+			logger::error("{}", errorMessage);
+			errors.push_back(errorMessage);
 		}
 	}
 
 	auto pushMissingDllError = [&](std::string_view dllName) {
-		auto errorMessage = std::format("Required DLL {} was missing", dllName);
+		auto errorMessage = std::format("Required DLL {} was missing. Install it to use {}.", dllName, Plugin::DISPLAY_NAME);
 		logger::error("{}", errorMessage);
 		errors.push_back(errorMessage);
 	};
 
-	if (!LoadLibrary(L"Data/SKSE/Plugins/EngineFixes.dll")) {
-		pushMissingDllError(stl::utf16_to_utf8(L"Data/SKSE/Plugins/EngineFixes.dll").value_or("<unicode conversion error>"s));
+	// Engine Fixes: VR accepts either EngineFixesVR.dll or the EngineFixes.dll NG
+	if (globals::game::isVR) {
+		if (!LoadLibrary(L"Data/SKSE/Plugins/EngineFixesVR.dll") && !LoadLibrary(L"Data/SKSE/Plugins/EngineFixes.dll")) {
+			pushMissingDllError("EngineFixesVR.dll or EngineFixes.dll");
+		}
+	} else {
+		if (!LoadLibrary(L"Data/SKSE/Plugins/EngineFixes.dll")) {
+			pushMissingDllError(stl::utf16_to_utf8(L"Data/SKSE/Plugins/EngineFixes.dll").value_or("<unicode conversion error>"s));
+		}
 	}
 
 	// Empty RequiredDLLs array, if necessary we can add a dll here in the future without needing to modify the plugin loading logic.

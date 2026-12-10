@@ -106,6 +106,11 @@ def split_top_level_args(arg_text: str) -> list[str]:
     return args
 
 
+# Weblate treats these suffixes as plural forms and adds the missing sibling to each
+# locale as an empty key that is absent from en.json.
+PLURAL_SUFFIXES = ("_zero", "_one", "_two", "_few", "_many", "_other")
+
+
 def find_project_root():
     """Find the project root by looking for CMakeLists.txt."""
     d = Path(__file__).resolve().parent.parent
@@ -237,6 +242,16 @@ def extract_strings(src_dir: Path):
             prefix_match = prefix_pattern.search(clean)
             if prefix_match:
                 prefix = prefix_match.group(1)
+            # A file may redefine the prefix for a later section; TKEY uses the last define above it.
+            prefix_spans = [(m.start(), m.group(1)) for m in prefix_pattern.finditer(clean)]
+
+            def prefix_at(pos):
+                active = prefix
+                for start, value in prefix_spans:
+                    if start > pos:
+                        break
+                    active = value
+                return active
 
             def add_string(key, default, source_path):
                 if key in strings and strings[key] != default:
@@ -255,7 +270,7 @@ def extract_strings(src_dir: Path):
             # Extract T(TKEY("suffix"), "default") calls (prefix + suffix)
             if prefix:
                 for match in tkey_pattern.finditer(clean):
-                    key = prefix + match.group(1)
+                    key = prefix_at(match.start()) + match.group(1)
                     default = concat_string_literals(match.group(2))
                     add_string(key, default, rel_path)
 
@@ -273,7 +288,7 @@ def extract_strings(src_dir: Path):
             # Track T(TKEY("suffix")) key-only calls
             if prefix:
                 for match in tkey_keyonly_pattern.finditer(clean):
-                    key = prefix + match.group(1)
+                    key = prefix_at(match.start()) + match.group(1)
                     if key not in strings:
                         key_only.add(key)
 
@@ -373,6 +388,15 @@ def main():
         else:
             print("\nNo orphaned keys found.")
         sys.exit(1 if orphans else 0)
+
+    plural_keys = sorted(k for k in strings if k.endswith(PLURAL_SUFFIXES))
+    if plural_keys:
+        print("Keys must not end in a plural suffix "
+              f"({', '.join(PLURAL_SUFFIXES)}); Weblate adds empty siblings for them:",
+              file=sys.stderr)
+        for k in plural_keys:
+            print(f"  - {k}", file=sys.stderr)
+        sys.exit(1)
 
     output = build_output(strings)
     output_text = json.dumps(output, indent=4, ensure_ascii=False) + "\n"

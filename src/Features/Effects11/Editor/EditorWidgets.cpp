@@ -1,33 +1,25 @@
 #include "EditorWidgets.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <format>
 #include <iterator>
 
+#include "I18n/I18n.h"
+#include "Utils/Format.h"
 #include "Utils/UI.h"
+#include <unordered_map>
 
 namespace Effects11UI
 {
 	namespace
 	{
-		// Ranges up to this width get a slider; wider ranges (e.g. 0..30000 intensities) get a drag
-		// field, where a slider would move hundreds of units per pixel.
+		// Large ranges use drag fields to avoid moving hundreds of units per slider pixel.
 		constexpr float kSliderMaxRange = 10.0f;
 		constexpr int kSliderMaxIntRange = 100;
 		constexpr float kLabelColumnWeight = 0.44f;
 		constexpr float kValueColumnWeight = 0.56f;
-
-		bool IsLower(char c) { return std::islower(static_cast<unsigned char>(c)) != 0; }
-		bool IsUpper(char c) { return std::isupper(static_cast<unsigned char>(c)) != 0; }
-		bool IsDigit(char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; }
-
-		bool IsJoiningWord(std::string_view a_word)
-		{
-			static constexpr std::string_view words[] = { "Of", "From", "To", "And", "In", "On", "At", "For", "By" };
-			return std::find(std::begin(words), std::end(words), a_word) != std::end(words);
-		}
 
 		struct ClipboardState
 		{
@@ -43,57 +35,160 @@ namespace Effects11UI
 
 	std::string PrettifyName(std::string_view a_key)
 	{
-		std::string words;
-		words.reserve(a_key.size() + 8);
-
-		for (size_t i = 0; i < a_key.size(); ++i) {
-			const char c = a_key[i];
-			if (c == '_') {
-				if (!words.empty() && words.back() != ' ')
-					words += ' ';
-				continue;
-			}
-			if (i > 0 && !words.empty() && words.back() != ' ') {
-				const char prev = a_key[i - 1];
-				const char next = i + 1 < a_key.size() ? a_key[i + 1] : '\0';
-				const bool lowerToUpper = IsUpper(c) && (IsLower(prev) || IsDigit(prev));
-				const bool acronymEnd = IsUpper(c) && IsUpper(prev) && IsLower(next);
-				const bool letterToDigit = IsDigit(c) && !IsDigit(prev);
-				if (lowerToUpper || acronymEnd || letterToDigit)
-					words += ' ';
-			}
-			words += c;
-		}
-
-		// Lowercase joining words after the first ("Depth Of Field" -> "Depth of Field")
-		std::string result;
-		result.reserve(words.size());
-		size_t start = 0;
-		bool first = true;
-		while (start < words.size()) {
-			size_t end = words.find(' ', start);
-			if (end == std::string::npos)
-				end = words.size();
-			std::string word = words.substr(start, end - start);
-			if (!first && IsJoiningWord(word))
-				word[0] = static_cast<char>(std::tolower(static_cast<unsigned char>(word[0])));
-			if (!result.empty())
-				result += ' ';
-			result += word;
-			first = false;
-			start = end + 1;
-		}
-		return result;
+		static const std::unordered_map<std::string_view, const char* (*)()> names = {
+			{ "AdaptationMax", [] { return T("feature.effects11.setting.AdaptationMax", "Adaptation Max"); } },
+			{ "AdaptationMin", [] { return T("feature.effects11.setting.AdaptationMin", "Adaptation Min"); } },
+			{ "AdaptationSensitivity", [] { return T("feature.effects11.setting.AdaptationSensitivity", "Adaptation Sensitivity"); } },
+			{ "AdaptationTime", [] { return T("feature.effects11.setting.AdaptationTime", "Adaptation Time"); } },
+			{ "AirGlowIntensity", [] { return T("feature.effects11.setting.AirGlowIntensity", "Air Glow Intensity"); } },
+			{ "AirGlowRange", [] { return T("feature.effects11.setting.AirGlowRange", "Air Glow Range"); } },
+			{ "AmbientInfluence", [] { return T("feature.effects11.setting.AmbientInfluence", "Ambient Influence"); } },
+			{ "AmbientLightingDesaturation", [] { return T("feature.effects11.setting.AmbientLightingDesaturation", "Ambient Lighting Desaturation"); } },
+			{ "AmbientLightingIntensity", [] { return T("feature.effects11.setting.AmbientLightingIntensity", "Ambient Lighting Intensity"); } },
+			{ "Amount", [] { return T("feature.effects11.setting.Amount", "Amount"); } },
+			{ "ApertureTime", [] { return T("feature.effects11.setting.ApertureTime", "Aperture Time"); } },
+			{ "AtmosphereThickness", [] { return T("feature.effects11.setting.AtmosphereThickness", "Atmosphere Thickness"); } },
+			{ "AuroraBorealisCurve", [] { return T("feature.effects11.setting.AuroraBorealisCurve", "Aurora Borealis Curve"); } },
+			{ "AuroraBorealisIntensity", [] { return T("feature.effects11.setting.AuroraBorealisIntensity", "Aurora Borealis Intensity"); } },
+			{ "Brightness", [] { return T("feature.effects11.setting.Brightness", "Brightness"); } },
+			{ "CalculateCloudsEdgeFromScattering", [] { return T("feature.effects11.setting.CalculateCloudsEdgeFromScattering", "Calculate Clouds Edge From Scattering"); } },
+			{ "CloudsColorFilter", [] { return T("feature.effects11.setting.CloudsColorFilter", "Clouds Color Filter"); } },
+			{ "CloudsCurve", [] { return T("feature.effects11.setting.CloudsCurve", "Clouds Curve"); } },
+			{ "CloudsDesaturation", [] { return T("feature.effects11.setting.CloudsDesaturation", "Clouds Desaturation"); } },
+			{ "CloudsEdgeClamp", [] { return T("feature.effects11.setting.CloudsEdgeClamp", "Clouds Edge Clamp"); } },
+			{ "CloudsEdgeFadeRange", [] { return T("feature.effects11.setting.CloudsEdgeFadeRange", "Clouds Edge Fade Range"); } },
+			{ "CloudsEdgeIntensity", [] { return T("feature.effects11.setting.CloudsEdgeIntensity", "Clouds Edge Intensity"); } },
+			{ "CloudsEdgeMoonMultiplier", [] { return T("feature.effects11.setting.CloudsEdgeMoonMultiplier", "Clouds Edge Moon Multiplier"); } },
+			{ "CloudsIntensity", [] { return T("feature.effects11.setting.CloudsIntensity", "Clouds Intensity"); } },
+			{ "CloudsLightingDensity", [] { return T("feature.effects11.setting.CloudsLightingDensity", "Clouds Lighting Density"); } },
+			{ "CloudsLightingDesaturation", [] { return T("feature.effects11.setting.CloudsLightingDesaturation", "Clouds Lighting Desaturation"); } },
+			{ "CloudsLightingForwardScattering", [] { return T("feature.effects11.setting.CloudsLightingForwardScattering", "Clouds Lighting Forward Scattering"); } },
+			{ "CloudsLightingMoonIntensity", [] { return T("feature.effects11.setting.CloudsLightingMoonIntensity", "Clouds Lighting Moon Intensity"); } },
+			{ "CloudsLightingSunMinIntensity", [] { return T("feature.effects11.setting.CloudsLightingSunMinIntensity", "Clouds Lighting Sun Min Intensity"); } },
+			{ "CloudsLightingSunMultiplier", [] { return T("feature.effects11.setting.CloudsLightingSunMultiplier", "Clouds Lighting Sun Multiplier"); } },
+			{ "CloudsOpacity", [] { return T("feature.effects11.setting.CloudsOpacity", "Clouds Opacity"); } },
+			{ "CloudsVertexAlphaBoost", [] { return T("feature.effects11.setting.CloudsVertexAlphaBoost", "Clouds Vertex Alpha Boost"); } },
+			{ "ColorFilter", [] { return T("feature.effects11.setting.ColorFilter", "Color Filter"); } },
+			{ "ColorFromSun", [] { return T("feature.effects11.setting.ColorFromSun", "Color From Sun"); } },
+			{ "ColorPow", [] { return T("feature.effects11.setting.ColorPow", "Color Pow"); } },
+			{ "Curve", [] { return T("feature.effects11.setting.Curve", "Curve"); } },
+			{ "DawnDuration", [] { return T("feature.effects11.setting.DawnDuration", "Dawn Duration"); } },
+			{ "DayTime", [] { return T("feature.effects11.setting.DayTime", "Day Time"); } },
+			{ "Density", [] { return T("feature.effects11.setting.Density", "Density"); } },
+			{ "Desaturation", [] { return T("feature.effects11.setting.Desaturation", "Desaturation"); } },
+			{ "DirectLightingColorFilter", [] { return T("feature.effects11.setting.DirectLightingColorFilter", "Direct Lighting Color Filter"); } },
+			{ "DirectLightingColorFilterAmount", [] { return T("feature.effects11.setting.DirectLightingColorFilterAmount", "Direct Lighting Color Filter Amount"); } },
+			{ "DirectLightingCurve", [] { return T("feature.effects11.setting.DirectLightingCurve", "Direct Lighting Curve"); } },
+			{ "DirectLightingDesaturation", [] { return T("feature.effects11.setting.DirectLightingDesaturation", "Direct Lighting Desaturation"); } },
+			{ "DirectLightingIntensity", [] { return T("feature.effects11.setting.DirectLightingIntensity", "Direct Lighting Intensity"); } },
+			{ "DisableWrongSkyMath", [] { return T("feature.effects11.setting.DisableWrongSkyMath", "Disable Wrong Sky Math"); } },
+			{ "DuskDuration", [] { return T("feature.effects11.setting.DuskDuration", "Dusk Duration"); } },
+			{ "DustDarkening", [] { return T("feature.effects11.setting.DustDarkening", "Dust Darkening"); } },
+			{ "DustDensity", [] { return T("feature.effects11.setting.DustDensity", "Dust Density"); } },
+			{ "DustVolume", [] { return T("feature.effects11.setting.DustVolume", "Dust Volume"); } },
+			{ "EdgeSoftness", [] { return T("feature.effects11.setting.EdgeSoftness", "Edge Softness"); } },
+			{ "Enable", [] { return T("feature.effects11.setting.Enable", "Enable"); } },
+			{ "EnableAdaptation", [] { return T("feature.effects11.setting.EnableAdaptation", "Enable Adaptation"); } },
+			{ "EnableAnimatedStars", [] { return T("feature.effects11.setting.EnableAnimatedStars", "Enable Animated Stars"); } },
+			{ "EnableBloom", [] { return T("feature.effects11.setting.EnableBloom", "Enable Bloom"); } },
+			{ "EnableCloudShadows", [] { return T("feature.effects11.setting.EnableCloudShadows", "Enable Cloud Shadows"); } },
+			{ "EnableCloudsLightingFromMoon", [] { return T("feature.effects11.setting.EnableCloudsLightingFromMoon", "Enable Clouds Lighting From Moon"); } },
+			{ "EnableCloudsScattering", [] { return T("feature.effects11.setting.EnableCloudsScattering", "Enable Clouds Scattering"); } },
+			{ "EnableDepthOfField", [] { return T("feature.effects11.setting.EnableDepthOfField", "Enable Depth Of Field"); } },
+			{ "EnableImageBasedLighting", [] { return T("feature.effects11.setting.EnableImageBasedLighting", "Enable Image Based Lighting"); } },
+			{ "EnableLens", [] { return T("feature.effects11.setting.EnableLens", "Enable Lens"); } },
+			{ "EnableLighting", [] { return T("feature.effects11.setting.EnableLighting", "Enable Lighting"); } },
+			{ "EnableLocationWeather", [] { return T("feature.effects11.setting.EnableLocationWeather", "Enable Location Weather"); } },
+			{ "EnableMoonRays", [] { return T("feature.effects11.setting.EnableMoonRays", "Enable Moon Rays"); } },
+			{ "EnableMultipleWeathers", [] { return T("feature.effects11.setting.EnableMultipleWeathers", "Enable Multiple Weathers"); } },
+			{ "EnablePostPassShader", [] { return T("feature.effects11.setting.EnablePostPassShader", "Enable Post Pass Shader"); } },
+			{ "EnableProceduralSun", [] { return T("feature.effects11.setting.EnableProceduralSun", "Enable Procedural Sun"); } },
+			{ "EnableSunRays", [] { return T("feature.effects11.setting.EnableSunRays", "Enable Sun Rays"); } },
+			{ "EnableVolumetricRays", [] { return T("feature.effects11.setting.EnableVolumetricRays", "Enable Volumetric Rays"); } },
+			{ "EnableWater", [] { return T("feature.effects11.setting.EnableWater", "Enable Water"); } },
+			{ "FocusingTime", [] { return T("feature.effects11.setting.FocusingTime", "Focusing Time"); } },
+			{ "FogAmountMultiplier", [] { return T("feature.effects11.setting.FogAmountMultiplier", "Fog Amount Multiplier"); } },
+			{ "FogColorCurve", [] { return T("feature.effects11.setting.FogColorCurve", "Fog Color Curve"); } },
+			{ "FogColorFilter", [] { return T("feature.effects11.setting.FogColorFilter", "Fog Color Filter"); } },
+			{ "FogColorFilterAmount", [] { return T("feature.effects11.setting.FogColorFilterAmount", "Fog Color Filter Amount"); } },
+			{ "FogColorMultiplier", [] { return T("feature.effects11.setting.FogColorMultiplier", "Fog Color Multiplier"); } },
+			{ "FogCurveMultiplier", [] { return T("feature.effects11.setting.FogCurveMultiplier", "Fog Curve Multiplier"); } },
+			{ "ForceMinMaxValues", [] { return T("feature.effects11.setting.ForceMinMaxValues", "Force Min Max Values"); } },
+			{ "FresnelMax", [] { return T("feature.effects11.setting.FresnelMax", "Fresnel Max"); } },
+			{ "FresnelMin", [] { return T("feature.effects11.setting.FresnelMin", "Fresnel Min"); } },
+			{ "FresnelMultiplier", [] { return T("feature.effects11.setting.FresnelMultiplier", "Fresnel Multiplier"); } },
+			{ "GammaCurve", [] { return T("feature.effects11.setting.GammaCurve", "Gamma Curve"); } },
+			{ "GlowCurve", [] { return T("feature.effects11.setting.GlowCurve", "Glow Curve"); } },
+			{ "GlowIntensity", [] { return T("feature.effects11.setting.GlowIntensity", "Glow Intensity"); } },
+			{ "GradientDesaturation", [] { return T("feature.effects11.setting.GradientDesaturation", "Gradient Desaturation"); } },
+			{ "GradientHorizonColorFilter", [] { return T("feature.effects11.setting.GradientHorizonColorFilter", "Gradient Horizon Color Filter"); } },
+			{ "GradientHorizonCurve", [] { return T("feature.effects11.setting.GradientHorizonCurve", "Gradient Horizon Curve"); } },
+			{ "GradientHorizonIntensity", [] { return T("feature.effects11.setting.GradientHorizonIntensity", "Gradient Horizon Intensity"); } },
+			{ "GradientIntensity", [] { return T("feature.effects11.setting.GradientIntensity", "Gradient Intensity"); } },
+			{ "GradientMiddleColorFilter", [] { return T("feature.effects11.setting.GradientMiddleColorFilter", "Gradient Middle Color Filter"); } },
+			{ "GradientMiddleCurve", [] { return T("feature.effects11.setting.GradientMiddleCurve", "Gradient Middle Curve"); } },
+			{ "GradientMiddleIntensity", [] { return T("feature.effects11.setting.GradientMiddleIntensity", "Gradient Middle Intensity"); } },
+			{ "GradientTopColorFilter", [] { return T("feature.effects11.setting.GradientTopColorFilter", "Gradient Top Color Filter"); } },
+			{ "GradientTopCurve", [] { return T("feature.effects11.setting.GradientTopCurve", "Gradient Top Curve"); } },
+			{ "GradientTopIntensity", [] { return T("feature.effects11.setting.GradientTopIntensity", "Gradient Top Intensity"); } },
+			{ "HorizonRange", [] { return T("feature.effects11.setting.HorizonRange", "Horizon Range"); } },
+			{ "Intensity", [] { return T("feature.effects11.setting.Intensity", "Intensity"); } },
+			{ "LightingInfluence", [] { return T("feature.effects11.setting.LightingInfluence", "Lighting Influence"); } },
+			{ "MoonColorFilter", [] { return T("feature.effects11.setting.MoonColorFilter", "Moon Color Filter"); } },
+			{ "MoonCurve", [] { return T("feature.effects11.setting.MoonCurve", "Moon Curve"); } },
+			{ "MoonDesaturation", [] { return T("feature.effects11.setting.MoonDesaturation", "Moon Desaturation"); } },
+			{ "MoonGlowAmount", [] { return T("feature.effects11.setting.MoonGlowAmount", "Moon Glow Amount"); } },
+			{ "MoonGlowRange", [] { return T("feature.effects11.setting.MoonGlowRange", "Moon Glow Range"); } },
+			{ "MoonIntensity", [] { return T("feature.effects11.setting.MoonIntensity", "Moon Intensity"); } },
+			{ "MoonRaysMultiplier", [] { return T("feature.effects11.setting.MoonRaysMultiplier", "Moon Rays Multiplier"); } },
+			{ "MotionStretch", [] { return T("feature.effects11.setting.MotionStretch", "Motion Stretch"); } },
+			{ "MotionTransparency", [] { return T("feature.effects11.setting.MotionTransparency", "Motion Transparency"); } },
+			{ "Muddiness", [] { return T("feature.effects11.setting.Muddiness", "Muddiness"); } },
+			{ "MultiplicativeAmount", [] { return T("feature.effects11.setting.MultiplicativeAmount", "Multiplicative Amount"); } },
+			{ "NightTime", [] { return T("feature.effects11.setting.NightTime", "Night Time"); } },
+			{ "Opacity", [] { return T("feature.effects11.setting.Opacity", "Opacity"); } },
+			{ "PointLightingCurve", [] { return T("feature.effects11.setting.PointLightingCurve", "Point Lighting Curve"); } },
+			{ "PointLightingDesaturation", [] { return T("feature.effects11.setting.PointLightingDesaturation", "Point Lighting Desaturation"); } },
+			{ "PointLightingInfluence", [] { return T("feature.effects11.setting.PointLightingInfluence", "Point Lighting Influence"); } },
+			{ "PointLightingIntensity", [] { return T("feature.effects11.setting.PointLightingIntensity", "Point Lighting Intensity"); } },
+			{ "ProceduralGradientWeightCurve", [] { return T("feature.effects11.setting.ProceduralGradientWeightCurve", "Procedural Gradient Weight Curve"); } },
+			{ "Quality", [] { return T("feature.effects11.setting.Quality", "Quality"); } },
+			{ "RangeFactor", [] { return T("feature.effects11.setting.RangeFactor", "Range Factor"); } },
+			{ "ReflectionAmount", [] { return T("feature.effects11.setting.ReflectionAmount", "Reflection Amount"); } },
+			{ "ScatteringColor", [] { return T("feature.effects11.setting.ScatteringColor", "Scattering Color"); } },
+			{ "ShadowAmount", [] { return T("feature.effects11.setting.ShadowAmount", "Shadow Amount"); } },
+			{ "Size", [] { return T("feature.effects11.setting.Size", "Size"); } },
+			{ "SkyColorAmount", [] { return T("feature.effects11.setting.SkyColorAmount", "Sky Color Amount"); } },
+			{ "StarsAnimationDensity", [] { return T("feature.effects11.setting.StarsAnimationDensity", "Stars Animation Density"); } },
+			{ "StarsAnimationIntensity", [] { return T("feature.effects11.setting.StarsAnimationIntensity", "Stars Animation Intensity"); } },
+			{ "StarsAnimationTime", [] { return T("feature.effects11.setting.StarsAnimationTime", "Stars Animation Time"); } },
+			{ "StarsCurve", [] { return T("feature.effects11.setting.StarsCurve", "Stars Curve"); } },
+			{ "StarsIntensity", [] { return T("feature.effects11.setting.StarsIntensity", "Stars Intensity"); } },
+			{ "SunColorFilter", [] { return T("feature.effects11.setting.SunColorFilter", "Sun Color Filter"); } },
+			{ "SunDesaturation", [] { return T("feature.effects11.setting.SunDesaturation", "Sun Desaturation"); } },
+			{ "SunGlowIntensity", [] { return T("feature.effects11.setting.SunGlowIntensity", "Sun Glow Intensity"); } },
+			{ "SunGlowRange", [] { return T("feature.effects11.setting.SunGlowRange", "Sun Glow Range"); } },
+			{ "SunIntensity", [] { return T("feature.effects11.setting.SunIntensity", "Sun Intensity"); } },
+			{ "SunLightingMultiplier", [] { return T("feature.effects11.setting.SunLightingMultiplier", "Sun Lighting Multiplier"); } },
+			{ "SunRaysMultiplier", [] { return T("feature.effects11.setting.SunRaysMultiplier", "Sun Rays Multiplier"); } },
+			{ "SunSpecularMultiplier", [] { return T("feature.effects11.setting.SunSpecularMultiplier", "Sun Specular Multiplier"); } },
+			{ "SunriseTime", [] { return T("feature.effects11.setting.SunriseTime", "Sunrise Time"); } },
+			{ "SunsetTime", [] { return T("feature.effects11.setting.SunsetTime", "Sunset Time"); } },
+			{ "Type", [] { return T("feature.effects11.setting.Type", "Type"); } },
+			{ "UseEffect", [] { return T("feature.effects11.setting.UseEffect", "Use Effect"); } },
+			{ "UseLinearMath", [] { return T("feature.effects11.setting.UseLinearMath", "Use Linear Math"); } },
+			{ "UseOriginalPostProcessing", [] { return T("feature.effects11.setting.UseOriginalPostProcessing", "Use Original Post Processing"); } },
+			{ "UseProceduralGradientWeights", [] { return T("feature.effects11.setting.UseProceduralGradientWeights", "Use Procedural Gradient Weights"); } },
+			{ "WavesAmplitude", [] { return T("feature.effects11.setting.WavesAmplitude", "Waves Amplitude"); } },
+		};
+		if (const auto it = names.find(a_key); it != names.end())
+			return it->second();
+		return Util::PrettifyIdentifier(a_key);
 	}
 
 	bool ContainsNoCase(std::string_view a_text, std::string_view a_filter)
 	{
-		if (a_filter.empty())
-			return true;
-		auto it = std::search(a_text.begin(), a_text.end(), a_filter.begin(), a_filter.end(), [](char a, char b) {
-			return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
-		});
-		return it != a_text.end();
+		return Util::StringMatchesSearch(a_text, a_filter);
 	}
 
 	int DecimalsForStep(float a_step)
@@ -182,7 +277,7 @@ namespace Effects11UI
 	bool IntValue(const char* a_id, int* a_value, int a_min, int a_max)
 	{
 		constexpr ImGuiSliderFlags flags = ImGuiSliderFlags_AlwaysClamp;
-		if (a_max > a_min && a_max - a_min <= kSliderMaxIntRange)
+		if (a_max > a_min && static_cast<int64_t>(a_max) - a_min <= kSliderMaxIntRange)
 			return ImGui::SliderInt(a_id, a_value, a_min, a_max, "%d", flags);
 		return ImGui::DragInt(a_id, a_value, 1.0f, a_min, a_max, "%d", flags);
 	}

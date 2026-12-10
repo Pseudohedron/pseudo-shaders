@@ -1,12 +1,14 @@
 #include "CinematicCamera.h"
 
-#include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
+#include "Globals.h"
 #include "I18n/I18n.h"
 #include "PhysicalLens.h"
 #include "Util.h"
+#include "Utils/MathUtils.h"
+#include "Utils/SettingsControl.h"
 
+#include <algorithm>
 #include <cmath>
-#include <numbers>
 
 namespace CinematicCamera
 {
@@ -50,99 +52,15 @@ namespace CinematicCamera
 		Focus,
 		Exposure)
 
-	// FOV write bounds; matches what the game UI accepts.
 	constexpr float kMinFOVDeg = 5.0f;
 	constexpr float kMaxFOVDeg = 150.0f;
-	// FOV comparisons use a small epsilon so float round-trips through the
-	// game never look like an external takeover.
 	constexpr float kFovEpsilon = 1e-3f;
-
-	/////////////////////////////////////////////////////////////////////////////////
-	// FocusResolver
-	/////////////////////////////////////////////////////////////////////////////////
-
-	bool FocusResolver::GetTargetLockEnabled()
-	{
-		return g_TDM && g_TDM->GetCurrentTarget();
-	}
-
-	bool FocusResolver::GetInDialogue()
-	{
-		return RE::MenuTopicManager::GetSingleton()->speaker || RE::MenuTopicManager::GetSingleton()->lastSpeaker;
-	}
-
-	// Thanks Ershin!
-	RE::NiPoint3 FocusResolver::GetCameraPos()
-	{
-		auto player = RE::PlayerCharacter::GetSingleton();
-		auto playerCamera = RE::PlayerCamera::GetSingleton();
-		RE::NiPoint3 ret;
-
-		if (playerCamera->currentState == playerCamera->GetRuntimeData().cameraStates[RE::CameraStates::kFirstPerson] ||
-			playerCamera->currentState == playerCamera->GetRuntimeData().cameraStates[RE::CameraStates::kThirdPerson] ||
-			playerCamera->currentState == playerCamera->GetRuntimeData().cameraStates[RE::CameraStates::kMount]) {
-			RE::NiNode* root = playerCamera->cameraRoot.get();
-			if (root) {
-				ret.x = root->world.translate.x;
-				ret.y = root->world.translate.y;
-				ret.z = root->world.translate.z;
-			}
-		} else if (playerCamera->IsInFreeCameraMode()) {
-			auto freeCameraState = static_cast<RE::FreeCameraState*>(playerCamera->currentState.get());
-			ret = freeCameraState->translation;
-		} else {
-			RE::NiPoint3 playerPos = player->GetLookingAtLocation();
-
-			ret.z = playerPos.z;
-			ret.x = player->GetPositionX();
-			ret.y = player->GetPositionY();
-		}
-
-		return ret;
-	}
-
-	RE::NiPoint3 FocusResolver::GetReferenceFocusPosition(RE::TESObjectREFR* a_ref)
-	{
-		RE::NiPoint3 targetPosition = a_ref->GetPosition();
-		if (a_ref->IsActor()) {
-			auto head = a_ref->GetNodeByName("NPC Head [Head]");
-			if (head)
-				targetPosition = head->world.translate;
-		}
-		return targetPosition;
-	}
-
-	float FocusResolver::GetDistanceToReference(RE::TESObjectREFR* a_ref)
-	{
-		auto* camera = RE::Main::WorldRootCamera();
-		RE::NiPoint3 cameraPosition = camera ? camera->world.translate : GetCameraPos();
-		return cameraPosition.GetDistance(GetReferenceFocusPosition(a_ref));
-	}
-
-	bool FocusResolver::GetReferenceFocusCoord(RE::TESObjectREFR* a_ref, float2& a_focusCoord)
-	{
-		auto* camera = RE::Main::WorldRootCamera();
-		if (!camera)
-			return false;
-
-		float screenX = 0.0f;
-		float screenY = 0.0f;
-		float screenZ = 0.0f;
-		if (!camera->WorldPtToScreenPt3(GetReferenceFocusPosition(a_ref), screenX, screenY, screenZ, 1e-5f) ||
-			!std::isfinite(screenX) || !std::isfinite(screenY) || screenZ <= 0.0f ||
-			screenX < 0.0f || screenX > 1.0f || screenY < 0.0f || screenY > 1.0f) {
-			return false;
-		}
-
-		// WorldPtToScreenPt3 uses a bottom-left origin; texture UVs use a top-left origin.
-		a_focusCoord = float2(screenX, 1.0f - screenY);
-		return true;
-	}
+	constexpr float kAspectEpsilon = 1e-4f;
 
 	RE::TESObjectREFR* FocusResolver::FindTarget(bool a_allowConsoleSelection, uint& a_currentRef)
 	{
 		RE::TESObjectREFR* target = nullptr;
-		const auto consoleRef = RE::Console::GetSelectedRef();
+		const auto consoleRef = Util::GetSelectedConsoleReference();
 		if (a_allowConsoleSelection) {
 			if (consoleRef && !consoleRef->IsDisabled() && !consoleRef->IsDeleted() && consoleRef->Is3DLoaded()) {
 				a_currentRef = consoleRef->formID;
@@ -152,16 +70,12 @@ namespace CinematicCamera
 			}
 		}
 
-		if (GetTargetLockEnabled()) {
-			target = g_TDM->GetCurrentTarget().get().get();
+		if (const auto targetLock = Util::GetTargetLockTarget()) {
+			target = targetLock.get().get();
 		}
 
-		if (GetInDialogue()) {
-			if (RE::MenuTopicManager::GetSingleton()->speaker) {
-				target = RE::MenuTopicManager::GetSingleton()->speaker.get().get();
-			} else {
-				target = RE::MenuTopicManager::GetSingleton()->lastSpeaker.get().get();
-			}
+		if (const auto dialogueTarget = Util::GetDialogueTarget()) {
+			target = dialogueTarget.get().get();
 		}
 
 		return target;
@@ -173,7 +87,6 @@ namespace CinematicCamera
 
 		RE::TESObjectREFR* target = FindTarget(a_allowConsoleSelection, a_currentRef);
 		if (!target) {
-			// Target lost: hold the last valid input.
 			if (hasValidHistory) {
 				result.hasTarget = true;
 				result.projected = historyProjected;
@@ -183,10 +96,10 @@ namespace CinematicCamera
 			return result;
 		}
 
-		const float distanceGameUnits = GetDistanceToReference(target);
+		const float distanceGameUnits = Util::GetCameraDistanceToReference(target);
 		result.hasTarget = true;
 		result.distanceM = Util::Units::GameUnitsToMeters(distanceGameUnits);
-		result.projected = GetReferenceFocusCoord(target, result.focusCoord);
+		result.projected = Util::GetReferenceFocusCoord(target, result.focusCoord);
 
 		hasValidHistory = true;
 		historyProjected = result.projected;
@@ -194,10 +107,6 @@ namespace CinematicCamera
 		historyDistanceM = result.distanceM;
 		return result;
 	}
-
-	/////////////////////////////////////////////////////////////////////////////////
-	// Controller: serialization
-	/////////////////////////////////////////////////////////////////////////////////
 
 	void Controller::LoadSettings(json& o_json)
 	{
@@ -207,6 +116,7 @@ namespace CinematicCamera
 
 	void Controller::SaveSettings(json& o_json)
 	{
+		ValidateSettings();
 		o_json = settings;
 	}
 
@@ -221,7 +131,6 @@ namespace CinematicCamera
 		auto& fb = settings.Filmback;
 		fb.Preset = std::clamp(fb.Preset, (int)FilmbackPreset::FullFrame, (int)FilmbackPreset::Custom);
 		fb.GateFit = std::clamp(fb.GateFit, (int)GateFit::Horizontal, (int)GateFit::Vertical);
-		// Non-custom presets own the sensor dimensions.
 		switch ((FilmbackPreset)fb.Preset) {
 		case FilmbackPreset::Super35:
 			fb.SensorWidthMM = 24.89f;
@@ -232,8 +141,8 @@ namespace CinematicCamera
 			fb.SensorHeightMM = 15.7f;
 			break;
 		case FilmbackPreset::Custom:
-			fb.SensorWidthMM = std::clamp(fb.SensorWidthMM, 1.0f, 100.0f);
-			fb.SensorHeightMM = std::clamp(fb.SensorHeightMM, 1.0f, 100.0f);
+			fb.SensorWidthMM = Util::ClampFinite(fb.SensorWidthMM, 1.0f, 100.0f, 36.0f);
+			fb.SensorHeightMM = Util::ClampFinite(fb.SensorHeightMM, 1.0f, 100.0f, 24.0f);
 			break;
 		case FilmbackPreset::FullFrame:
 		default:
@@ -243,32 +152,28 @@ namespace CinematicCamera
 		}
 
 		auto& lens = settings.Lens;
-		lens.FocalLengthMM = std::clamp(lens.FocalLengthMM, 1.0f, 300.0f);
-		lens.FNumber = std::clamp(lens.FNumber, 0.7f, 32.0f);
+		lens.FocalLengthMM = Util::ClampFinite(lens.FocalLengthMM, 1.0f, 300.0f, 50.0f);
+		lens.FNumber = Util::ClampFinite(lens.FNumber, 0.7f, 32.0f, 2.8f);
 		lens.ApertureBladeCount = std::clamp(lens.ApertureBladeCount, 4, 10);
-		lens.ApertureBladeRotationDeg = std::clamp(lens.ApertureBladeRotationDeg, 0.0f, 360.0f);
-		lens.ApertureRoundness = std::clamp(lens.ApertureRoundness, 0.0f, 1.0f);
+		lens.ApertureBladeRotationDeg = Util::ClampFinite(lens.ApertureBladeRotationDeg, 0.0f, 360.0f, 0.0f);
+		lens.ApertureRoundness = Util::ClampFinite(lens.ApertureRoundness, 0.0f, 1.0f, 0.5f);
 
 		auto& focus = settings.Focus;
 		focus.Mode = std::clamp(focus.Mode, (int)FocusMode::Manual, (int)FocusMode::Target);
-		focus.ManualDistanceM = std::clamp(focus.ManualDistanceM, 0.01f, 10000.0f);
-		focus.ScreenPointUV.x = std::clamp(focus.ScreenPointUV.x, 0.0f, 1.0f);
-		focus.ScreenPointUV.y = std::clamp(focus.ScreenPointUV.y, 0.0f, 1.0f);
-		focus.TransitionSpeed = std::clamp(focus.TransitionSpeed, 0.1f, 1.0f);
+		focus.ManualDistanceM = Util::ClampFinite(focus.ManualDistanceM, 0.01f, 10000.0f, 10.0f);
+		focus.ScreenPointUV.x = Util::ClampFinite(focus.ScreenPointUV.x, 0.0f, 1.0f, 0.5f);
+		focus.ScreenPointUV.y = Util::ClampFinite(focus.ScreenPointUV.y, 0.0f, 1.0f, 0.5f);
+		focus.TransitionSpeed = Util::ClampFinite(focus.TransitionSpeed, 0.1f, 1.0f, 0.5f);
 
 		auto& exp = settings.Exposure;
 		exp.Mode = std::clamp(exp.Mode, (int)ExposureMode::AutoISO, (int)ExposureMode::Manual);
-		exp.ISO = std::clamp(exp.ISO, 25.0f, 12800.0f);
-		exp.MinISO = std::clamp(exp.MinISO, 25.0f, 12800.0f);
-		exp.MaxISO = std::clamp(exp.MaxISO, exp.MinISO, 12800.0f);
-		exp.FrameRate = std::clamp(exp.FrameRate, 1.0f, 240.0f);
-		exp.ShutterAngleDeg = std::clamp(exp.ShutterAngleDeg, 1.0f, 360.0f);
-		exp.ExposureCompensationEV = std::clamp(exp.ExposureCompensationEV, -5.0f, 5.0f);
+		exp.ISO = Util::ClampFinite(exp.ISO, 25.0f, 12800.0f, 100.0f);
+		exp.MinISO = Util::ClampFinite(exp.MinISO, 25.0f, 12800.0f, 25.0f);
+		exp.MaxISO = Util::ClampFinite(exp.MaxISO, exp.MinISO, 12800.0f, 12800.0f);
+		exp.FrameRate = Util::ClampFinite(exp.FrameRate, 1.0f, 240.0f, 24.0f);
+		exp.ShutterAngleDeg = Util::ClampFinite(exp.ShutterAngleDeg, 1.0f, 360.0f, 180.0f);
+		exp.ExposureCompensationEV = Util::ClampFinite(exp.ExposureCompensationEV, -5.0f, 5.0f, 0.0f);
 	}
-
-	/////////////////////////////////////////////////////////////////////////////////
-	// Controller: per-frame state
-	/////////////////////////////////////////////////////////////////////////////////
 
 	PhysicalCameraState Controller::BuildState(float viewportAspect) const
 	{
@@ -282,7 +187,6 @@ namespace CinematicCamera
 		s.SensorWidthMM = fb.SensorWidthMM;
 		s.SensorHeightMM = fb.SensorHeightMM;
 
-		// The horizontal sensor extent that matches the game FOV under the gate fit.
 		if ((GateFit)fb.GateFit == GateFit::Vertical) {
 			s.EffectiveSensorWidthMM = fb.SensorHeightMM * viewportAspect;
 			s.VerticalFOVDeg = DirectX::XMConvertToDegrees(2.0f * std::atan(fb.SensorHeightMM / (2.0f * lens.FocalLengthMM)));
@@ -325,13 +229,10 @@ namespace CinematicCamera
 	void Controller::Update(bool runnable, float viewportAspect)
 	{
 		if (!settings.Enabled || !runnable) {
-			// Conditional restore: only when nothing else has taken the value
-			// since our last write.
-			if (fovState == FovState::Applied || fovState == FovState::ExternallyModified) {
-				if (auto playerCamera = RE::PlayerCamera::GetSingleton()) {
-					float& worldFOV = playerCamera->GetRuntimeData2().worldFOV;
-					if (std::abs(worldFOV - lastAppliedFOV) < kFovEpsilon)
-						worldFOV = restoreFOV;
+			if (!globals::game::isVR && (fovState == FovState::Applied || fovState == FovState::ExternallyModified)) {
+				if (auto* worldFOV = Util::GetWorldFOV()) {
+					if (std::abs(*worldFOV - lastAppliedFOV) < kFovEpsilon)
+						*worldFOV = restoreFOV;
 				}
 			}
 			fovState = settings.Enabled ? FovState::Suspended : FovState::Inactive;
@@ -341,13 +242,13 @@ namespace CinematicCamera
 
 		const bool resumed = fovState != FovState::Applied && fovState != FovState::ExternallyModified;
 
+		ValidateSettings();
+		viewportAspect = std::isfinite(viewportAspect) && viewportAspect > 0.0f ? viewportAspect : Util::kFallbackCameraAspect;
 		PhysicalCameraState s = BuildState(viewportAspect);
 		if (s.Valid) {
 			activeState = s;
 			stateValid = true;
-			++stateRevision;
 		} else if (!stateValid) {
-			// Invalid parameters with no valid history: suspend.
 			fovState = FovState::Invalid;
 			return;
 		}
@@ -360,24 +261,28 @@ namespace CinematicCamera
 
 	void Controller::ApplyFOV(float viewportAspect)
 	{
-		auto playerCamera = RE::PlayerCamera::GetSingleton();
-		if (!playerCamera) {
+		// The headset owns VR projection, so only the optical effect settings are applied.
+		if (globals::game::isVR) {
+			fovState = FovState::Unavailable;
+			return;
+		}
+
+		auto* cameraFOV = Util::GetWorldFOV();
+		if (!cameraFOV) {
 			fovState = FovState::Unavailable;
 			fovWritePending = true;
 			return;
 		}
-		float& worldFOV = playerCamera->GetRuntimeData2().worldFOV;
+		float& worldFOV = *cameraFOV;
 
 		const float target = std::clamp(activeState.HorizontalFOVDeg, kMinFOVDeg, kMaxFOVDeg);
 
-		// Detect an external FOV writer since our last write.
 		if (fovState == FovState::Applied && std::abs(worldFOV - lastAppliedFOV) >= kFovEpsilon)
 			fovState = FovState::ExternallyModified;
 
-		// Write only when the desired value (or aspect under Vertical fit)
-		// changed, or a write is pending — never per frame.
 		const bool targetChanged = std::abs(target - lastAppliedFOV) >= kFovEpsilon;
-		const bool aspectChanged = std::abs(viewportAspect - lastAppliedAspect) >= 1e-4f;
+		const bool aspectChanged = (GateFit)settings.Filmback.GateFit == GateFit::Vertical &&
+		                           std::abs(viewportAspect - lastAppliedAspect) >= kAspectEpsilon;
 		if (!fovWritePending && !targetChanged && !aspectChanged) {
 			if (fovState == FovState::ExternallyModified)
 				return;  // unchanged target: never fight an external writer
@@ -385,7 +290,6 @@ namespace CinematicCamera
 				return;  // still correct
 		}
 
-		// New transaction: the restore baseline is the value being replaced.
 		if (fovState != FovState::Applied || std::abs(worldFOV - lastAppliedFOV) >= kFovEpsilon)
 			restoreFOV = worldFOV;
 
@@ -395,10 +299,6 @@ namespace CinematicCamera
 		fovWritePending = false;
 		fovState = FovState::Applied;
 	}
-
-	/////////////////////////////////////////////////////////////////////////////////
-	// Controller: UI
-	/////////////////////////////////////////////////////////////////////////////////
 
 	const char* Controller::GetFilmbackPresetName() const
 	{
@@ -434,6 +334,42 @@ namespace CinematicCamera
 		}
 	}
 
+	void Controller::DrawExposureSettings()
+	{
+		auto& exp = settings.Exposure;
+		constexpr auto logSliderFlags = ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic;
+		ImGui::SeparatorText(T("feature.post_processing.cinematic_camera.exposure", "Exposure"));
+		const char* exposureModes[] = {
+			T("feature.post_processing.cinematic_camera.exposure_auto_iso", "Auto ISO"),
+			T("feature.post_processing.cinematic_camera.exposure_manual", "Manual"),
+		};
+		Util::Combo(T("feature.post_processing.cinematic_camera.exposure_mode", "Exposure Mode"), &exp.Mode, exposureModes);
+		const bool autoISO = (ExposureMode)exp.Mode == ExposureMode::AutoISO;
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextUnformatted(autoISO ?
+									   T("feature.post_processing.cinematic_camera.auto_iso_desc", "Aperture and shutter stay fixed. Metering adjusts ISO within the selected limits; exposure compensation shifts the metering target. At the limits, the image may remain too dark or too bright.") :
+									   T("feature.post_processing.cinematic_camera.manual_exposure_desc", "Aperture, shutter and ISO determine exposure. Scene brightness does not change it automatically; exposure compensation is only used in Auto ISO mode."));
+		if (autoISO) {
+			ImGui::SliderFloat(T("feature.post_processing.cinematic_camera.iso_min", "Minimum ISO"), &exp.MinISO, 25.0f, exp.MaxISO, "%.0f", logSliderFlags);
+			ImGui::SliderFloat(T("feature.post_processing.cinematic_camera.iso_max", "Maximum ISO"), &exp.MaxISO, exp.MinISO, 12800.0f, "%.0f", logSliderFlags);
+		} else {
+			ImGui::SliderFloat(T("feature.post_processing.cinematic_camera.iso", "ISO"), &exp.ISO, 25.0f, 12800.0f, "%.0f", logSliderFlags);
+		}
+		ImGui::SliderFloat(T("feature.post_processing.cinematic_camera.frame_rate", "Frame Rate"), &exp.FrameRate, 1.0f, 240.0f, "%.2f fps", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper())
+			ImGui::TextUnformatted(T("feature.post_processing.cinematic_camera.frame_rate_desc", "Virtual camera frame rate used with the shutter angle to calculate exposure time. Does not change or limit the game's frame rate."));
+		ImGui::SliderFloat(T("feature.post_processing.cinematic_camera.shutter_angle", "Shutter Angle"), &exp.ShutterAngleDeg, 1.0f, 360.0f, "%.0f°", ImGuiSliderFlags_AlwaysClamp);
+		if (autoISO)
+			ImGui::SliderFloat(T("feature.post_processing.cinematic_camera.exposure_compensation", "Exposure Compensation"), &exp.ExposureCompensationEV, -5.0f, 5.0f, "%+.2f EV", ImGuiSliderFlags_AlwaysClamp);
+
+		if (const auto* state = GetState()) {
+			ImGui::TextDisabled(T("feature.post_processing.cinematic_camera.shutter_readout", "Shutter: 1/%.2f s"), 1.0f / std::max(state->ShutterTimeS, 1e-6f));
+		}
+		Util::SettingHint(T("feature.post_processing.cinematic_camera.exposure_note",
+							  "Exposure processing is active while Cinematic Camera is active. Metering area and adaptation speed are configured in Histogram Auto Exposure. Motion Blur follows the shutter angle."),
+			false);
+	}
+
 	void Controller::DrawSettings(PhysicalLens* physicalLens)
 	{
 		if (!settings.Enabled)
@@ -442,7 +378,6 @@ namespace CinematicCamera
 		auto& fb = settings.Filmback;
 		auto& lens = settings.Lens;
 		auto& focus = settings.Focus;
-		auto& exp = settings.Exposure;
 
 		constexpr auto logSliderFlags = ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic;
 		Util::SettingHint(T("feature.post_processing.cinematic_camera.slider_input_hint", "Ctrl+click a slider to enter an exact value."), false);
@@ -455,7 +390,7 @@ namespace CinematicCamera
 				T("feature.post_processing.cinematic_camera.preset_aps_c", "APS-C"),
 				T("feature.post_processing.cinematic_camera.custom", "Custom"),
 			};
-			if (ImGui::Combo(T("feature.post_processing.cinematic_camera.preset", "Filmback Preset"), &fb.Preset, presetNames, (int)std::size(presetNames))) {
+			if (Util::Combo(T("feature.post_processing.cinematic_camera.preset", "Filmback Preset"), &fb.Preset, presetNames)) {
 				ValidateSettings();
 			}
 
@@ -470,7 +405,7 @@ namespace CinematicCamera
 				T("feature.post_processing.cinematic_camera.gate_fit_horizontal", "Horizontal"),
 				T("feature.post_processing.cinematic_camera.gate_fit_vertical", "Vertical"),
 			};
-			ImGui::Combo(T("feature.post_processing.cinematic_camera.gate_fit", "Gate Fit"), &fb.GateFit, gateFitNames, (int)std::size(gateFitNames));
+			Util::Combo(T("feature.post_processing.cinematic_camera.gate_fit", "Gate Fit"), &fb.GateFit, gateFitNames);
 			if (auto _tt = Util::HoverTooltipWrapper())
 				ImGui::TextUnformatted(T("feature.post_processing.cinematic_camera.gate_fit_desc",
 					"Which sensor dimension maps to the game FOV. Horizontal keeps the horizontal angle of view; Vertical keeps the vertical angle and derives the horizontal FOV from the viewport aspect."));
@@ -524,7 +459,7 @@ namespace CinematicCamera
 			T("feature.post_processing.cinematic_camera.focus_screen_point", "Screen Point"),
 			T("feature.post_processing.cinematic_camera.focus_target", "Target"),
 		};
-		ImGui::Combo(T("feature.post_processing.cinematic_camera.focus_mode", "Focus Mode"), &focus.Mode, modeNames, (int)std::size(modeNames));
+		Util::Combo(T("feature.post_processing.cinematic_camera.focus_mode", "Focus Mode"), &focus.Mode, modeNames);
 
 		if ((FocusMode)focus.Mode != FocusMode::ScreenPoint) {
 			const char* distanceLabel = (FocusMode)focus.Mode == FocusMode::Target ?
@@ -541,7 +476,7 @@ namespace CinematicCamera
 			Util::PercentageSlider(T("feature.post_processing.cinematic_camera.focus_point_y", "Vertical Focus Position"), &focus.ScreenPointUV.y, 0.f, 100.f, "%.1f%%", ImGuiSliderFlags_AlwaysClamp);
 			if (auto _tt = Util::HoverTooltipWrapper())
 				ImGui::TextUnformatted(T("feature.post_processing.cinematic_camera.focus_point_y_desc", "0% is the top edge; 100% is the bottom edge."));
-			ImGui::BeginDisabled(SceneWidgetInterceptor::IsArmed());
+			ImGui::BeginDisabled(SettingsControl::IsReplicating());
 			if (Util::Button(T("feature.post_processing.cinematic_camera.center_focus_point", "Center Focus Point")))
 				focus.ScreenPointUV = float2(0.5f, 0.5f);
 			ImGui::EndDisabled();
@@ -556,36 +491,7 @@ namespace CinematicCamera
 				false);
 		}
 
-		ImGui::SeparatorText(T("feature.post_processing.cinematic_camera.exposure", "Exposure"));
-		const char* exposureModes[] = {
-			T("feature.post_processing.cinematic_camera.exposure_auto_iso", "Auto ISO"),
-			T("feature.post_processing.cinematic_camera.exposure_manual", "Manual"),
-		};
-		ImGui::Combo(T("feature.post_processing.cinematic_camera.exposure_mode", "Exposure Mode"), &exp.Mode, exposureModes, (int)std::size(exposureModes));
-		const bool autoISO = (ExposureMode)exp.Mode == ExposureMode::AutoISO;
-		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::TextUnformatted(autoISO ?
-									   T("feature.post_processing.cinematic_camera.auto_iso_desc", "Aperture and shutter stay fixed. Metering adjusts ISO within the selected limits; exposure compensation shifts the metering target. At the limits, the image may remain too dark or too bright.") :
-									   T("feature.post_processing.cinematic_camera.manual_exposure_desc", "Aperture, shutter and ISO determine exposure. Scene brightness does not change it automatically; exposure compensation is only used in Auto ISO mode."));
-		if (autoISO) {
-			ImGui::SliderFloat(T("feature.post_processing.cinematic_camera.iso_min", "Minimum ISO"), &exp.MinISO, 25.0f, exp.MaxISO, "%.0f", logSliderFlags);
-			ImGui::SliderFloat(T("feature.post_processing.cinematic_camera.iso_max", "Maximum ISO"), &exp.MaxISO, exp.MinISO, 12800.0f, "%.0f", logSliderFlags);
-		} else {
-			ImGui::SliderFloat(T("feature.post_processing.cinematic_camera.iso", "ISO"), &exp.ISO, 25.0f, 12800.0f, "%.0f", logSliderFlags);
-		}
-		ImGui::SliderFloat(T("feature.post_processing.cinematic_camera.frame_rate", "Frame Rate"), &exp.FrameRate, 1.0f, 240.0f, "%.2f fps", ImGuiSliderFlags_AlwaysClamp);
-		if (auto _tt = Util::HoverTooltipWrapper())
-			ImGui::TextUnformatted(T("feature.post_processing.cinematic_camera.frame_rate_desc", "Virtual camera frame rate used with the shutter angle to calculate exposure time. Does not change or limit the game's frame rate."));
-		ImGui::SliderFloat(T("feature.post_processing.cinematic_camera.shutter_angle", "Shutter Angle"), &exp.ShutterAngleDeg, 1.0f, 360.0f, "%.0f°", ImGuiSliderFlags_AlwaysClamp);
-		if (autoISO)
-			ImGui::SliderFloat(T("feature.post_processing.cinematic_camera.exposure_compensation", "Exposure Compensation"), &exp.ExposureCompensationEV, -5.0f, 5.0f, "%+.2f EV", ImGuiSliderFlags_AlwaysClamp);
-
-		if (const auto* state = GetState()) {
-			ImGui::TextDisabled(T("feature.post_processing.cinematic_camera.shutter_readout", "Shutter: 1/%.2f s"), 1.0f / std::max(state->ShutterTimeS, 1e-6f));
-		}
-		Util::SettingHint(T("feature.post_processing.cinematic_camera.exposure_note",
-							  "Exposure processing is active while Cinematic Camera is active. Metering area and adaptation speed are configured in Histogram Auto Exposure. Motion Blur follows the shutter angle."),
-			false);
+		DrawExposureSettings();
 
 		// FOV ownership status.
 		ImGui::Spacing();

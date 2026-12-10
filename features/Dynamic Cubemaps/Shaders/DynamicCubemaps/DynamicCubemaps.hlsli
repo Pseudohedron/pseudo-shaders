@@ -2,7 +2,6 @@
 #define DYNAMICCUBEMAPS_HLSLI
 
 #include "Common/BRDF.hlsli"
-#include "Common/ColorManagement.hlsli"
 
 #if defined(SKYLIGHTING)
 #	include "Skylighting/Skylighting.hlsli"
@@ -38,18 +37,25 @@ namespace DynamicCubemaps
 													max(0, SharedData::GetAmbient(R)))) *
 		                                        Color::ReflectionNormalisationScale;
 
+#		if defined(IBL)
+		const bool useIBL = ImageBasedLighting::UseForDraw();
+#		endif
+
 #		if defined(IBL) && defined(LIGHTING)
 		const bool inWorld = (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld);
 		const bool inReflection = (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection);
-		const bool useStaticIBL = SharedData::iblSettings.EnableIBL && SharedData::iblSettings.UseStaticIBL && !inWorld && !inReflection;
+		const bool useStaticIBL = useIBL && SharedData::iblSettings.UseStaticIBL && !inWorld && !inReflection;
 #		else
 		const bool useStaticIBL = false;
 #		endif
 
 		if (!useStaticIBL) {
-#		if defined(SKYLIGHTING)
-			float skylightingSpecular = 0.0;
+#		if defined(IBL) || defined(SKYLIGHTING)
+			float skylightingSpecular = 1.0;
 			float skylightingVisibility = 1.0;
+#		endif
+#		if defined(SKYLIGHTING)
+			skylightingSpecular = 0.0;
 			if (!SharedData::InInterior) {
 				skylightingSpecular = Skylighting::EvaluateSpecular(skylighting, SphericalHarmonics::FauxSpecularLobe(N, V, roughness), skylightingFadeOut);
 				skylightingVisibility = Skylighting::EvaluateVisibility(skylighting, skylightingFadeOut);
@@ -57,35 +63,22 @@ namespace DynamicCubemaps
 #		endif
 
 #		if defined(IBL)
-			if (SharedData::iblSettings.EnableIBL) {
-				float3 envSample = EnvTexture.SampleLevel(SampColorSampler, R, level);
-				float3 fullSample = EnvReflectionsTexture.SampleLevel(SampColorSampler, R, level);
-				float3 envSpecular = 0.0;
-				float3 skySpecular = 0.0;
+			if (useIBL) {
+				float3 envSpecular;
+				float3 skySpecular;
+				ImageBasedLighting::ComputeSpecularIBL(
+					EnvTexture,
+					EnvReflectionsTexture,
+					SampColorSampler,
+					R,
+					level,
+					directionalAmbientColorSpecular,
+					skylightingSpecular,
+					skylightingVisibility,
+					envSpecular,
+					skySpecular);
 
-				if (SharedData::iblSettings.DALCMode >= 2) {
-					// Mode 2/3: DALC-normalized env scaled by DALCAmount + sky overlay
-					float envLum = Color::RGBToLuminance(EnvTexture.SampleLevel(SampColorSampler, R, 15));
-					envSpecular = ColorManagement::SceneToLinear((envSample / max(envLum, 0.001)) * directionalAmbientColorSpecular) * SharedData::iblSettings.DALCAmount;
-					skySpecular = ColorManagement::SceneToLinear(max(0, fullSample - envSample)) * SharedData::iblSettings.SkyIBLScale;
-#			if defined(SKYLIGHTING)
-					envSpecular *= (SharedData::iblSettings.DALCMode == 3) ? skylightingVisibility : 1.0;
-					skySpecular *= skylightingSpecular;
-#			endif
-				} else {
-					// Mode 0/1: IBL ratio-based
-					float3 ratio = ImageBasedLighting::GetCachedIBLRatio();
-					envSpecular = ColorManagement::SceneToLinear(envSample * ratio) * SharedData::iblSettings.EnvIBLScale;
-					skySpecular = ColorManagement::SceneToLinear(max(0, fullSample - envSample)) * SharedData::iblSettings.SkyIBLScale;
-#			if defined(SKYLIGHTING)
-					skySpecular *= skylightingSpecular;
-#			endif
-				}
-				if (SharedData::InInterior) {
-					skySpecular = 0;
-				}
-
-				float3 reflectionsSpecular = ColorManagement::SceneToLinear(fullSample) * SharedData::iblSettings.SkyIBLScale;
+				float3 reflectionsSpecular = Color::IrradianceToLinear(EnvReflectionsTexture.SampleLevel(SampColorSampler, R, level)) * SharedData::iblSettings.SkyIBLScale;
 #			if defined(SKYLIGHTING)
 				reflectionsSpecular *= skylightingSpecular;
 #			endif
@@ -99,22 +92,22 @@ namespace DynamicCubemaps
 					float3 specularIrradiance = EnvTexture.SampleLevel(SampColorSampler, R, level);
 					float specularIrradianceLuminance = Color::RGBToLuminance(EnvTexture.SampleLevel(SampColorSampler, R, 15));
 					specularIrradiance = (specularIrradiance / max(specularIrradianceLuminance, 0.001)) * directionalAmbientColorSpecular;
-					finalIrradiance = ColorManagement::SceneToLinear(specularIrradiance);
+					finalIrradiance = Color::IrradianceToLinear(specularIrradiance);
 				} else {
 					float3 specularIrradianceReflections = 0.0;
 					if (skylightingSpecular > 0.0) {
 						specularIrradianceReflections = EnvReflectionsTexture.SampleLevel(SampColorSampler, R, level);
 						float lum = Color::RGBToLuminance(EnvReflectionsTexture.SampleLevel(SampColorSampler, R, 15));
 						specularIrradianceReflections = (specularIrradianceReflections / max(lum, 0.001)) * directionalAmbientColorSpecular;
-						specularIrradianceReflections = ColorManagement::SceneToLinear(specularIrradianceReflections);
+						specularIrradianceReflections = Color::IrradianceToLinear(specularIrradianceReflections);
 					}
 					float3 specularIrradiance = 0.0;
 					if (skylightingSpecular < 1.0) {
 						specularIrradiance = EnvTexture.SampleLevel(SampColorSampler, R, level);
 						float lum = Color::RGBToLuminance(EnvTexture.SampleLevel(SampColorSampler, R, 15));
-						float dalcScaled = ColorManagement::SceneColor::ScaleByLinear(directionalAmbientColorSpecular, skylightingSpecular);
+						float dalcScaled = Color::IrradianceToGamma(Color::IrradianceToLinear(directionalAmbientColorSpecular) * skylightingSpecular);
 						specularIrradiance = (specularIrradiance / max(lum, 0.001)) * dalcScaled;
-						specularIrradiance = ColorManagement::SceneToLinear(specularIrradiance);
+						specularIrradiance = Color::IrradianceToLinear(specularIrradiance);
 					}
 					finalIrradiance = lerp(specularIrradiance, specularIrradianceReflections, skylightingSpecular);
 				}
@@ -122,7 +115,7 @@ namespace DynamicCubemaps
 				float3 specularIrradiance = EnvReflectionsTexture.SampleLevel(SampColorSampler, R, level);
 				float specularIrradianceLuminance = Color::RGBToLuminance(EnvReflectionsTexture.SampleLevel(SampColorSampler, R, 15));
 				specularIrradiance = (specularIrradiance / max(specularIrradianceLuminance, 0.001)) * directionalAmbientColorSpecular;
-				finalIrradiance = ColorManagement::SceneToLinear(specularIrradiance);
+				finalIrradiance = Color::IrradianceToLinear(specularIrradiance);
 #		endif
 			}
 		} else {

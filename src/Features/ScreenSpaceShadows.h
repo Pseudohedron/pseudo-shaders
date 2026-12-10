@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Buffer.h"
+#include "Utils/LazyShader.h"
 
 struct ScreenSpaceShadows : Feature
 {
@@ -26,12 +27,13 @@ public:
 
 	struct BendSettings
 	{
-		float SurfaceThickness = 0.02f;
+		float SurfaceThickness = !globals::game::isVR ? 0.02f : 0.010f;
 		float BilinearThreshold = 0.02f;
-		float ShadowContrast = 1.0f;
+		float ShadowContrast = !globals::game::isVR ? 1.0f : 4.0f;
 		uint Enable = 1;
 		uint SampleCount = 1;
-		uint pad0[3];
+		uint EnableFoveated = 0;
+		uint pad0[2];
 	};
 
 	BendSettings bendSettings;
@@ -52,23 +54,64 @@ public:
 									   // The 'USE_HALF_PIXEL_OFFSET' macro might need to be defined if sampling at exact pixel coordinates isn't precise (e.g., if odd patterns appear in the shadow).
 
 		float2 DynamicRes;
+		float FoveatedData0[4];         // x=centerScale, y=centerFeather, z=centerHorizontalScale, w=enabled
+		float FoveatedCenterOffset[4];  // xy=current eye's center offset (selected per-eye at dispatch), zw=padding
 
 		BendSettings settings;
+		float2 nativeEndSplitDistances{};
+		uint32_t limitToNativeShadows = 0;
+		uint32_t padding = 0;
 	};
 	STATIC_ASSERT_ALIGNAS_16(RaymarchCB);
+	static_assert(sizeof(RaymarchCB) == 128);
+
+	bool enableStereoSync = true;
+
+	struct alignas(16) StereoSyncCB
+	{
+		float FrameDim[2];
+		float RcpFrameDim[2];
+		float DispatchBase[2];
+		float DispatchExtent[2];
+		float FoveatedData0[4];  // x=centerScale, y=centerFeather, z=centerHorizontalScale, w=enabled
+		float FoveatedCenterOffset[4];
+	};
+	STATIC_ASSERT_ALIGNAS_16(StereoSyncCB);
 
 	ID3D11SamplerState* pointBorderSampler = nullptr;
 
 	ConstantBuffer* raymarchCB = nullptr;
-	ID3D11ComputeShader* raymarchCS = nullptr;
+	Util::LazyShader<ID3D11ComputeShader> raymarchCS;
+	Util::LazyShader<ID3D11ComputeShader> raymarchRightCS;
 
 	Texture2D* screenSpaceShadowsTexture = nullptr;
+
+	// VR stereo sync resources
+	Texture2D* stereoSyncCopyTex = nullptr;
+	ConstantBuffer* stereoSyncCB = nullptr;
+	Util::LazyShader<ID3D11ComputeShader> stereoSyncCS;
 
 	/** @brief Creates the raymarch constant buffer, point border sampler, and shadow output texture. */
 	virtual void SetupResources() override;
 
 	/** @brief Draws the ImGui settings UI for screen-space shadow configuration. */
 	virtual void DrawSettings() override;
+	virtual void DrawPerformanceSettings() override;
+	/// @brief DrawPerformanceSettings() only draws the stereo sync toggle.
+	bool PerformanceSectionRequiresVR() const override { return true; }
+	std::string GetPerformanceSectionLabel() override { return GetDisplayName(); }
+	int GetPerformanceOrder() const override { return 30; }
+	virtual void ApplyPerformanceProfile(PerfProfile profile) override;
+	bool MatchesPerformanceProfile(PerfProfile profile) const override;
+	/// @brief Surfaces the FOV Screen Space Shadows toggle in the Performance hub, mirroring
+	/// the SSS panel's own control.
+	void DrawPerformancePresets() override;
+	/// @brief Renders the VR stereo sync toggle. Shared by the SSS panel and
+	/// the Performance hub. VR-only; caller guards on isVR.
+	void DrawStereoToggles();
+	/// @brief Renders the FOV Screen Space Shadows checkbox + tooltip + unavailable-reason
+	/// line. Shared by the SSS panel and the Performance hub. VR-only; caller guards on isVR.
+	void DrawFoveatedToggle();
 
 	/** @brief Releases the compiled raymarch compute shader for recompilation. */
 	virtual void ClearShaderCache() override;
@@ -82,6 +125,7 @@ public:
 	 * @return The compiled ID3D11ComputeShader, or nullptr on failure.
 	 */
 	ID3D11ComputeShader* GetComputeRaymarch();
+	ID3D11ComputeShader* GetComputeRaymarchRight();
 
 	/** @brief Clears the shadow texture and dispatches shadow ray marching if conditions are met. Runs after every feature's Prepass. */
 	virtual void PostPrepass() override;
@@ -91,6 +135,9 @@ public:
 
 	/** @brief Dispatches the Bend SSS compute shader to generate screen-space contact shadows. */
 	void DrawShadows();
+	void DrawStereoSync();
 
 	virtual void RestoreDefaultSettings() override;
+
+	virtual bool SupportsVR() override { return true; };
 };

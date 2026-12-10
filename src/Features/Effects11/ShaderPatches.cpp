@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include "Utils/FileSystem.h"
+#include "Utils/StringUtils.h"
 
 namespace Util::ShaderPatches
 {
@@ -29,6 +30,10 @@ namespace Util::ShaderPatches
 					Replacement rep;
 					rep.find = r.at("find").get<std::string>();
 					rep.replace = r.at("replace").get<std::string>();
+					if (rep.find.empty()) {
+						logger::warn("[ShaderPatches] Skipping a patch with an empty 'find' for {}", entry.file);
+						continue;
+					}
 					entry.replacements.push_back(std::move(rep));
 				}
 				entries.push_back(std::move(entry));
@@ -61,9 +66,7 @@ namespace Util::ShaderPatches
 		if (pathStart != path.begin() && *(pathStart - 1) != '\\')
 			return false;
 
-		return std::equal(pathStart, pathEnd, pat.begin(), pat.end(), [](char a, char b) {
-			return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
-		});
+		return Util::IEquals(std::string_view(path).substr(path.size() - pat.size()), pat);
 	}
 
 	bool Apply(const char* filename, std::string& content)

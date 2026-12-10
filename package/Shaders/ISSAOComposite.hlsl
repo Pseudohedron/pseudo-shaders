@@ -1,7 +1,9 @@
-#include "Common/ColorManagement.hlsli"
+#include "Common/Color.hlsli"
 #include "Common/DummyVSTexCoord.hlsl"
 #include "Common/FrameBuffer.hlsli"
+#include "Common/Permutation.hlsli"
 #include "Common/PreExposure.hlsli"
+#include "Common/ReverseZ.hlsli"
 #include "Common/SharedData.hlsli"
 
 typedef VS_OUTPUT PS_INPUT;
@@ -143,6 +145,9 @@ PS_OUTPUT main(PS_INPUT input)
 	float2 screenPosition = FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(input.TexCoord);
 	float ao = SAOTex.Sample(SAOSampler, screenPosition).x;
 	float4 sourceColor = sourceTex.SampleLevel(sourceSampler, screenPosition, 0);
+	const bool gammaRenderTarget = (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::GammaRenderTarget) != 0;
+	if (ENABLE_LL && gammaRenderTarget)
+		sourceColor.xyz = Color::SceneGammaToLinear(sourceColor.xyz);
 
 	float4 composedColor = sourceColor;
 
@@ -158,38 +163,44 @@ PS_OUTPUT main(PS_INPUT input)
 	}
 
 	float snowMask = 0;
+#	if !defined(VR)
 	if (EyePosition.w != 0) {
 		float2 specSnow = snowSpecAlphaTex.Sample(snowSpecAlphaSampler, screenPosition).xy;
 		composedColor.xyz += specSnow.x * specSnow.y;
 		snowMask = specSnow.y;
 	}
+#	endif
 
 #	if defined(APPLY_SAO)
 	if (EyePosition.w != 0 && 1e-5 < snowMask) {
 		ao = min(1, SparklesParameters3.x + ao);
 	}
-	composedColor.xyz *= ao;
-#		if !defined(ENABLE_LL)
-	composedColor.xyz = abs(composedColor.xyz);
-#		endif
+	composedColor.xyz = Color::IrradianceToLinear(composedColor.xyz);
+	composedColor.xyz *= Color::IrradianceToLinear(ao);
+	composedColor.xyz = Color::IrradianceToGamma(composedColor.xyz);
 #	endif
 
-	float depth = depthTex.SampleLevel(depthSampler, screenPosition, 0).x;
+	float nativeDepth = depthTex.SampleLevel(depthSampler, screenPosition, 0).x;
+	float depth = FrameBuffer::ToStandardDepth(nativeDepth);
 	static const float GeometryDepthMax = 1.0f - EPSILON_DIVISION;
 	bool isGeometryDepth = depth < GeometryDepthMax;
 
 #	if defined(APPLY_FOG)
-	if (!SharedData::PostWaterComposite) {
+	bool applyFog = !SharedData::PostWaterComposite;
+#		if defined(EXP_HEIGHT_FOG)
+	applyFog = applyFog || (isGeometryDepth && ExponentialHeightFog::ShouldLayerVanillaFog());
+#		endif
+	if (applyFog) {
 		// Fog colours are linear radiance, matching the forward Lighting path which fogs before encoding.
 		composedColor.xyz = PreExposure::Decode(composedColor.xyz);
 		float fogDistanceFactor = (2 * CameraNearFar.x * CameraNearFar.y) / ((CameraNearFar.y + CameraNearFar.x) - (2 * (1.01 * depth - 0.01) - 1) * (CameraNearFar.y - CameraNearFar.x));
 		float fogFactor = min(FogParam.w, pow(saturate(fogDistanceFactor * FogParam.y - FogParam.x), FogParam.z));
-		// The engine writes these constants straight into the buffer, bypassing any C++ conversion hook.
-		float3 fogColor = lerp(ColorManagement::SRGBToWorking(FogNearColor.xyz), ColorManagement::SRGBToWorking(FogFarColor.xyz), fogFactor);
+		float3 fogColor = Color::Fog(lerp(FogNearColor.xyz, FogFarColor.xyz, fogFactor));
 #		if defined(IBL) || defined(EXP_HEIGHT_FOG)
-		float2 monoUV = input.TexCoord.xy;
-		float4 positionWS = float4(2 * float2(monoUV.x, -monoUV.y + 1) - 1, depth, 1);
-		positionWS = mul(FrameBuffer::CameraViewProjInverse, positionWS);
+		uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(input.TexCoord.xy);
+		float2 monoUV = Stereo::ConvertFromStereoUV(input.TexCoord.xy, eyeIndex);
+		float4 positionWS = float4(2 * float2(monoUV.x, -monoUV.y + 1) - 1, nativeDepth, 1);
+		positionWS = mul(FrameBuffer::CameraViewProjInverse[eyeIndex], positionWS);
 		positionWS.xyz = positionWS.xyz / positionWS.w;
 #		endif
 #		if defined(IBL)
@@ -198,9 +209,9 @@ PS_OUTPUT main(PS_INPUT input)
 		}
 #		endif
 #		if defined(EXP_HEIGHT_FOG)
-		bool exponentialHeightFogEnabled = SharedData::exponentialHeightFogSettings.enabled;
+		bool exponentialHeightFogEnabled = SharedData::exponentialHeightFogSettings.enabled && !SharedData::InMapMenu;
 		float4 exponentialHeightFog = (float4)0;
-		if (exponentialHeightFogEnabled) {
+		if (exponentialHeightFogEnabled && !SharedData::PostWaterComposite) {
 #			if defined(HORIZON_FIX)
 			// The HorizonFix plugin's far water meets the sky at its own horizon, far beyond the far
 			// plane, so the sky is fogged out to that distance to match the water it sits on.
@@ -209,42 +220,46 @@ PS_OUTPUT main(PS_INPUT input)
 				positionWS.xyz *= max(skyRayLength, SharedData::horizonFixSettings.farWaterDistance) / max(skyRayLength, 1e-4);
 			}
 #			endif
-			float4 fogScreenPosition = float4(monoUV * SharedData::BufferDim.xy, depth, 1.0f);
-			exponentialHeightFog = ExponentialHeightFog::GetExponentialHeightFog(positionWS.xyz, FrameBuffer::CameraPosAdjust.xyz, fogColor, fogScreenPosition);
+			float4 fogScreenPosition = float4(Stereo::ConvertToStereoUV(monoUV, eyeIndex) * SharedData::BufferDim.xy, nativeDepth, 1.0f);
+			exponentialHeightFog = ExponentialHeightFog::GetExponentialHeightFog(positionWS.xyz, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, fogColor, fogScreenPosition);
 		}
-		if (isGeometryDepth || exponentialHeightFogEnabled) {
+		if (SharedData::PostWaterComposite) {
+			composedColor.xyz = Color::BlendFog(composedColor.xyz, fogColor, fogFactor);
+		} else if (isGeometryDepth || exponentialHeightFogEnabled) {
 			float fogFade = exponentialHeightFogEnabled ? ExponentialHeightFog::GetVanillaFogFade(FogNearColor.w) : FogNearColor.w;
-			float3 fogSource = exponentialHeightFogEnabled && !isGeometryDepth ? composedColor.xyz : fogFade * composedColor.xyz;
-			// Vanilla fog only ever applies to geometry; sky pixels take height fog alone.
+			float linearFogFade = exponentialHeightFogEnabled ? ExponentialHeightFog::GetLinearVanillaFogFade(FogNearColor.w) : fogFade;
+			float fogSourceScale = exponentialHeightFogEnabled && !isGeometryDepth ? 1.0 : linearFogFade;
 			if (exponentialHeightFogEnabled && isGeometryDepth && !ExponentialHeightFog::ShouldDisableVanillaFog()) {
 				// Apply vanilla fog first, then exp fog on top
-				composedColor.xyz = lerp(fogSource, fogFade * fogColor, fogFactor);
-				composedColor.xyz = lerp(composedColor.xyz, fogFade * exponentialHeightFog.xyz, exponentialHeightFog.w);
+				composedColor.xyz = Color::BlendFog(composedColor.xyz, fogColor, fogFactor, fogFade, fogFade);
+				composedColor.xyz = lerp(composedColor.xyz, linearFogFade * exponentialHeightFog.xyz, exponentialHeightFog.w);
 			} else if (exponentialHeightFogEnabled) {
 				// Disable vanilla fog, only apply exp height fog
-				composedColor.xyz = lerp(fogSource, fogFade * exponentialHeightFog.xyz, exponentialHeightFog.w);
+				float3 fogSource = fogSourceScale * composedColor.xyz;
+				composedColor.xyz = lerp(fogSource, linearFogFade * exponentialHeightFog.xyz, exponentialHeightFog.w);
 			} else {
-				composedColor.xyz = lerp(fogSource, fogFade * fogColor, fogFactor);
+				composedColor.xyz = Color::BlendFog(composedColor.xyz, fogColor, fogFactor, fogFade, fogFade);
 			}
 		}
 #		else
 		if (isGeometryDepth) {
-			composedColor.xyz = FogNearColor.w * lerp(composedColor.xyz, fogColor, fogFactor);
+			composedColor.xyz = Color::BlendFog(composedColor.xyz, fogColor, fogFactor, FogNearColor.w, FogNearColor.w);
 		}
 #		endif
 		composedColor.xyz = PreExposure::Encode(composedColor.xyz);
 	}
 #	endif
 
+#	if !defined(VR)
 	float sparklesInput = 0;
 	if (EyePosition.w != 0 && snowMask != 0 && 1e-5 < SparklesParameters2.z) {
 		float shadowMask = shadowMaskTex.SampleLevel(shadowMaskSampler, screenPosition, 0).x;
 
-		float4 vsPosition = float4(2 * input.TexCoord.x - 1, 1 - 2 * input.TexCoord.y, depth, 1);
+		float4 vsPosition = float4(2 * input.TexCoord.x - 1, 1 - 2 * input.TexCoord.y, nativeDepth, 1);
 
-		float4 csPosition = mul(FrameBuffer::CameraViewProjInverse, vsPosition);
+		float4 csPosition = mul(FrameBuffer::CameraViewProjInverse[0], vsPosition);
 		csPosition.xyz /= csPosition.w;
-		csPosition.xyz += FrameBuffer::CameraPosAdjust.xyz;
+		csPosition.xyz += FrameBuffer::CameraPosAdjust[0].xyz;
 
 		float3 noiseSeed = 0.07 * (SparklesParameters2.x * csPosition.xyz);
 		float noiseValue = 0.5 * (SimplexNoise(noiseSeed) + 1);
@@ -259,10 +274,14 @@ PS_OUTPUT main(PS_INPUT input)
 		sparklesInput *= sparklesAttenuation;
 	}
 	sparklesInput *= snowMask;
-	float4 sparklesColor = float4(SparklesParameters4.yzw * sparklesInput, sparklesInput);
+	float4 sparklesColor = float4(Color::AuthoredColor(SparklesParameters4.yzw) * sparklesInput, sparklesInput);
 
 	composedColor *= 1 - SparklesParameters2.w;
 	composedColor += sparklesColor;
+#	endif
+
+	if (ENABLE_LL && gammaRenderTarget)
+		composedColor.xyz = Color::SceneLinearToGamma(composedColor.xyz);
 
 	psout.Color = composedColor;
 

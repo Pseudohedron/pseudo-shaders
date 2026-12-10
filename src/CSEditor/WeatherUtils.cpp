@@ -2,10 +2,13 @@
 #include "../I18n/I18n.h"
 #include "Browser/BrowserWidgets.h"
 #include "EditorWindow.h"
+#include "Menu.h"
 #include "PaletteWindow.h"
 #include "Utils/Climate.h"
 #include "Utils/Format.h"
+#include "Utils/ImGuiLayout.h"
 #include "Utils/UI.h"
+#include "imgui_internal.h"
 
 #define I18N_KEY_PREFIX "cs_editor."
 
@@ -13,36 +16,28 @@
 #include <cassert>
 #include <charconv>
 
+bool WidgetFactory::IsWidgetFocused(const Widget& widget)
+{
+	const auto* context = ImGui::GetCurrentContext();
+	if (!context)
+		return false;
+	const auto* window = ImGui::FindWindowByName(widget.GetWindowTitle().c_str());
+	return widget.IsOpen() && context->NavWindow && window && context->NavWindow->RootWindow == window->RootWindow;
+}
+
 namespace WeatherUtils::TexturePath
 {
-	std::string Normalize(std::string_view path)
-	{
-		auto result = Util::ToLower(std::string(path));
-		std::replace(result.begin(), result.end(), '/', '\\');
-		return result;
-	}
-
 	bool HasDdsExtension(std::string_view path)
 	{
-		return Normalize(path).ends_with(kDdsExtension);
+		return Util::ToGameAssetPath(path).ends_with(kDdsExtension);
 	}
 
 	bool ExistsOnDisk(std::string_view path)
 	{
-		const std::string lower = Normalize(path);
-		if (!lower.ends_with(kDdsExtension))
+		const auto resourcePath = Util::NormalizeTexturePath(path);
+		if (!Util::IsValidTexturePath(resourcePath))
 			return false;
-
-		// Reject absolute paths and ".." traversal
-		const std::filesystem::path fsPath(lower);
-		if (fsPath.is_absolute())
-			return false;
-		for (const auto& part : fsPath)
-			if (part == "..")
-				return false;
-
 		// Resolve through the resource system so BSA-packed textures count as present
-		const std::string resourcePath = lower.starts_with(kTexturePrefix) ? lower : std::string(kTexturePrefix) + lower;
 		return RE::BSResourceNiBinaryStream(resourcePath).good();
 	}
 
@@ -50,7 +45,7 @@ namespace WeatherUtils::TexturePath
 	{
 		std::string result(kResourcePrefix);
 		result.append(path);
-		if (!Normalize(result).ends_with(kDdsExtension))
+		if (!Util::ToGameAssetPath(result).ends_with(kDdsExtension))
 			result += kDdsExtension;
 		return result;
 	}
@@ -58,6 +53,89 @@ namespace WeatherUtils::TexturePath
 
 namespace WeatherUtils
 {
+	namespace
+	{
+		RE::TESWeather* observedWeather = nullptr;
+		RE::TESWeather* previousWeather = nullptr;
+	}
+
+	void ObserveWeather(const RE::Sky* sky)
+	{
+		if (!sky || sky->mode.get() != RE::Sky::Mode::kFull || !sky->currentWeather)
+			return;
+		if (sky->lastWeather && sky->lastWeather != sky->currentWeather)
+			previousWeather = sky->lastWeather;
+		else if (observedWeather && observedWeather != sky->currentWeather)
+			previousWeather = observedWeather;
+		observedWeather = sky->currentWeather;
+	}
+
+	RE::TESWeather* GetLastWeather(const RE::Sky* sky)
+	{
+		return sky->lastWeather ? sky->lastWeather : previousWeather;
+	}
+
+	void ResetWeatherHistory()
+	{
+		observedWeather = nullptr;
+		previousWeather = nullptr;
+	}
+
+	ImVec4 GetWeatherFlagColor(RE::TESWeather::WeatherDataFlag flag)
+	{
+		const auto& theme = Menu::GetSingleton()->GetTheme();
+
+		switch (flag) {
+		case RE::TESWeather::WeatherDataFlag::kRainy:
+			return ImVec4(0.4f, 0.7f, 1.0f, 1.0f);  // Light blue for rain
+		case RE::TESWeather::WeatherDataFlag::kSnow:
+			return ImVec4(0.9f, 0.9f, 1.0f, 1.0f);  // Light blue-white for snow
+		case RE::TESWeather::WeatherDataFlag::kPermAurora:
+			return ImVec4(0.8f, 0.4f, 1.0f, 1.0f);  // Purple for aurora
+		case RE::TESWeather::WeatherDataFlag::kAuroraFollowsSun:
+			return ImVec4(0.9f, 0.6f, 1.0f, 1.0f);  // Light purple for aurora follows sun
+		case RE::TESWeather::WeatherDataFlag::kCloudy:
+			return ImVec4(0.7f, 0.7f, 0.7f, 1.0f);  // Gray for cloudy
+		case RE::TESWeather::WeatherDataFlag::kPleasant:
+			return theme.StatusPalette.SuccessColor;  // Green for pleasant
+		default:
+			return theme.StatusPalette.InfoColor;  // Default blue
+		}
+	}
+
+	ImVec4 GetWeatherTypeColor(const RE::TESWeather* weather)
+	{
+		if (!weather) {
+			return Menu::GetSingleton()->GetTheme().StatusPalette.InfoColor;
+		}
+
+		const auto& theme = Menu::GetSingleton()->GetTheme();
+
+		// Priority order for weather classification colors (highest priority first)
+		static const std::vector<RE::TESWeather::WeatherDataFlag> priorityOrder = {
+			RE::TESWeather::WeatherDataFlag::kRainy,
+			RE::TESWeather::WeatherDataFlag::kSnow,
+			RE::TESWeather::WeatherDataFlag::kPermAurora,
+			RE::TESWeather::WeatherDataFlag::kAuroraFollowsSun,
+			RE::TESWeather::WeatherDataFlag::kCloudy,
+			RE::TESWeather::WeatherDataFlag::kPleasant
+		};
+
+		// Check flags in priority order
+		for (const auto& flag : priorityOrder) {
+			if (weather->data.flags.any(flag)) {
+				return GetWeatherFlagColor(flag);
+			}
+		}
+
+		// Check for unclassified/unflagged weather
+		if (weather->data.flags.underlying() == 0) {
+			return Menu::GetSingleton()->GetTheme().StatusPalette.Warning;
+		}
+
+		return theme.StatusPalette.InfoColor;  // Default blue
+	}
+
 	RE::TESForm* FindFormByEditorID(std::string_view editorID, const std::vector<std::unique_ptr<Widget>>& widgets)
 	{
 		if (editorID.empty())
@@ -279,14 +357,27 @@ static std::string BuildLocalizedControlLabel(const std::string& label)
 
 // Per-widget-type window sizes — shared across all instances of the same widget type
 static std::unordered_map<std::string, ImVec2> s_widgetTypeSizes;
+static float s_widgetTypeSizeScale = 0.0f;
 
-void SetupWidgetWindowDefaults(const char* widgetType)
+void SetupWidgetWindowDefaults(const char* widgetType, const char* windowName)
 {
+	const float scale = Util::GetUIScale();
+	if (s_widgetTypeSizeScale > 0.0f && s_widgetTypeSizeScale != scale) {
+		const float ratio = scale / s_widgetTypeSizeScale;
+		for (auto& [_, size] : s_widgetTypeSizes)
+			size = ImVec2(size.x * ratio, size.y * ratio);
+	}
+	s_widgetTypeSizeScale = scale;
+	const auto* viewport = ImGui::GetMainViewport();
+	const ImRect workArea(viewport->WorkPos, ImVec2(viewport->WorkPos.x + viewport->WorkSize.x, viewport->WorkPos.y + viewport->WorkSize.y));
+	const ImVec2 available(std::max(1.0f, workArea.GetWidth()), std::max(1.0f, workArea.GetHeight()));
+	ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(WidgetDefaults::kMinWidth * scale, available.x), std::min(WidgetDefaults::kMinHeight * scale, available.y)), available);
 	const bool resetting = EditorWindow::GetSingleton()->resetLayout;
 	const auto cond = resetting ? ImGuiCond_Always : ImGuiCond_Appearing;
-	const ImVec2 defaultSize(WidgetDefaults::kInitialWidth * Util::GetUIScale(), WidgetDefaults::kInitialHeight * Util::GetUIScale());
+	const ImVec2 defaultSize(WidgetDefaults::kInitialWidth * scale, WidgetDefaults::kInitialHeight * scale);
 	auto it = s_widgetTypeSizes.find(widgetType);
 	ImGui::SetNextWindowSize(resetting || it == s_widgetTypeSizes.end() ? defaultSize : it->second, cond);
+	Util::ImGuiLayout::PrepareScaledWindow(ImGui::FindWindowByName(windowName), scale, workArea, resetting);
 }
 
 void UpdateWidgetTypeSize(const char* widgetType)
@@ -298,6 +389,7 @@ void UpdateWidgetTypeSize(const char* widgetType)
 void ResetWidgetTypeSizes()
 {
 	s_widgetTypeSizes.clear();
+	s_widgetTypeSizeScale = 0.0f;
 }
 
 json GetWidgetTypeSizesJson()
@@ -311,6 +403,7 @@ json GetWidgetTypeSizesJson()
 void SetWidgetTypeSizesFromJson(const json& j)
 {
 	s_widgetTypeSizes.clear();
+	s_widgetTypeSizeScale = 0.0f;
 	for (auto& [key, val] : j.items()) {
 		if (val.is_array() && val.size() == 2 && val[0].is_number() && val[1].is_number()) {
 			float w = std::max(val[0].get<float>(), WidgetDefaults::kMinWidth);
@@ -484,9 +577,10 @@ namespace WeatherUtils
 	bool DrawSliderInt8(const std::string& label, int& property)
 	{
 		const auto displayLabel = BuildLocalizedControlLabel(label);
-		return DrawWithWidgetHighlight(g_currentWidget, label, [&]() {
+		const bool changed = DrawWithWidgetHighlight(g_currentWidget, label, [&]() {
 			return ImGui::SliderInt(displayLabel.c_str(), &property, -127, 127);
 		});
+		return changed;
 	}
 
 	bool DrawColorEdit(const std::string& l, float3& property, Widget* widget)
@@ -558,9 +652,10 @@ namespace WeatherUtils
 		if (w && !w->MatchesSearch(hid))
 			return false;
 
-		return DrawWithWidgetHighlight(w, hid, [&]() {
+		const bool changed = DrawWithWidgetHighlight(w, hid, [&]() {
 			return ImGui::SliderFloat(displayLabel.c_str(), &property, min, max, format);
 		});
+		return changed;
 	}
 
 	bool DrawCheckbox(const std::string& label, bool& value, Widget* widget)
@@ -613,16 +708,44 @@ namespace TOD
 
 	void GetTimeOfDayFactors(float outFactors[4])
 	{
-		using ColorTime = RE::TESWeather::ColorTime;
-		static_assert(Sunrise == static_cast<int>(ColorTime::kSunrise) && Day == static_cast<int>(ColorTime::kDay) &&
-					  Sunset == static_cast<int>(ColorTime::kSunset) && Night == static_cast<int>(ColorTime::kNight));
-		const auto sky = globals::game::sky;
-		Util::Climate::ColorTimeWeights weights{};
-		if (sky && sky->currentClimate)
-			weights = Util::Climate::GetColorTimeWeights(*sky->currentClimate, GetCurrentGameTime());
-		else
-			weights[Day] = 1.0f;
-		std::ranges::copy(weights, outFactors);
+		const auto* sky = globals::game::sky;
+		if (sky && sky->currentClimate) {
+			const auto weights = Util::Climate::GetColorTimeWeights(*sky->currentClimate, GetCurrentGameTime());
+			std::ranges::copy(weights, outFactors);
+			return;
+		}
+		// Initialize all to 0
+		for (int i = 0; i < 4; ++i)
+			outFactors[i] = 0.0f;
+
+		float currentTime = GetCurrentGameTime();
+
+		// Simplified time periods (matching Skyrim's 4-period system)
+		// Sunrise: 5-9, Day: 9-17, Sunset: 17-21, Night: 21-5
+		const float sunriseStart = 5.0f;
+		const float sunriseEnd = 9.0f;
+		const float dayStart = 9.0f;
+		const float dayEnd = 17.0f;
+		const float sunsetStart = 17.0f;
+		const float sunsetEnd = 21.0f;
+
+		if (currentTime >= sunriseStart && currentTime < sunriseEnd) {
+			// Sunrise period
+			float t = (currentTime - sunriseStart) / (sunriseEnd - sunriseStart);
+			outFactors[Sunrise] = 1.0f - t;
+			outFactors[Day] = t;
+		} else if (currentTime >= dayStart && currentTime < dayEnd) {
+			// Day period
+			outFactors[Day] = 1.0f;
+		} else if (currentTime >= sunsetStart && currentTime < sunsetEnd) {
+			// Sunset period
+			float t = (currentTime - sunsetStart) / (sunsetEnd - sunsetStart);
+			outFactors[Day] = 1.0f - t;
+			outFactors[Sunset] = t;
+		} else if (currentTime >= sunsetEnd || currentTime < sunriseStart) {
+			// Night period
+			outFactors[Night] = 1.0f;
+		}
 	}
 
 	int GetActivePeriod()
@@ -734,8 +857,8 @@ namespace TOD
 			ImGui::PushItemWidth(sliderWidth);
 			std::string id = std::string("##") + label + std::to_string(i);
 
-			if (ImGui::SliderFloat(id.c_str(), &values[i], minValue, maxValue, format))
-				changed = true;
+			const bool valueChanged = ImGui::SliderFloat(id.c_str(), &values[i], minValue, maxValue, format);
+			changed |= valueChanged;
 
 			Util::AddTooltip(std::format("{:.0f}%", factors[i] * 100.0f).c_str());
 			ImGui::PopItemWidth();
@@ -837,7 +960,7 @@ namespace TOD
 				float col4[4] = { colors[i].x, colors[i].y, colors[i].z, 1.0f };
 				float refCol[4] = { colorCache[scopedId].x, colorCache[scopedId].y, colorCache[scopedId].z, 1.0f };
 				if (ImGui::ColorPicker4((id + "_picker").c_str(), col4, ImGuiColorEditFlags_NoAlpha, refCol)) {
-					colors[i] = { col4[0], col4[1], col4[2] };
+					colors[i] = float3{ col4[0], col4[1], col4[2] };
 					changed = true;
 				}
 				ImGui::EndPopup();
@@ -918,7 +1041,8 @@ namespace TOD
 			std::string id = std::string("##") + label + std::to_string(i);
 
 			ImGui::BeginDisabled(isInherited);
-			if (ImGui::SliderFloat(id.c_str(), &values[i], minValue, maxValue, format)) {
+			const bool valueChanged = ImGui::SliderFloat(id.c_str(), &values[i], minValue, maxValue, format);
+			if (valueChanged) {
 				changed = true;
 				if (inheritFlags)
 					inheritFlags[i] = false;
@@ -967,6 +1091,7 @@ namespace TOD
 
 		if (parentColors) {
 			if (DrawInheritCheckboxAndLabel(label, inheritFlag) && inheritFlag) {
+				// Copy all parent values
 				for (int i = 0; i < Count; ++i) {
 					colors[i] = parentColors[i];
 				}
@@ -1055,7 +1180,7 @@ namespace TOD
 				float col4[4] = { cachedColor.x, cachedColor.y, cachedColor.z, 1.0f };
 				float refCol[4] = { originalColorCache[scopedId].x, originalColorCache[scopedId].y, originalColorCache[scopedId].z, 1.0f };
 				if (ImGui::ColorPicker4("##picker", col4, ImGuiColorEditFlags_NoAlpha, refCol)) {
-					cachedColor = { col4[0], col4[1], col4[2] };
+					cachedColor = float3{ col4[0], col4[1], col4[2] };
 					colors[i] = cachedColor;
 					changed = true;
 				}

@@ -9,10 +9,11 @@ namespace SceneTransitionField
 	/** @brief Draws a typed duration field, clamped to the range the manager accepts.
 	 *  @param a_id Unique within the caller's ImGui id stack.
 	 *  @param a_value Override in seconds, cleared to nullopt when the field is emptied.
-	 *  @param a_inherited Rendered dimmed while `a_value` is unset.
+	 *  @param a_inherited Default duration shown when `a_value` is unset.
 	 *  @param a_editable False draws the field inert, for a row with no entry to store a duration on.
+	 *  @param a_width Positive overrides the default toolbar width.
 	 *  @return Whether `a_value` changed this frame. */
-	bool Draw(const char* a_id, std::optional<float>& a_value, float a_inherited, bool a_editable);
+	bool Draw(const char* a_id, std::optional<float>& a_value, float a_inherited, bool a_editable, bool a_mixed = false, float a_width = 0.0f);
 
 	/// Width the field occupies, so a caller can budget a toolbar row or reserve an empty slot.
 	float GetWidth();

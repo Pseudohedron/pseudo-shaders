@@ -1,6 +1,6 @@
 /**
  * @file PerformanceOverlay.cpp
- * @brief Real-time performance monitoring system for Skyrim Community Shaders
+ * @brief Real-time performance monitoring system for Skyrim Open Shaders
  *
  * This module provides comprehensive performance monitoring capabilities including:
  * - Real-time FPS and frame time tracking with configurable update intervals
@@ -30,10 +30,12 @@
 #include "Menu.h"
 #include "Menu/ProfilingRenderer.h"
 #include "State.h"
+#include "Utils/DevBenchUx.h"
 #include "Utils/FileSystem.h"
 #include "Utils/Format.h"
 #include "Utils/Game.h"
 #include "Utils/UI.h"
+#include "Utils/UILayout.h"
 
 #define I18N_KEY_PREFIX "feature.perf_overlay."
 
@@ -119,6 +121,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	ShowDrawCalls,
 	ShowVRAM,
 	ShowCSPasses,
+	ShowRenderTargets,
 	ShowFPS,
 	ShowPreFGFrameTimeGraph,
 	ShowPostFGFrameTimeGraph,
@@ -132,16 +135,16 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	HiddenProfilerGroups)
 
 static const std::unordered_map<RE::BSShader::Type, std::string> kShaderTypeTooltips = {
-	{ RE::BSShader::Type::Grass, "Draw calls using the Grass shader. Typically many, but each is usually cheap." },
-	{ RE::BSShader::Type::Sky, "Draw calls for the sky dome, clouds, and related effects." },
-	{ RE::BSShader::Type::Water, "Draw calls for water surfaces and effects." },
-	{ RE::BSShader::Type::Lighting, "Draw calls for dynamic and static lighting passes." },
-	{ RE::BSShader::Type::Effect, "Draw calls for special effects, particles, and post-processing." },
-	{ RE::BSShader::Type::Utility, "Draw calls for utility passes, such as shadow masks or G-buffer fills." },
-	{ RE::BSShader::Type::DistantTree, "Draw calls for distant tree rendering (LOD vegetation)." },
-	{ RE::BSShader::Type::Particle, "Draw calls for particle systems (smoke, sparks, etc.)." },
-	{ RE::BSShader::Type::BloodSplatter, "Draw calls for blood splatter effects." },
-	{ RE::BSShader::Type::ImageSpace, "Draw calls for image space post-processing effects." }
+	{ RE::BSShader::Type::Grass, T(TKEY("tip_grass"), "Draw calls using the Grass shader. Typically many, but each is usually cheap.") },
+	{ RE::BSShader::Type::Sky, T(TKEY("tip_sky"), "Draw calls for the sky dome, clouds, and related effects.") },
+	{ RE::BSShader::Type::Water, T(TKEY("tip_water"), "Draw calls for water surfaces and effects.") },
+	{ RE::BSShader::Type::Lighting, T(TKEY("tip_lighting"), "Draw calls for dynamic and static lighting passes.") },
+	{ RE::BSShader::Type::Effect, T(TKEY("tip_effect"), "Draw calls for special effects, particles, and post-processing.") },
+	{ RE::BSShader::Type::Utility, T(TKEY("tip_utility"), "Draw calls for utility passes, such as shadow masks or G-buffer fills.") },
+	{ RE::BSShader::Type::DistantTree, T(TKEY("tip_distant_tree"), "Draw calls for distant tree rendering (LOD vegetation).") },
+	{ RE::BSShader::Type::Particle, T(TKEY("tip_particle"), "Draw calls for particle systems (smoke, sparks, etc.).") },
+	{ RE::BSShader::Type::BloodSplatter, T(TKEY("tip_blood_splatter"), "Draw calls for blood splatter effects.") },
+	{ RE::BSShader::Type::ImageSpace, T(TKEY("tip_image_space"), "Draw calls for image space post-processing effects.") }
 };
 // ============================================================================
 // VIRTUAL OVERRIDES (Feature.h interface)
@@ -149,18 +152,8 @@ static const std::unordered_map<RE::BSShader::Type, std::string> kShaderTypeTool
 
 void PerformanceOverlay::DrawSettings()
 {
-	// The overlay itself is switched on and off by the power button on the Profiling page's card
-
-	const auto weatherPicker = [&] {
-		// Independent of the performance overlay: works with the overlay switched off.
-		ImGui::Checkbox(T(TKEY("show_weather_picker"), "Enable Weather Picker Widget"), &this->settings.ShowWeatherPicker);
-		if (auto _tt = Util::HoverTooltipWrapper()) {
-			ImGui::Text("%s", T(TKEY("show_weather_picker_tooltip"), "Opens the weather picker, with weather details and rain & wetness analysis,\nin a separate window that stays open even when the main menu is closed."));
-		}
-	};
-
 	if (!IsOverlayVisible()) {
-		weatherPicker();
+		Util::TextUnformattedDisabled(T(TKEY("overlay_off_hint"), "Turn the overlay on with the power button on its card to change its settings."));
 		return;
 	}
 
@@ -171,7 +164,11 @@ void PerformanceOverlay::DrawSettings()
 		ImGui::Checkbox(T(TKEY("show_draw_calls"), "Show Draw Calls"), &this->settings.ShowDrawCalls);
 		columns.Next();
 		ImGui::Checkbox(T(TKEY("show_vram"), "Show VRAM Usage"), &this->settings.ShowVRAM);
-		ImGui::Checkbox(T(TKEY("show_cs_passes"), "Show CS Render Passes"), &this->settings.ShowCSPasses);
+		ImGui::Checkbox(T(TKEY("show_cs_passes"), "Show OS Render Passes"), &this->settings.ShowCSPasses);
+		ImGui::Checkbox(T(TKEY("show_render_targets"), "Show Render Targets"), &this->settings.ShowRenderTargets);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::TextUnformatted(T(TKEY("show_render_targets_tooltip"), "Draw calls and GPU time per render target the game draws into, including\nshadow maps. GPU time runs from the first draw into a target to the next draw\ninto another, idle time included, so passes issued in between count toward the\nearlier target; the frame's last target ends at Present."));
+		}
 		columns.Next();
 		bool isFrameGenerationActive = globals::features::upscaling.IsFrameGenerationActive();
 		if (this->settings.ShowFPS && isFrameGenerationActive) {
@@ -180,13 +177,12 @@ void PerformanceOverlay::DrawSettings()
 			ImGui::Checkbox(T(TKEY("show_post_fg_graph"), "Show Post-FG Frametime Graph"), &this->settings.ShowPostFGFrameTimeGraph);
 			if (ImGui::IsItemHovered()) {
 				if (auto _tt = Util::HoverTooltipWrapper()) {
-					ImGui::Text("%s", T(TKEY("post_fg_graph_tooltip"), "Frame Generation uses calculated timing data (2x Pre-FG)."));
+					ImGui::Text("%s", T(TKEY("post_fg_graph_tooltip"), "AMD FSR Frame Generation timing is calculated assuming 2x Pre-FG.\nNVIDIA DLSS Frame Generation timing is derived from the driver's reported flip count per real frame."));
 				}
 			}
 		} else if (this->settings.ShowFPS) {
 			ImGui::Checkbox(T(TKEY("show_frametime_graph"), "Show Frametime Graph"), &this->settings.ShowPreFGFrameTimeGraph);
 		}
-		weatherPicker();
 	}
 
 	// Collapsed by default: a chip per feature takes several rows
@@ -255,6 +251,7 @@ bool PerformanceOverlay::IsOverlayVisible() const
 
 void PerformanceOverlay::SetShowInOverlay(bool shown)
 {
+	globals::menu->overlayVisible = shown;
 	auto& menuSettings = globals::menu->GetSettings();
 	if (menuSettings.ShowPerformanceOverlay == shown)
 		return;
@@ -357,8 +354,19 @@ void PerformanceOverlay::RestoreDefaultSettings()
 	this->state.smoothedMaxFrameTime = 50.0f;
 }
 
+void PerformanceOverlay::ResetWindowLayout()
+{
+	this->settings.PositionSet = false;
+	this->resetWindowSize = true;
+	this->resizeWindowHeight = false;
+	this->hadWideContent = false;
+	this->currentWindowWidth = 0.0f;
+	this->lastContentHeight = 0.0f;
+}
+
 void PerformanceOverlay::DataLoaded()
 {
+	ABTestingManager::RegisterSettingActions();
 	// Initialize performance overlay state
 	REX::W32::QueryPerformanceFrequency(&this->state.frequency);
 	REX::W32::QueryPerformanceCounter(&this->state.lastFrameCounter);
@@ -422,38 +430,43 @@ void PerformanceOverlay::DrawOverlay()
 		ImGui::SetNextWindowPos(*defaultPlacement);
 	}
 
-	// Set window size based on whether graphs are shown, was rapidly changing size based on text
+	// Calculate the minimum width needed by the enabled content.
 	bool hasGraphs = this->settings.ShowPreFGFrameTimeGraph ||
 	                 (this->settings.ShowPostFGFrameTimeGraph && this->state.isFrameGenerationActive);
-	if (!hasGraphs) {
-		// Calculate minimum width needed based on actual content
-		float minWidth = 0.0f;
-
-		// Calculate width needed for each enabled section
-		if (this->settings.ShowFPS) {
-			// Measure FPS text width
-			std::string fpsText = std::format("{:.1f} ({:.2f} ms)", this->state.smoothFps, this->state.smoothFrameTimeMs);
-			if (this->state.isFrameGenerationActive) {
-				fpsText = std::format("Raw FPS: {:.1f} ({:.2f} ms)", this->state.smoothFps, this->state.smoothFrameTimeMs);
-			}
-			float fpsWidth = ImGui::CalcTextSize(fpsText.c_str()).x;
-			minWidth = std::max(minWidth, fpsWidth + Settings::kLabelPadding * scale);
-		}
-		if (this->settings.ShowDrawCalls) {
-			minWidth = std::max(minWidth, Settings::kDrawCallsTableWidth * scale * this->settings.TextSize);
-		}
-		if (this->settings.ShowVRAM && menu->GetDXGIAdapter3()) {
-			minWidth = std::max(minWidth, Settings::kVRAMSectionWidth * scale * this->settings.TextSize);
-		}
-
-		minWidth += Settings::kWindowBorderPadding * scale;
-
-		// Set minimum width, but allow auto-resize for larger content
-		ImGui::SetNextWindowSize(ImVec2(minWidth, 0), ImGuiCond_FirstUseEver);
+	float minWidth = 0.0f;
+	const bool hasWideContent = hasGraphs || this->settings.ShowDrawCalls || this->settings.ShowCSPasses || this->settings.ShowRenderTargets;
+	if (hasWideContent) {
+		minWidth = Settings::kDefaultContentWidth * scale * this->settings.TextSize;
 	}
+
+	if (this->settings.ShowFPS) {
+		std::string fpsText = std::format("{:.1f} ({:.2f} ms)", this->state.smoothFps, this->state.smoothFrameTimeMs);
+		if (this->state.isFrameGenerationActive) {
+			fpsText = std::format("Raw FPS: {:.1f} ({:.2f} ms)", this->state.smoothFps, this->state.smoothFrameTimeMs);
+		}
+		const float fpsWidth = ImGui::CalcTextSize(fpsText.c_str()).x;
+		minWidth = std::max(minWidth, fpsWidth + Settings::kLabelPadding * scale);
+	}
+	if (this->settings.ShowVRAM && menu->GetDXGIAdapter3()) {
+		minWidth = std::max(minWidth, Settings::kVRAMSectionWidth * scale * this->settings.TextSize);
+	}
+
+	minWidth += Settings::kWindowBorderPadding * scale;
+	const bool expandForContent = hasWideContent && !this->hadWideContent && this->currentWindowWidth > 0.0f;
+	if (this->currentWindowWidth == 0.0f) {
+		ImGui::SetNextWindowSize(ImVec2(minWidth, 0.0f), this->resetWindowSize ? ImGuiCond_Always : ImGuiCond_FirstUseEver);
+	} else if (this->resetWindowSize || this->resizeWindowHeight || expandForContent) {
+		const float targetWidth =
+			expandForContent ? std::max(this->currentWindowWidth, minWidth) : this->currentWindowWidth;
+		ImGui::SetNextWindowSize(ImVec2(targetWidth, 0.0f), ImGuiCond_Always);
+	}
+	this->hadWideContent = hasWideContent;
+	this->resizeWindowHeight = false;
 
 	// Create the window
 	Util::BeginWithRoundedClose(std::format("{}{}", T(TKEY("overlay_title"), "Performance Overlay"), kWindowId).c_str(), nullptr, windowFlags);
+	this->currentWindowWidth = ImGui::GetWindowWidth();
+	this->resetWindowSize = false;
 
 	const ImVec2 placedPos = this->settings.PositionSet ? this->settings.Position : *defaultPlacement;
 	if (ImGui::IsWindowAppearing()) {
@@ -480,16 +493,21 @@ void PerformanceOverlay::DrawOverlay()
 	}
 
 	if (this->settings.ShowDrawCalls) {
-		if (needsSeparator)
-			ImGui::Separator();
 		DrawDrawCallsTable(mainRows, summaryRows);
-		needsSeparator = true;
+		needsSeparator = false;
 	}
 
 	if (this->settings.ShowCSPasses) {
 		if (needsSeparator)
 			ImGui::Separator();
 		ProfilingRenderer::RenderOverlayGraph();
+		needsSeparator = true;
+	}
+
+	if (this->settings.ShowRenderTargets) {
+		if (needsSeparator)
+			ImGui::Separator();
+		DrawRenderTargets();
 		needsSeparator = true;
 	}
 
@@ -505,6 +523,12 @@ void PerformanceOverlay::DrawOverlay()
 
 	// --- A/B Test Section ---
 	DrawABTestSection(allRows);
+	const float contentHeight = ImGui::GetCursorPosY();
+	if (this->lastContentHeight == 0.0f ||
+		std::abs(contentHeight - this->lastContentHeight) > Settings::kLayoutChangeEpsilon) {
+		this->resizeWindowHeight = true;
+	}
+	this->lastContentHeight = contentHeight;
 
 	ImGui::End();
 	ImGui::PopStyleVar();    // WindowBorderSize
@@ -521,7 +545,7 @@ void PerformanceOverlay::DrawFPS()
 		ImGui::TableSetupColumn("##value");
 
 		ImGui::TableNextColumn();
-		ImGui::Text(this->state.isFrameGenerationActive ? T(TKEY("raw_fps"), "Raw FPS:") : T(TKEY("fps"), "FPS:"));
+		ImGui::TextUnformatted(this->state.isFrameGenerationActive ? T(TKEY("raw_fps"), "Raw FPS:") : T(TKEY("fps"), "FPS:"));
 		ImGui::TableNextColumn();
 
 		ImGui::Text("%.1f (%.2f ms)", this->state.smoothFps, this->state.smoothFrameTimeMs);
@@ -550,8 +574,8 @@ void PerformanceOverlay::DrawFPS()
 		// Prepare overlay text
 		char overlay_text[128];
 		snprintf(overlay_text, IM_ARRAYSIZE(overlay_text),
-			"%s%.2f ms (%.1f FPS)",
-			this->state.isFrameGenerationActive ? "Pre-FG: " : "",
+			T(TKEY("graph_overlay_fmt"), "%s%.2f ms (%.1f FPS)"),
+			this->state.isFrameGenerationActive ? T(TKEY("pre_fg_prefix"), "Pre-FG: ") : "",
 			this->state.smoothFrameTimeMs, this->state.smoothFps);
 
 		// Set graph colors
@@ -572,13 +596,13 @@ void PerformanceOverlay::DrawFPS()
 		// Draw frametime target reference lines
 		if (ImGui::BeginTable("FrametimeTargets", 3, ImGuiTableFlags_SizingStretchSame)) {
 			ImGui::TableNextColumn();
-			ImGui::Text("30 FPS: 33.3 ms");
+			ImGui::Text("%s", T(TKEY("ref_30fps"), "30 FPS: 33.3 ms"));
 
 			ImGui::TableNextColumn();
-			ImGui::Text("60 FPS: 16.7 ms");
+			ImGui::Text("%s", T(TKEY("ref_60fps"), "60 FPS: 16.7 ms"));
 
 			ImGui::TableNextColumn();
-			ImGui::Text("120 FPS: 8.3 ms");
+			ImGui::Text("%s", T(TKEY("ref_120fps"), "120 FPS: 8.3 ms"));
 
 			ImGui::EndTable();
 		}
@@ -586,7 +610,18 @@ void PerformanceOverlay::DrawFPS()
 
 	// Show Post-FG frametime graph if enabled
 	if (this->settings.ShowPostFGFrameTimeGraph && this->state.isFrameGenerationActive) {
-		Util::Text::Warning("%s", T(TKEY("post_fg_calculated"), "Post-FG: Calculated timing (2x Pre-FG)"));
+		// Gate this row on the FG method only: keying it on per-frame timing
+		// availability makes it pop in and out, resizing the window every frame.
+		if (globals::features::upscaling.UsesDLSSGFrameGen()) {
+			Util::Text::Info("%s", T(TKEY("post_fg_derived"), "Post-FG: Derived from reported flip count"));
+		} else {
+			Util::Text::Warning("%s", T(TKEY("post_fg_calculated"), "Post-FG: Calculated timing (2x Pre-FG)"));
+		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("fsr_dlss_timing_tooltip"), "AMD FSR Frame Generation timing is calculated assuming 2x Pre-FG.\nNVIDIA DLSS Frame Generation timing is derived from the driver's reported flip count per real frame."));
+		}
+
+		// Show post-FG graph for both DLSS and FSR (FSR uses calculated data)
 		this->DrawPostFGFrameTimeGraph();
 	}
 }
@@ -632,12 +667,70 @@ void PerformanceOverlay::DrawVRAM()
 	}
 }
 
+void PerformanceOverlay::DrawRenderTargets()
+{
+	const auto rows = this->renderTargetStats.GetRows();
+	ImGui::Text("%s", std::format("{} {:.2f} ms", T(TKEY("render_targets_timed"), "Render Targets (GPU):"), this->renderTargetStats.GetTimedMs()).c_str());
+	if (this->renderTargetStats.IsSpanLimitHit() || this->renderTargetStats.IsBindingLimitHit())
+		ImGui::TextUnformatted(T(TKEY("render_targets_limit"), "Some draws were not timed (limit reached)."));
+	if (rows.empty())
+		return;
+
+	if (ImGui::BeginTable("##RenderTargets", 3, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) {
+		ImGui::TableSetupColumn(T(TKEY("render_target"), "Render Target"));
+		ImGui::TableSetupColumn(T(TKEY("draw_calls"), "Draw Calls"));
+		ImGui::TableSetupColumn(T(TKEY("gpu_time"), "GPU Time"));
+		ImGui::TableHeadersRow();
+		for (const auto& row : rows) {
+			ImGui::TableNextRow();
+			ImGui::TableNextColumn();
+			ImGui::TextUnformatted(row.name.c_str());
+			ImGui::TableNextColumn();
+			ImGui::Text("%.0f", row.drawCalls);
+			ImGui::TableNextColumn();
+			ImGui::Text("%.2f ms", row.gpuMs);
+		}
+		ImGui::EndTable();
+	}
+}
+
+json PerformanceOverlay::GetDiagnostics()
+{
+	json rows = json::array();
+	for (const auto& row : this->renderTargetStats.GetRows())
+		rows.push_back({ { "name", row.name }, { "drawCalls", row.drawCalls }, { "gpuMs", row.gpuMs } });
+	return {
+		{ "renderTargets", {
+							   { "enabled", this->settings.ShowRenderTargets },
+							   { "timedGpuMs", this->renderTargetStats.GetTimedMs() },
+							   { "resolvedShare", this->renderTargetStats.GetResolvedShare() },
+							   { "spanLimitHit", this->renderTargetStats.IsSpanLimitHit() },
+							   { "bindingLimitHit", this->renderTargetStats.IsBindingLimitHit() },
+							   { "rows", std::move(rows) },
+						   } },
+	};
+}
+
+void PerformanceOverlay::OnDraw()
+{
+	if (this->settings.ShowRenderTargets)
+		this->renderTargetStats.CountDraw();
+}
+
+void PerformanceOverlay::Reset()
+{
+	if (this->settings.ShowRenderTargets)
+		this->renderTargetStats.EndFrame();
+	else
+		this->renderTargetStats.Clear();
+}
+
 void PerformanceOverlay::DrawPostFGFrameTimeGraph()
 {
 	// Prepare overlay text
 	char overlay_text[128];
 	snprintf(overlay_text, IM_ARRAYSIZE(overlay_text),
-		"Post-FG: %.2f ms (%.1f FPS)",
+		T(TKEY("post_fg_graph_overlay_fmt"), "Post-FG: %.2f ms (%.1f FPS)"),
 		state.postFGSmoothFrameTimeMs, state.postFGSmoothFps);
 
 	// Set graph colors - blue for post-FG
@@ -658,13 +751,13 @@ void PerformanceOverlay::DrawPostFGFrameTimeGraph()
 	// Draw frametime target reference lines
 	if (ImGui::BeginTable("PostFGFrametimeTargets", 3, ImGuiTableFlags_SizingStretchSame)) {
 		ImGui::TableNextColumn();
-		ImGui::Text("30 FPS: 33.3 ms");
+		ImGui::Text("%s", T(TKEY("ref_30fps"), "30 FPS: 33.3 ms"));
 
 		ImGui::TableNextColumn();
-		ImGui::Text("60 FPS: 16.7 ms");
+		ImGui::Text("%s", T(TKEY("ref_60fps"), "60 FPS: 16.7 ms"));
 
 		ImGui::TableNextColumn();
-		ImGui::Text("120 FPS: 8.3 ms");
+		ImGui::Text("%s", T(TKEY("ref_120fps"), "120 FPS: 8.3 ms"));
 
 		ImGui::EndTable();
 	}
@@ -679,6 +772,53 @@ ABTestAggregator& PerformanceOverlay::GetABTestAggregator()
 {
 	auto* abTestingManager = ABTestingManager::GetSingleton();
 	return abTestingManager->GetAggregator();
+}
+
+namespace
+{
+	/** @brief Draws the SteamVR compositor comparison for the A/B test; VR only. */
+	void DrawABTestCompositorTable(const ABTestingManager& manager)
+	{
+		const auto& stats = manager.GetCompositorStats();
+		const auto a = stats.Summarize(ABVariant::A);
+		const auto b = stats.Summarize(ABVariant::B);
+
+		ImGui::Spacing();
+		ImGui::SeparatorText(T(TKEY("abtest_compositor"), "SteamVR Compositor"));
+		if (!manager.IsCompositorTimingAvailable() || (a.frames == 0 && b.frames == 0)) {
+			ImGui::TextDisabled("%s", T(TKEY("abtest_compositor_none"), "No compositor frame timing was reported yet."));
+			return;
+		}
+
+		if (!ImGui::BeginTable("ABTestCompositorTable", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp))
+			return;
+		ImGui::TableSetupColumn(T(TKEY("abtest_compositor_metric"), "Metric"));
+		ImGui::TableSetupColumn("A");
+		ImGui::TableSetupColumn("B");
+		ImGui::TableSetupColumn(T(TKEY("abtest_compositor_delta"), "B - A"));
+		ImGui::TableHeadersRow();
+
+		const auto row = [](const char* label, float valueA, float valueB, const char* format) {
+			ImGui::TableNextRow();
+			ImGui::TableNextColumn();
+			ImGui::TextUnformatted(label);
+			ImGui::TableNextColumn();
+			ImGui::Text(format, valueA);
+			ImGui::TableNextColumn();
+			ImGui::Text(format, valueB);
+			ImGui::TableNextColumn();
+			ImGui::Text("%+.2f", valueB - valueA);
+		};
+		row(T(TKEY("abtest_compositor_app_gpu"), "Application GPU (ms)"), a.meanApplicationGpuMs, b.meanApplicationGpuMs, "%.2f");
+		row(T(TKEY("abtest_compositor_total_gpu"), "Total render GPU (ms)"), a.meanTotalRenderGpuMs, b.meanTotalRenderGpuMs, "%.2f");
+		row(T(TKEY("abtest_compositor_gpu"), "Compositor GPU (ms)"), a.meanCompositorRenderGpuMs, b.meanCompositorRenderGpuMs, "%.2f");
+		row(T(TKEY("abtest_compositor_cpu"), "Compositor CPU (ms)"), a.meanCompositorRenderCpuMs, b.meanCompositorRenderCpuMs, "%.2f");
+		row(T(TKEY("abtest_compositor_interval"), "Frame interval (ms)"), a.meanClientFrameIntervalMs, b.meanClientFrameIntervalMs, "%.2f");
+		row(T(TKEY("abtest_compositor_dropped"), "Dropped frames"), static_cast<float>(a.droppedFrames), static_cast<float>(b.droppedFrames), "%.0f");
+		row(T(TKEY("abtest_compositor_reprojected"), "Reprojected frames"), static_cast<float>(a.reprojectedFrames), static_cast<float>(b.reprojectedFrames), "%.0f");
+		row(T(TKEY("abtest_compositor_frames"), "Frames sampled"), static_cast<float>(a.frames), static_cast<float>(b.frames), "%.0f");
+		ImGui::EndTable();
+	}
 }
 
 /**
@@ -732,7 +872,13 @@ void PerformanceOverlay::DrawABTestResultsTable()
 			(void)rowIdx;
 			columns[colIdx].cellRender(row, colIdx);
 		},
-		summaryRowsCopy);
+		summaryRowsCopy,
+		ImVec2(0.0f, 0.0f),
+		true,
+		ImGuiTableFlags_BordersInner | ImGuiTableFlags_BordersOuterV);
+
+	if (globals::game::isVR)
+		DrawABTestCompositorTable(*abTestingManager);
 }
 
 /**
@@ -777,20 +923,20 @@ void PerformanceOverlay::DrawABTestStatisticalValidity(const Menu::ThemeSettings
 	}
 
 	ImGui::PushStyleColor(ImGuiCol_Text, validityColor);
-	ImGui::Text(T(TKEY("ab_test_summary"), "Test Duration: %.1f seconds | Valid Frames: %d/%d (%.1f%%) | Excluded: %d"),
+	ImGui::Text(T(TKEY("test_duration_line"), "Test Duration: %.1f seconds | Valid Frames: %d/%d (%.1f%%) | Excluded: %d"),
 		totalDuration, validFrames, totalWithExcluded, validPercent, excludedFrames);
 	ImGui::PopStyleColor();
 	if (ImGui::IsItemHovered()) {
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			char validStr[128], marginalStr[128];
-			snprintf(validStr, sizeof(validStr), "Statistically valid (>%d samples, >%.0fs duration, >%.0f%% valid)", kMinimumSamplesForValidity, static_cast<float>(kMinimumTestDuration), kMinimumValidFramesPercent);
-			snprintf(marginalStr, sizeof(marginalStr), "Marginal validity (>%d samples, >%.0fs duration)", kMinimumSamplesForMarginal, static_cast<float>(kMinimumDurationForMarginal));
+			snprintf(validStr, sizeof(validStr), T(TKEY("validity_valid_fmt"), "Statistically valid (>%d samples, >%.0fs duration, >%.0f%% valid)"), kMinimumSamplesForValidity, static_cast<float>(kMinimumTestDuration), kMinimumValidFramesPercent);
+			snprintf(marginalStr, sizeof(marginalStr), T(TKEY("validity_marginal_fmt"), "Marginal validity (>%d samples, >%.0fs duration)"), kMinimumSamplesForMarginal, static_cast<float>(kMinimumDurationForMarginal));
 			Util::ColoredTextLines validityLegend = {
-				{ "Valid frames are those not excluded as outliers.\nA low percentage may indicate instability or test interruptions.\nExcluded frames are those with frame times > 3x median or > 100ms.\nThis removes shader compilation spikes, JSON loading overhead, and other anomalies\nthat would skew the performance comparison.", theme.Palette.Text },
+				{ T(TKEY("validity_legend_body"), "Valid frames are those not excluded as outliers.\nA low percentage may indicate instability or test interruptions.\nExcluded frames are those with frame times > 3x median or > 100ms.\nThis removes shader compilation spikes, JSON loading overhead, and other anomalies\nthat would skew the performance comparison."), theme.Palette.Text },
 				{ "", theme.Palette.Text },
 				{ validStr, theme.StatusPalette.SuccessColor },
 				{ marginalStr, theme.StatusPalette.Warning },
-				{ "Insufficient data for reliable results", theme.StatusPalette.Error }
+				{ T(TKEY("validity_insufficient"), "Insufficient data for reliable results"), theme.StatusPalette.Error }
 			};
 			Util::DrawColoredMultiLineTooltip(validityLegend);
 		}
@@ -828,17 +974,20 @@ void PerformanceOverlay::ConvertABTestResultsToRows(const std::vector<Aggregated
 			if (tipIt != kShaderTypeTooltips.end()) {
 				row.tooltip = tipIt->second;
 			} else {
-				row.tooltip = "Draw calls for this shader type.";
+				row.tooltip = T(TKEY("tip_generic_shader"), "Draw calls for this shader type.");
 			}
 		} else {
 			auto maybeSpecialType = magic_enum::enum_cast<SpecialShaderType>(row.shaderType);
 			if (maybeSpecialType.has_value()) {
 				switch (*maybeSpecialType) {
 				case SpecialShaderType::Total:
-					row.tooltip = "Total frame time.";
+					row.tooltip = T(TKEY("tip_total"), "Total frame time.");
 					break;
 				case SpecialShaderType::Other:
-					row.tooltip = "Frame time not attributed to any measured shader type. This includes UI, post-processing, engine work, and any GPU activity not directly measured by the overlay.";
+					row.tooltip = T(TKEY("tip_other_abtest"), "Frame time not attributed to any measured shader type. This includes UI, post-processing, engine work, and any GPU activity not directly measured by the overlay.");
+					break;
+				case SpecialShaderType::CSPasses:
+					row.tooltip = T(TKEY("tip_cs_passes"), "GPU time spent in {brand} compute passes (profiled).");
 					break;
 				}
 			}
@@ -866,76 +1015,76 @@ ABTestLegends PerformanceOverlay::BuildABTestLegends(const Menu::ThemeSettings& 
 	ABTestLegends legends;
 
 	legends.shaderType = {
-		"Shader Type",
-		{ { "Shader Type: The type of shader being measured.", theme.Palette.Text },
-			{ "Click to toggle shader on/off for performance testing.", theme.Palette.Text } }
+		T(TKEY("col_shader_type"), "Shader Type"),
+		{ { T(TKEY("ableg_shader_type_desc"), "Shader Type: The type of shader being measured."), theme.Palette.Text },
+			{ T(TKEY("ableg_shader_type_toggle"), "Click to toggle shader on/off for performance testing."), theme.Palette.Text } }
 	};
 
 	legends.aAvg = {
-		"A Avg (ms)",
-		{ { "A Avg (ms): Average frame time for Variant A (USER config).", theme.Palette.Text },
+		T(TKEY("col_a_avg"), "A Avg (ms)"),
+		{ { T(TKEY("ableg_a_avg_desc"), "A Avg (ms): Average frame time for Variant A (USER config)."), theme.Palette.Text },
 			{ "", theme.Palette.Text },
-			{ "Color Legend (compared to Variant B):", theme.Palette.Text },
-			{ "  Better (lower than B)", theme.StatusPalette.SuccessColor },
-			{ "  Worse (higher than B)", theme.StatusPalette.Error },
-			{ "  Same as B", theme.Palette.Text } }
+			{ T(TKEY("ableg_color_vs_b"), "Color Legend (compared to Variant B):"), theme.Palette.Text },
+			{ T(TKEY("ableg_better_than_b"), "  Better (lower than B)"), theme.StatusPalette.SuccessColor },
+			{ T(TKEY("ableg_worse_than_b"), "  Worse (higher than B)"), theme.StatusPalette.Error },
+			{ T(TKEY("ableg_same_as_b"), "  Same as B"), theme.Palette.Text } }
 	};
 
 	legends.bAvg = {
-		"B Avg (ms)",
-		{ { "B Avg (ms): Average frame time for Variant B (TEST config).", theme.Palette.Text },
+		T(TKEY("col_b_avg"), "B Avg (ms)"),
+		{ { T(TKEY("ableg_b_avg_desc"), "B Avg (ms): Average frame time for Variant B (TEST config)."), theme.Palette.Text },
 			{ "", theme.Palette.Text },
-			{ "Color Legend (compared to Variant A):", theme.Palette.Text },
-			{ "  Better (lower than A)", theme.StatusPalette.SuccessColor },
-			{ "  Worse (higher than A)", theme.StatusPalette.Error },
-			{ "  Same as A", theme.Palette.Text } }
+			{ T(TKEY("ableg_color_vs_a"), "Color Legend (compared to Variant A):"), theme.Palette.Text },
+			{ T(TKEY("ableg_better_than_a"), "  Better (lower than A)"), theme.StatusPalette.SuccessColor },
+			{ T(TKEY("ableg_worse_than_a"), "  Worse (higher than A)"), theme.StatusPalette.Error },
+			{ T(TKEY("ableg_same_as_a"), "  Same as A"), theme.Palette.Text } }
 	};
 
 	legends.delta = {
-		"Delta (ms)",
-		{ { "Delta (ms): Difference between Variant B and Variant A (B - A).", theme.Palette.Text },
-			{ "Negative values indicate Variant B is better (lower frame time).", theme.Palette.Text },
-			{ "Positive values indicate Variant A is better (lower frame time).", theme.Palette.Text },
-			{ "Percentage shows relative performance difference.", theme.Palette.Text },
+		T(TKEY("col_delta"), "Delta (ms)"),
+		{ { T(TKEY("ableg_delta_desc"), "Delta (ms): Difference between Variant B and Variant A (B - A)."), theme.Palette.Text },
+			{ T(TKEY("ableg_delta_neg"), "Negative values indicate Variant B is better (lower frame time)."), theme.Palette.Text },
+			{ T(TKEY("ableg_delta_pos"), "Positive values indicate Variant A is better (lower frame time)."), theme.Palette.Text },
+			{ T(TKEY("ableg_delta_percent"), "Percentage shows relative performance difference."), theme.Palette.Text },
 			{ "", theme.Palette.Text },
-			{ "Color Legend:", theme.Palette.Text },
-			{ "  Negative (B better)", theme.StatusPalette.SuccessColor },
-			{ "  Positive (A better)", theme.StatusPalette.Error },
-			{ "  Zero (same)", theme.Palette.Text } }
+			{ T(TKEY("ableg_color_legend"), "Color Legend:"), theme.Palette.Text },
+			{ T(TKEY("ableg_negative_b_better"), "  Negative (B better)"), theme.StatusPalette.SuccessColor },
+			{ T(TKEY("ableg_positive_a_better"), "  Positive (A better)"), theme.StatusPalette.Error },
+			{ T(TKEY("ableg_zero_same"), "  Zero (same)"), theme.Palette.Text } }
 	};
 
 	legends.aMedian = {
-		"A Median (ms)",
-		{ { "A Median: Median frame time for Variant A (USER config).", theme.Palette.Text },
-			{ "Median is less sensitive to outliers than average.", theme.Palette.Text },
+		T(TKEY("col_a_median"), "A Median (ms)"),
+		{ { T(TKEY("ableg_a_median_desc"), "A Median: Median frame time for Variant A (USER config)."), theme.Palette.Text },
+			{ T(TKEY("ableg_median_outliers"), "Median is less sensitive to outliers than average."), theme.Palette.Text },
 			{ "", theme.Palette.Text },
-			{ "Color Legend (compared to Variant B median):", theme.Palette.Text },
-			{ "  Better (lower than B)", theme.StatusPalette.SuccessColor },
-			{ "  Worse (higher than B)", theme.StatusPalette.Error },
-			{ "  Same as B", theme.Palette.Text } }
+			{ T(TKEY("ableg_color_vs_b_median"), "Color Legend (compared to Variant B median):"), theme.Palette.Text },
+			{ T(TKEY("ableg_better_than_b"), "  Better (lower than B)"), theme.StatusPalette.SuccessColor },
+			{ T(TKEY("ableg_worse_than_b"), "  Worse (higher than B)"), theme.StatusPalette.Error },
+			{ T(TKEY("ableg_same_as_b"), "  Same as B"), theme.Palette.Text } }
 	};
 
 	legends.bMedian = {
-		"B Median (ms)",
-		{ { "B Median: Median frame time for Variant B (TEST config).", theme.Palette.Text },
-			{ "Median is less sensitive to outliers than average.", theme.Palette.Text },
+		T(TKEY("col_b_median"), "B Median (ms)"),
+		{ { T(TKEY("ableg_b_median_desc"), "B Median: Median frame time for Variant B (TEST config)."), theme.Palette.Text },
+			{ T(TKEY("ableg_median_outliers"), "Median is less sensitive to outliers than average."), theme.Palette.Text },
 			{ "", theme.Palette.Text },
-			{ "Color Legend (compared to Variant A median):", theme.Palette.Text },
-			{ "  Better (lower than A)", theme.StatusPalette.SuccessColor },
-			{ "  Worse (higher than A)", theme.StatusPalette.Error },
-			{ "  Same as A", theme.Palette.Text } }
+			{ T(TKEY("ableg_color_vs_a_median"), "Color Legend (compared to Variant A median):"), theme.Palette.Text },
+			{ T(TKEY("ableg_better_than_a"), "  Better (lower than A)"), theme.StatusPalette.SuccessColor },
+			{ T(TKEY("ableg_worse_than_a"), "  Worse (higher than A)"), theme.StatusPalette.Error },
+			{ T(TKEY("ableg_same_as_a"), "  Same as A"), theme.Palette.Text } }
 	};
 
 	legends.medianDelta = {
-		"Median Delta (ms)",
-		{ { "Median Delta: Difference between Variant B and Variant A medians (B - A).", theme.Palette.Text },
-			{ "Negative values indicate Variant B is better (lower median).", theme.Palette.Text },
-			{ "Positive values indicate Variant A is better (lower median).", theme.Palette.Text },
+		T(TKEY("col_median_delta"), "Median Delta (ms)"),
+		{ { T(TKEY("ableg_median_delta_desc"), "Median Delta: Difference between Variant B and Variant A medians (B - A)."), theme.Palette.Text },
+			{ T(TKEY("ableg_median_delta_neg"), "Negative values indicate Variant B is better (lower median)."), theme.Palette.Text },
+			{ T(TKEY("ableg_median_delta_pos"), "Positive values indicate Variant A is better (lower median)."), theme.Palette.Text },
 			{ "", theme.Palette.Text },
-			{ "Color Legend:", theme.Palette.Text },
-			{ "  Negative (B better)", theme.StatusPalette.SuccessColor },
-			{ "  Positive (A better)", theme.StatusPalette.Error },
-			{ "  Zero (same)", theme.Palette.Text } }
+			{ T(TKEY("ableg_color_legend"), "Color Legend:"), theme.Palette.Text },
+			{ T(TKEY("ableg_negative_b_better"), "  Negative (B better)"), theme.StatusPalette.SuccessColor },
+			{ T(TKEY("ableg_positive_a_better"), "  Positive (A better)"), theme.StatusPalette.Error },
+			{ T(TKEY("ableg_zero_same"), "  Zero (same)"), theme.Palette.Text } }
 	};
 
 	return legends;
@@ -964,7 +1113,7 @@ std::vector<ColumnConfig> PerformanceOverlay::BuildABTestResultsTableColumns(con
 						// Add FPS for Total row
 						if (row.label == "Total:") {
 							float fps = row.frameTime > 0.0f ? 1000.0f / row.frameTime : 0.0f;
-							ImGui::Text("FPS: %.2f", fps);
+							ImGui::Text(T(TKEY("fps_value"), "FPS: %.2f"), fps);
 						}
 					}
 				}
@@ -995,7 +1144,7 @@ std::vector<ColumnConfig> PerformanceOverlay::BuildABTestResultsTableColumns(con
 				if (ImGui::IsItemHovered()) {
 					if (auto _tt = Util::HoverTooltipWrapper()) {
 						if (row.label == "Total:") {
-							ImGui::Text("A (USER) FPS: %.2f", Util::CalcFPS(value));
+							ImGui::Text(T(TKEY("a_user_fps"), "A (USER) FPS: %.2f"), Util::CalcFPS(value));
 						} else {
 							Util::DrawColoredMultiLineTooltip(legends.aAvg.tooltip);
 						}
@@ -1030,7 +1179,7 @@ std::vector<ColumnConfig> PerformanceOverlay::BuildABTestResultsTableColumns(con
 				if (ImGui::IsItemHovered()) {
 					if (auto _tt = Util::HoverTooltipWrapper()) {
 						if (row.label == "Total:") {
-							ImGui::Text("B (TEST) FPS: %.2f", Util::CalcFPS(value));
+							ImGui::Text(T(TKEY("b_test_fps"), "B (TEST) FPS: %.2f"), Util::CalcFPS(value));
 						} else {
 							Util::DrawColoredMultiLineTooltip(legends.bAvg.tooltip);
 						}
@@ -1071,15 +1220,15 @@ std::vector<ColumnConfig> PerformanceOverlay::BuildABTestResultsTableColumns(con
 						if (row.testFrameTime.has_value()) {
 							// Show detailed values for rows with test data
 							if (row.label == "Total:") {
-								ImGui::TextUnformatted(T(TKEY("ab_delta_header"), "Delta (B - A):"));
+								ImGui::TextUnformatted(T(TKEY("delta_b_minus_a"), "Delta (B - A):"));
 								ImGui::Separator();
-								ImGui::Text("A (USER) FPS: %.2f", Util::CalcFPS(row.frameTime));
-								ImGui::Text("B (TEST) FPS: %.2f", Util::CalcFPS(*row.testFrameTime));
+								ImGui::Text(T(TKEY("a_user_fps"), "A (USER) FPS: %.2f"), Util::CalcFPS(row.frameTime));
+								ImGui::Text(T(TKEY("b_test_fps"), "B (TEST) FPS: %.2f"), Util::CalcFPS(*row.testFrameTime));
 							} else {
-								ImGui::TextUnformatted(T(TKEY("ab_delta_header"), "Delta (B - A):"));
+								ImGui::TextUnformatted(T(TKEY("delta_b_minus_a"), "Delta (B - A):"));
 								ImGui::Separator();
-								ImGui::Text(T(TKEY("ab_user_frame_time"), "A (USER): %.3f ms"), row.frameTime);
-								ImGui::Text(T(TKEY("ab_test_frame_time"), "B (TEST): %.3f ms"), *row.testFrameTime);
+								ImGui::Text(T(TKEY("a_user_ms"), "A (USER): %.3f ms"), row.frameTime);
+								ImGui::Text(T(TKEY("b_test_ms"), "B (TEST): %.3f ms"), *row.testFrameTime);
 							}
 							ImGui::Separator();
 						}
@@ -1118,8 +1267,9 @@ std::vector<ColumnConfig> PerformanceOverlay::BuildABTestResultsTableColumns(con
 				if (ImGui::IsItemHovered()) {
 					if (auto _tt = Util::HoverTooltipWrapper()) {
 						if (row.label == "Total:") {
+							float fpsVal = Util::CalcFPS(value);
 							Util::ColoredTextLines fpsTooltip{
-								{ std::format("A (USER) Median FPS: {:.2f}", Util::CalcFPS(value)), ImVec4(1.0f, 1.0f, 1.0f, 1.0f) }
+								{ std::vformat(T(TKEY("a_user_median_fps"), "A (USER) Median FPS: {:.2f}"), std::make_format_args(fpsVal)), ImVec4(1.0f, 1.0f, 1.0f, 1.0f) }
 							};
 							Util::DrawColoredMultiLineTooltip(fpsTooltip);
 						} else {
@@ -1156,8 +1306,9 @@ std::vector<ColumnConfig> PerformanceOverlay::BuildABTestResultsTableColumns(con
 				if (ImGui::IsItemHovered()) {
 					if (auto _tt = Util::HoverTooltipWrapper()) {
 						if (row.label == "Total:") {
+							float fpsVal = Util::CalcFPS(value);
 							Util::ColoredTextLines fpsTooltip{
-								{ std::format("B (TEST) Median FPS: {:.2f}", Util::CalcFPS(value)), ImVec4(1.0f, 1.0f, 1.0f, 1.0f) }
+								{ std::vformat(T(TKEY("b_test_median_fps"), "B (TEST) Median FPS: {:.2f}"), std::make_format_args(fpsVal)), ImVec4(1.0f, 1.0f, 1.0f, 1.0f) }
 							};
 							Util::DrawColoredMultiLineTooltip(fpsTooltip);
 						} else {
@@ -1199,13 +1350,15 @@ std::vector<ColumnConfig> PerformanceOverlay::BuildABTestResultsTableColumns(con
 				if (ImGui::IsItemHovered()) {
 					if (auto _tt = Util::HoverTooltipWrapper()) {
 						if (row.label == "Total:" && row.testCostPerCall.has_value()) {
+							float aMedianFps = Util::CalcFPS(row.costPerCall);
+							float bMedianFps = Util::CalcFPS(*row.testCostPerCall);
 							Util::ColoredTextLines fpsTooltip{
-								{ "Median Delta (B - A):", ImVec4(1.0f, 1.0f, 1.0f, 1.0f) },
+								{ T(TKEY("median_delta_b_minus_a"), "Median Delta (B - A):"), ImVec4(1.0f, 1.0f, 1.0f, 1.0f) },
 								{ "", ImVec4(1.0f, 1.0f, 1.0f, 1.0f) },
-								{ std::format("A (USER) Median FPS: {:.2f}", Util::CalcFPS(row.costPerCall)), ImVec4(1.0f, 1.0f, 1.0f, 1.0f) },
-								{ std::format("B (TEST) Median FPS: {:.2f}", Util::CalcFPS(*row.testCostPerCall)), ImVec4(1.0f, 1.0f, 1.0f, 1.0f) },
+								{ std::vformat(T(TKEY("a_user_median_fps"), "A (USER) Median FPS: {:.2f}"), std::make_format_args(aMedianFps)), ImVec4(1.0f, 1.0f, 1.0f, 1.0f) },
+								{ std::vformat(T(TKEY("b_test_median_fps"), "B (TEST) Median FPS: {:.2f}"), std::make_format_args(bMedianFps)), ImVec4(1.0f, 1.0f, 1.0f, 1.0f) },
 								{ "", ImVec4(1.0f, 1.0f, 1.0f, 1.0f) },
-								{ "Median is less sensitive to outliers than average.", ImVec4(1.0f, 1.0f, 1.0f, 1.0f) }
+								{ T(TKEY("ableg_median_outliers"), "Median is less sensitive to outliers than average."), ImVec4(1.0f, 1.0f, 1.0f, 1.0f) }
 							};
 							Util::DrawColoredMultiLineTooltip(fpsTooltip);
 						} else {
@@ -1232,6 +1385,144 @@ std::vector<ColumnConfig> PerformanceOverlay::BuildABTestResultsTableColumns(con
 }
 
 /**
+ * @brief Draws the benchmark table: the finished runs, the comparison running now and everything still queued.
+ *
+ * The delta is variant B (the change) minus variant A (the settings as they were): frame time on flat, application GPU
+ * time in VR, where the frame rate follows the display. A delta inside its uncertainty reads as no measurable change.
+ *
+ * @param editable Adds a remove button to each row that is still in the queue; the Benchmark tab passes true, the overlay false.
+ */
+void PerformanceOverlay::DrawABRunSummary(bool editable)
+{
+	auto* abTestingManager = ABTestingManager::GetSingleton();
+	const std::vector<ABBenchmarkRow> rows = abTestingManager->GetBenchmarkRows();
+	if (rows.empty())
+		return;
+
+	const bool removable = editable && !abTestingManager->IsComparisonRunning();
+	const auto& palette = Menu::GetSingleton()->GetTheme().StatusPalette;
+	const auto verdictText = [](const ABBenchmarkRow& row) -> std::string {
+		const auto& run = row.result;
+		if (row.status == ABBenchmarkRow::Status::Queued)
+			return T(TKEY("status_queued"), "Queued");
+		if (row.status == ABBenchmarkRow::Status::Running)
+			return T(TKEY("status_running"), "Running...");
+		if (!run.comparison.valid)
+			return run.note;
+		if (run.comparison.headroomOnly)
+			return run.comparison.verdict == ABVerdict::Faster ? T(TKEY("verdict_faster_gpu"), "Faster on GPU only (frame rate unchanged)") :
+			                                                     T(TKEY("verdict_slower_gpu"), "Slower on GPU only (frame rate unchanged)");
+		switch (run.comparison.verdict) {
+		case ABVerdict::Faster:
+			return T(TKEY("verdict_faster"), "Faster");
+		case ABVerdict::Slower:
+			return T(TKEY("verdict_slower"), "Slower");
+		default:
+			return T(TKEY("verdict_no_change"), "No measurable change");
+		}
+	};
+	const auto fpsText = [](const ABBenchmarkRow& row) -> std::string {
+		const auto& frame = row.result.comparison.frame;
+		if (!frame.valid || frame.meanAMs <= 0.0f || frame.meanBMs <= 0.0f)
+			return {};
+		return std::format("{:.1f} -> {:.1f}", 1000.0f / frame.meanAMs, 1000.0f / frame.meanBMs);
+	};
+	const auto frameText = [](const ABBenchmarkRow& row) -> std::string {
+		const auto& frame = row.result.comparison.frame;
+		return frame.valid ? std::format("{:+.2f} +/- {:.2f}", frame.deltaMs, frame.uncertaintyMs) : std::string{};
+	};
+	const auto gpuText = [](const ABBenchmarkRow& row) -> std::string {
+		const auto& comparison = row.result.comparison;
+		return comparison.valid ? std::format("{:+.2f} +/- {:.2f}", comparison.deltaMs, comparison.uncertaintyMs) : std::string{};
+	};
+
+	using Row = ABBenchmarkRow;
+	std::vector<std::string> headers = {
+		T(TKEY("run_col_change"), "Change"),
+		T(TKEY("run_col_fps"), "FPS"),
+		T(TKEY("run_col_frame"), "Frame time (ms)"),
+		T(TKEY("run_col_gpu"), "GPU (ms)"),
+		T(TKEY("run_col_verdict"), "Verdict"),
+	};
+	std::vector<std::function<bool(const Row&, const Row&, bool)>> sorters = {
+		[](const Row& a, const Row& b, bool ascending) { return ascending ? a.result.label < b.result.label : a.result.label > b.result.label; },
+		[](const Row& a, const Row& b, bool ascending) {
+			const auto baselineFps = [](const Row& row) {
+				const auto& frame = row.result.comparison.frame;
+				return frame.valid && frame.meanAMs > 0.0f ? 1000.0f / frame.meanAMs : 0.0f;
+			};
+			return ascending ? baselineFps(a) < baselineFps(b) : baselineFps(a) > baselineFps(b);
+		},
+		[](const Row& a, const Row& b, bool ascending) { return ascending ? a.result.comparison.frame.deltaMs < b.result.comparison.frame.deltaMs : a.result.comparison.frame.deltaMs > b.result.comparison.frame.deltaMs; },
+		[](const Row& a, const Row& b, bool ascending) { return ascending ? a.result.comparison.deltaMs < b.result.comparison.deltaMs : a.result.comparison.deltaMs > b.result.comparison.deltaMs; },
+		[&](const Row& a, const Row& b, bool ascending) { return ascending ? verdictText(a) < verdictText(b) : verdictText(a) > verdictText(b); },
+	};
+	if (editable) {
+		headers.emplace_back();
+		sorters.push_back([](const Row&, const Row&, bool) { return false; });
+	}
+
+	std::string removed;
+	static std::string filterText[2];
+	static int searchColumn[2] = { 0, 0 };
+	const size_t filterSlot = editable ? 1 : 0;  // The tab and the overlay can be visible in one frame, and only the tab has the remove column.
+	ImGui::TextUnformatted(T(TKEY("run_summary_title"), "Comparison results"));
+	Util::ShowFilteredStringTableCustom<Row>(
+		"ABRunSummaryTable", headers, rows, 2, true, sorters,
+		[&](int, int column, const Row& row, const std::string&) {
+			const auto& run = row.result;
+			switch (column) {
+			case 0:
+				ImGui::TextUnformatted(run.label.c_str());
+				break;
+			case 1:
+				ImGui::TextUnformatted(fpsText(row).c_str());
+				break;
+			case 2:
+				ImGui::TextUnformatted(frameText(row).c_str());
+				break;
+			case 3:
+				ImGui::TextUnformatted(gpuText(row).c_str());
+				break;
+			case 4:
+				{
+					const bool finished = row.status == ABBenchmarkRow::Status::Done || row.status == ABBenchmarkRow::Status::Skipped;
+					ImVec4 color = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+					if (finished) {
+						if (!run.comparison.valid)
+							color = palette.Warning;
+						else if (run.comparison.verdict == ABVerdict::Faster)
+							color = palette.SuccessColor;
+						else if (run.comparison.verdict == ABVerdict::Slower)
+							color = palette.Error;
+					}
+					ImGui::TextColored(color, "%s", verdictText(row).c_str());
+				}
+				break;
+			default:
+				if (removable && !row.key.empty()) {
+					ImGui::PushID(row.key.c_str());
+					if (ImGui::SmallButton("x"))
+						removed = row.key;
+					ImGui::PopID();
+				}
+			}
+		},
+		filterText[filterSlot], searchColumn[filterSlot],
+		[&](const Row& row) {
+			std::vector<std::string> fields{ row.result.label, fpsText(row), frameText(row), gpuText(row), verdictText(row) };
+			if (editable)
+				fields.emplace_back();
+			return fields;
+		},
+		false, { .trailingFixedColumn = editable, .autoFitOnFirstShow = true });
+	if (!removed.empty())
+		abTestingManager->Unqueue(removed);
+	ImGui::TextDisabled("%s", T(TKEY("run_summary_note"), "Frame time and FPS are the headline on flat; in VR the frame rate is locked to the display, so the verdict follows GPU time. A change inside its uncertainty is no measurable change."));
+	ImGui::Separator();
+}
+
+/**
   * @brief Draws the A/B testing section of the performance overlay
   *
   * This function handles all A/B testing related UI including:
@@ -1242,46 +1533,13 @@ std::vector<ColumnConfig> PerformanceOverlay::BuildABTestResultsTableColumns(con
   *
   * @param allRows The current draw call rows for data collection
   */
-void PerformanceOverlay::DrawABTestSection(const std::vector<DrawCallRow>& allRows)
+void PerformanceOverlay::DrawABTestSection(const std::vector<DrawCallRow>&)
 {
 	auto* menu = Menu::GetSingleton();
 	auto* abTestingManager = ABTestingManager::GetSingleton();
-	bool abTestingEnabled = abTestingManager && abTestingManager->IsEnabled();
-	static ABVariant lastVariant = ABVariant::A;
-	static bool lastUsingTestConfig = false;
-	static bool wasAbTestActive = false;
-	bool currentUsingTestConfig = abTestingManager && abTestingManager->IsUsingTestConfig();
-	static std::string lastSettingsA, lastSettingsB;
-	std::string currentSettingsA, currentSettingsB;
 	auto& aggregator = abTestingManager->GetAggregator();
-	if (abTestingEnabled) {
-		// Serialize current settings for A and B from the aggregator
-		if (aggregator.HasSettingsA())
-			currentSettingsA = aggregator.GetSettingsA().dump();
-		if (aggregator.HasSettingsB())
-			currentSettingsB = aggregator.GetSettingsB().dump();
-	}
-	// Detect A/B test start/stop and variant switches
-	bool settingsChanged = (currentSettingsA != lastSettingsA) || (currentSettingsB != lastSettingsB);
-	if (abTestingEnabled && (!wasAbTestActive || settingsChanged)) {
-		aggregator.Clear();
-		aggregator.OnABSwitch(currentUsingTestConfig ? ABVariant::B : ABVariant::A);
-		lastSettingsA = currentSettingsA;
-		lastSettingsB = currentSettingsB;
-	}
-	if (abTestingEnabled && (currentUsingTestConfig != lastUsingTestConfig)) {
-		aggregator.OnABSwitch(currentUsingTestConfig ? ABVariant::B : ABVariant::A);
-	}
-	if (!abTestingEnabled && wasAbTestActive) {
-		aggregator.OnTestEnd();
-	}
-	wasAbTestActive = abTestingEnabled;
-	lastUsingTestConfig = currentUsingTestConfig;
 
-	// --- A/B Test Data Collection ---
-	if (abTestingEnabled) {
-		aggregator.OnFrame(allRows);  // Pass both main and summary rows
-	}
+	this->DrawABRunSummary(false);
 
 	// Display A/B test results if available
 	if (aggregator.HasResults()) {
@@ -1290,12 +1548,13 @@ void PerformanceOverlay::DrawABTestSection(const std::vector<DrawCallRow>& allRo
 		// --- A/B Results Controls ---
 		static bool showSettingsDiff = false;
 		ImGui::BeginGroup();
-		if (Util::Button(showSettingsDiff ? "Hide Settings Diff" : "Show Settings Diff")) {
+		if (Util::Button(showSettingsDiff ? T(TKEY("hide_settings_diff"), "Hide Settings Diff") : T(TKEY("show_settings_diff"), "Show Settings Diff"))) {
 			showSettingsDiff = !showSettingsDiff;
 		}
 		ImGui::SameLine();
-		if (Util::Button(T(TKEY("ab_clear_results"), "Clear A/B Test Results"))) {
+		if (Util::Button(T(TKEY("clear_abtest_results"), "Clear A/B Test Results"))) {
 			aggregator.Clear();
+			abTestingManager->ClearRunResults();
 			this->settingsDiff.clear();
 			this->settingsDiffLoaded = false;
 			showSettingsDiff = false;
@@ -1318,13 +1577,13 @@ void PerformanceOverlay::DrawABTestSection(const std::vector<DrawCallRow>& allRo
 					this->settingsDiff.clear();
 				this->settingsDiffLoaded = true;
 			}
-			ImGui::TextUnformatted(T(TKEY("ab_differences_header"), "Differences between USER (A) and TEST (B) configs:"));
+			ImGui::TextUnformatted(T(TKEY("diff_header"), "Differences between USER (A) and TEST (B) configs:"));
 			if (this->settingsDiff.empty()) {
-				ImGui::TextUnformatted(T(TKEY("ab_no_differences"), "No setting changes detected between USER (A) and TEST (B) configs."));
+				ImGui::TextUnformatted(T(TKEY("diff_none"), "No setting changes detected between USER (A) and TEST (B) configs."));
 			} else if (ImGui::BeginTable("ABSettingsDiffTable", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Sortable)) {
-				ImGui::TableSetupColumn(T(TKEY("ab_column_setting_path"), "Setting Path"), ImGuiTableColumnFlags_DefaultSort);
-				ImGui::TableSetupColumn(T(TKEY("ab_column_a_value"), "A Value"));
-				ImGui::TableSetupColumn(T(TKEY("ab_column_b_value"), "B Value"));
+				ImGui::TableSetupColumn(T(TKEY("col_setting_path"), "Setting Path"), ImGuiTableColumnFlags_DefaultSort);
+				ImGui::TableSetupColumn(T(TKEY("col_a_value"), "A Value"));
+				ImGui::TableSetupColumn(T(TKEY("col_b_value"), "B Value"));
 				ImGui::TableHeadersRow();
 
 				// Determine which variant performed better based on Total row
@@ -1348,6 +1607,9 @@ void PerformanceOverlay::DrawABTestSection(const std::vector<DrawCallRow>& allRo
 
 				// Sort the settings diff if needed
 				std::vector<SettingsDiffEntry> sortedDiff = this->settingsDiff;
+				for (auto& entry : sortedDiff) {
+					entry.path = ABTestingManager::GetSettingsPathDisplayName(entry.path);
+				}
 				static const std::vector<Util::TableRowSortFunc<SettingsDiffEntry>> diffSorts = {
 					[](const SettingsDiffEntry& a, const SettingsDiffEntry& b, bool asc) { return asc ? (a.path < b.path) : (a.path > b.path); },
 					[](const SettingsDiffEntry& a, const SettingsDiffEntry& b, bool asc) { return asc ? (a.aValue < b.aValue) : (a.aValue > b.aValue); },
@@ -1437,7 +1699,10 @@ void PerformanceOverlay::DrawDrawCallsTable(const std::vector<DrawCallRow>& main
 		true,  // Default ascending
 		sorters,
 		rowHandler,
-		summaryRowsCopy);
+		summaryRowsCopy,
+		ImVec2(0.0f, 0.0f),
+		false,
+		ImGuiTableFlags_Borders);
 
 	// Handle clear test data request
 	if (clearTestDataRequested) {
@@ -1452,54 +1717,54 @@ DrawCallLegends PerformanceOverlay::BuildDrawCallLegends(const Menu::ThemeSettin
 	DrawCallLegends legends;
 
 	legends.shaderType = {
-		"Shader Type",
-		{ { "Shader Type: The type of shader being measured.", theme.Palette.Text },
-			{ "Click to toggle shader on/off for performance testing.", theme.Palette.Text } }
+		T(TKEY("col_shader_type"), "Shader Type"),
+		{ { T(TKEY("dcleg_shader_type_desc"), "Shader Type: The type of shader being measured."), theme.Palette.Text },
+			{ T(TKEY("dcleg_shader_type_toggle"), "Click to toggle shader on/off for performance testing."), theme.Palette.Text } }
 	};
 
 	legends.drawCalls = {
-		"Draw Calls",
-		{ { "Draw Calls: Number of draw calls for this shader type in the current frame.", theme.Palette.Text } }
+		T(TKEY("col_draw_calls"), "Draw Calls"),
+		{ { T(TKEY("dcleg_draw_calls_desc"), "Draw Calls: Number of draw calls for this shader type in the current frame."), theme.Palette.Text } }
 	};
 
 	legends.frameTime = {
-		"Frame Time (%)",
+		T(TKEY("col_frame_time"), "Frame Time (%)"),
 		{ { GetTestDataTooltip(), theme.Palette.Text },
 			{ "", theme.Palette.Text },
-			{ "Performance Color Legend (ms):", theme.Palette.Text },
-			{ "  <= 2 ms", theme.StatusPalette.SuccessColor },
-			{ "  > 2 ms and <= 5 ms", theme.StatusPalette.Warning },
-			{ "  > 5 ms", theme.StatusPalette.Error } }
+			{ T(TKEY("dcleg_perf_color_ms"), "Performance Color Legend (ms):"), theme.Palette.Text },
+			{ T(TKEY("dcleg_ft_good"), "  <= 2 ms"), theme.StatusPalette.SuccessColor },
+			{ T(TKEY("dcleg_ft_warn"), "  > 2 ms and <= 5 ms"), theme.StatusPalette.Warning },
+			{ T(TKEY("dcleg_ft_bad"), "  > 5 ms"), theme.StatusPalette.Error } }
 	};
 
 	legends.costPerCall = {
-		"Cost/Call",
-		{ { "Cost/Call: Average time per draw call for this shader type.", theme.Palette.Text },
+		T(TKEY("col_cost_per_call"), "Cost/Call"),
+		{ { T(TKEY("dcleg_cost_per_call_desc"), "Cost/Call: Average time per draw call for this shader type."), theme.Palette.Text },
 			{ "", theme.Palette.Text },
-			{ "Color Legend (ms/call):", theme.Palette.Text },
-			{ "  <= 0.05 ms/call", theme.StatusPalette.SuccessColor },
-			{ "  > 0.05 ms and <= 0.2 ms/call", theme.StatusPalette.Warning },
-			{ "  > 0.2 ms/call", theme.StatusPalette.Error } }
+			{ T(TKEY("dcleg_color_ms_call"), "Color Legend (ms/call):"), theme.Palette.Text },
+			{ T(TKEY("dcleg_cpc_good"), "  <= 0.05 ms/call"), theme.StatusPalette.SuccessColor },
+			{ T(TKEY("dcleg_cpc_warn"), "  > 0.05 ms and <= 0.2 ms/call"), theme.StatusPalette.Warning },
+			{ T(TKEY("dcleg_cpc_bad"), "  > 0.2 ms/call"), theme.StatusPalette.Error } }
 	};
 
 	legends.testFrameTime = {
-		"Test Frame Time (%)",
+		T(TKEY("col_test_frame_time"), "Test Frame Time (%)"),
 		{ { GetTestDataTooltip(), theme.Palette.Text },
 			{ "", theme.Palette.Text },
-			{ "Color Legend (compared to live data):", theme.Palette.Text },
-			{ "  Better (lower than live)", theme.StatusPalette.SuccessColor },
-			{ "  Worse (higher than live)", theme.StatusPalette.Error },
-			{ "  Same as live", theme.Palette.Text } }
+			{ T(TKEY("dcleg_color_vs_live"), "Color Legend (compared to live data):"), theme.Palette.Text },
+			{ T(TKEY("dcleg_better_than_live"), "  Better (lower than live)"), theme.StatusPalette.SuccessColor },
+			{ T(TKEY("dcleg_worse_than_live"), "  Worse (higher than live)"), theme.StatusPalette.Error },
+			{ T(TKEY("dcleg_same_as_live"), "  Same as live"), theme.Palette.Text } }
 	};
 
 	legends.testCostPerCall = {
-		"Test Cost/Call",
+		T(TKEY("col_test_cost_per_call"), "Test Cost/Call"),
 		{ { GetTestDataTooltip(), theme.Palette.Text },
 			{ "", theme.Palette.Text },
-			{ "Color Legend (compared to live data):", theme.Palette.Text },
-			{ "  Better (lower than live)", theme.StatusPalette.SuccessColor },
-			{ "  Worse (higher than live)", theme.StatusPalette.Error },
-			{ "  Same as live", theme.Palette.Text } }
+			{ T(TKEY("dcleg_color_vs_live"), "Color Legend (compared to live data):"), theme.Palette.Text },
+			{ T(TKEY("dcleg_better_than_live"), "  Better (lower than live)"), theme.StatusPalette.SuccessColor },
+			{ T(TKEY("dcleg_worse_than_live"), "  Worse (higher than live)"), theme.StatusPalette.Error },
+			{ T(TKEY("dcleg_same_as_live"), "  Same as live"), theme.Palette.Text } }
 	};
 
 	return legends;
@@ -1549,9 +1814,9 @@ std::vector<ColumnConfig> PerformanceOverlay::BuildDrawCallTableColumns(const Me
 				if (ImGui::IsItemHovered()) {
 					if (auto _tt = Util::HoverTooltipWrapper()) {
 						if (row.drawCalls == kDrawCallsNotApplicable) {
-							ImGui::TextUnformatted(T(TKEY("draw_calls_not_applicable"), "Draw Calls: Not applicable for unmeasured GPU time."));
+							ImGui::TextUnformatted(T(TKEY("draw_calls_na"), "Draw Calls: Not applicable for unmeasured GPU time."));
 						} else {
-							ImGui::TextUnformatted(T(TKEY("draw_calls_tooltip"), "Draw Calls: Number of draw calls for this shader type in the current frame."));
+							ImGui::TextUnformatted(T(TKEY("dcleg_draw_calls_desc"), "Draw Calls: Number of draw calls for this shader type in the current frame."));
 						}
 					}
 				}
@@ -1638,7 +1903,7 @@ std::pair<std::vector<DrawCallRow>, std::vector<DrawCallRow>> PerformanceOverlay
 	float smoothedFrameTime = static_cast<float>(this->state.smoothFrameTimeMs);
 	float measuredSum = 0.0f;
 
-	globals::state->ForEachShaderTypeWithMetrics([&mainRows, &measuredSum, smoothedFrameTime, this](auto type, int typeIndex, float drawCalls, float frameTime, float percent, float costPerCall) {
+	globals::state->ForEachShaderTypeWithMetrics([&mainRows, &measuredSum, this](auto type, int typeIndex, float drawCalls, float frameTime, float percent, float costPerCall) {
 		bool enabled = globals::state->enabledClasses[typeIndex - 1];
 		std::optional<float> testFrameTime, testCostPerCall;
 		auto it = this->testData.find(typeIndex);
@@ -1647,7 +1912,7 @@ std::pair<std::vector<DrawCallRow>, std::vector<DrawCallRow>> PerformanceOverlay
 			testCostPerCall = it->second.costPerCall;
 		}
 		std::string label = std::string(magic_enum::enum_name(type)) + ":";
-		std::string tooltip = "Draw calls for this shader type.";
+		std::string tooltip = T(TKEY("tip_generic_shader"), "Draw calls for this shader type.");
 		auto tipIt = kShaderTypeTooltips.find(type);
 		if (tipIt != kShaderTypeTooltips.end()) {
 			tooltip = tipIt->second;
@@ -1656,15 +1921,26 @@ std::pair<std::vector<DrawCallRow>, std::vector<DrawCallRow>> PerformanceOverlay
 		measuredSum += frameTime;
 	});
 
-	auto [otherFrameTime, otherPercent, totalCostPerCall] = CalculateSummaryData(smoothedFrameTime, measuredSum);
-	if (std::abs(otherFrameTime) < 1e-4f)
-		otherFrameTime = 0.0f;
+	const float totalCostPerCall = Util::CalculateCostPerCall(smoothedFrameTime, globals::state->GetTotalSmoothedDrawCalls());
 
-	globals::profiler->KeepActive();
+	// Requesting here (not just from the ShowCSPasses row) keeps the "Other"
+	// bucket below from overstating by the un-subtracted CS-passes cost when
+	// draw calls are shown without the separate CS-passes row also visible.
+	if (this->settings.ShowDrawCalls)
+		globals::profiler->RequestCapture(Profiler::CaptureMode::GPU);
 	float csPassesTime = globals::profiler->GetTotalTimeMs();
+	for (const auto& result : globals::profiler->GetResults()) {
+		if (result.activeGpu && result.name == "Effects") {
+			csPassesTime = std::max(0.0f, csPassesTime - result.gpuTimeMs);
+			break;
+		}
+	}
 	float csPercent = smoothedFrameTime > 0.0f ? (csPassesTime / smoothedFrameTime) * 100.0f : 0.0f;
-	float presentTime = CalculatePresentTime(Util::CalculateOtherFrameTime(smoothedFrameTime, measuredSum));
+	float remainingUnattributedTime = std::max(0.0f, Util::CalculateOtherFrameTime(smoothedFrameTime, measuredSum) - csPassesTime);
+	float presentTime = CalculatePresentTime(remainingUnattributedTime);
 	float presentPercent = smoothedFrameTime > 0.0f ? (presentTime / smoothedFrameTime) * 100.0f : 0.0f;
+	float remainingOtherTime = std::max(0.0f, remainingUnattributedTime - presentTime);
+	float remainingOtherPercent = smoothedFrameTime > 0.0f ? (remainingOtherTime / smoothedFrameTime) * 100.0f : 0.0f;
 
 	std::optional<float> otherTestFrameTime, otherTestCostPerCall, totalTestFrameTime, totalTestCostPerCall;
 	auto itOther = this->testData.find(magic_enum::enum_integer(SpecialShaderType::Other));
@@ -1678,21 +1954,21 @@ std::pair<std::vector<DrawCallRow>, std::vector<DrawCallRow>> PerformanceOverlay
 		totalTestCostPerCall = itTotal->second.costPerCall;
 	}
 	DrawCallRow csPassesRow = {
-		"CS Passes:", magic_enum::enum_integer(SpecialShaderType::CSPasses), kDrawCallsNotApplicable, csPassesTime, csPercent,
+		T(TKEY("cs_passes"), "OS Passes:"), magic_enum::enum_integer(SpecialShaderType::CSPasses), kDrawCallsNotApplicable, csPassesTime, csPercent,
 		0.0f,
-		std::string("GPU time spent in Community Shaders compute passes (profiled)."),
+		std::string(T(TKEY("tip_cs_passes"), "GPU time spent in {brand} compute passes (profiled).")),
 		true, std::nullopt, std::nullopt
 	};
 	DrawCallRow presentRow = {
-		"Present:", magic_enum::enum_integer(SpecialShaderType::Present), kDrawCallsNotApplicable, presentTime, presentPercent,
+		T(TKEY("present"), "Present:"), magic_enum::enum_integer(SpecialShaderType::Present), kDrawCallsNotApplicable, presentTime, presentPercent,
 		0.0f,
-		std::string("CPU time spent waiting inside the swap chain Present call. Capped at the frame time not attributed to shader types, so it can read lower than the measured wait."),
+		std::string(T(TKEY("tip_present"), "CPU time spent waiting inside the swap chain Present call. Capped at the frame time not attributed to shader types, so it can read lower than the measured wait.")),
 		true, std::nullopt, std::nullopt
 	};
 	DrawCallRow otherRow = {
-		"Other:", magic_enum::enum_integer(SpecialShaderType::Other), kDrawCallsNotApplicable, otherFrameTime, otherPercent,
+		"Other:", magic_enum::enum_integer(SpecialShaderType::Other), kDrawCallsNotApplicable, remainingOtherTime, remainingOtherPercent,
 		0.0f,
-		std::string("Frame time not attributed to any measured shader type or to Present. This includes UI, post-processing, engine work, and CS compute passes (whose GPU time is shown separately)."),
+		std::string(T(TKEY("tip_misc"), "Frame time not attributed to any measured shader type, {brand} compute pass or Present. This includes UI, post-processing, engine work, and any GPU activity not directly measured.")),
 		true, otherTestFrameTime, otherTestCostPerCall
 	};
 	float totalFrameTime = smoothedFrameTime;
@@ -1701,7 +1977,7 @@ std::pair<std::vector<DrawCallRow>, std::vector<DrawCallRow>> PerformanceOverlay
 	DrawCallRow totalRow = {
 		"Total:", magic_enum::enum_integer(SpecialShaderType::Total), static_cast<int>(globals::state->GetTotalSmoothedDrawCalls()), totalFrameTime, totalPercent,
 		totalCostPerCall,
-		std::string("Total frame time."),
+		std::string(T(TKEY("tip_total"), "Total frame time.")),
 		true, totalTestFrameTime, totalTestCostPerCall
 	};
 	std::vector<DrawCallRow> summaryRows;
@@ -1737,7 +2013,7 @@ std::function<void(int, int, const DrawCallRow&)> PerformanceOverlay::CreateTabl
 					if (auto _tt = Util::HoverTooltipWrapper()) {
 						ImGui::TextUnformatted(row.tooltip.c_str());
 						float _fps = row.frameTime > 0.0f ? 1000.0f / row.frameTime : 0.0f;
-						ImGui::Text("FPS: %.2f", _fps);
+						ImGui::Text(T(TKEY("fps_value"), "FPS: %.2f"), _fps);
 					}
 				}
 			} else if (row.label == "Other:") {
@@ -1923,7 +2199,7 @@ void PerformanceOverlay::UpdateAllShaderTestData()
 	float smoothedFrameTime = static_cast<float>(this->state.smoothFrameTimeMs);
 	float measuredSum = 0.0f;
 
-	globals::state->ForEachShaderTypeWithMetrics([&measuredSum, smoothedFrameTime, this]([[maybe_unused]] auto type, int typeIndex, [[maybe_unused]] float drawCalls, float frameTime, float percent, float costPerCall) {
+	globals::state->ForEachShaderTypeWithMetrics([&measuredSum, this]([[maybe_unused]] auto type, int typeIndex, [[maybe_unused]] float drawCalls, float frameTime, float percent, float costPerCall) {
 		this->UpdateShaderTestDataEntry(typeIndex, frameTime, costPerCall, percent);
 		measuredSum += frameTime;
 	});
@@ -1938,11 +2214,11 @@ std::string PerformanceOverlay::GetTestDataTooltip() const
 {
 	switch (testDataSource) {
 	case TestDataSource::ABTest_VariantB:
-		return std::string("Test data from Test (Variant B).\nLast updated: ") + Util::TimeAgoStringQPC(testDataLastUpdated, state.overlayTimingFrequency) + " ago.";
+		return std::string(T(TKEY("testdata_from_variant_b"), "Test data from Test (Variant B).\nLast updated: ")) + Util::TimeAgoStringQPC(testDataLastUpdated, state.overlayTimingFrequency) + T(TKEY("testdata_ago_suffix"), " ago.");
 	case TestDataSource::ManualShaderToggle:
-		return std::string("Test data from manual shader toggle.\nLast updated: ") + Util::TimeAgoStringQPC(testDataLastUpdated, state.overlayTimingFrequency) + " ago.";
+		return std::string(T(TKEY("testdata_from_manual_toggle"), "Test data from manual shader toggle.\nLast updated: ")) + Util::TimeAgoStringQPC(testDataLastUpdated, state.overlayTimingFrequency) + T(TKEY("testdata_ago_suffix"), " ago.");
 	default:
-		return "No test data available.";
+		return T(TKEY("testdata_none"), "No test data available.");
 	}
 }
 
@@ -1969,7 +2245,7 @@ void PerformanceOverlay::CaptureTestData()
 	float measuredSum = 0.0f;
 	if (abTestActive) {
 		measuredSum = 0.0f;
-		globals::state->ForEachShaderTypeWithMetrics([&measuredSum, smoothedFrameTime, this]([[maybe_unused]] auto type, int typeIndex, [[maybe_unused]] float drawCalls, float frameTime, float percent, float costPerCall) {
+		globals::state->ForEachShaderTypeWithMetrics([&measuredSum, this]([[maybe_unused]] auto type, int typeIndex, [[maybe_unused]] float drawCalls, float frameTime, float percent, float costPerCall) {
 			this->UpdateShaderTestDataEntry(typeIndex, frameTime, costPerCall, percent);
 			measuredSum += frameTime;
 		});
@@ -1979,7 +2255,7 @@ void PerformanceOverlay::CaptureTestData()
 		QueryPerformanceCounter(&testDataLastUpdated);
 	} else if (anyShaderDisabled) {
 		measuredSum = 0.0f;
-		globals::state->ForEachShaderTypeWithMetrics([&measuredSum, smoothedFrameTime, this]([[maybe_unused]] auto type, int typeIndex, [[maybe_unused]] float drawCalls, float frameTime, float percent, float costPerCall) {
+		globals::state->ForEachShaderTypeWithMetrics([&measuredSum, this]([[maybe_unused]] auto type, int typeIndex, [[maybe_unused]] float drawCalls, float frameTime, float percent, float costPerCall) {
 			bool enabled = globals::state->enabledClasses[typeIndex - 1];
 			if (!enabled) {
 				this->UpdateShaderTestDataEntry(typeIndex, frameTime, costPerCall, percent);
@@ -2157,9 +2433,28 @@ void PerformanceOverlay::UpdateGraphValues()
 	state.smoothedMinFrameTime = state.smoothedMinFrameTime + Settings::kSmoothingFactor * (graphMin - state.smoothedMinFrameTime);
 	state.smoothedMaxFrameTime = state.smoothedMaxFrameTime + Settings::kSmoothingFactor * (graphMax - state.smoothedMaxFrameTime);
 
+	float frameGenerationMultiplier = 1.0f;
 	if (state.isFrameGenerationActive) {
-		state.postFGFrameTimeMs = state.frameTimeMs / Settings::kFrameGenerationMultiplier;
-		state.postFGFps = state.fps * Settings::kFrameGenerationMultiplier;
+		auto& upscaling = globals::features::upscaling;
+		if (upscaling.UsesDLSSGFrameGen()) {
+			// Host present timing mirrors pre-FG (the SL pacer inserts generated frames
+			// after Present); the reported flip count is the only host-visible post-FG signal.
+			const float framesPresented = static_cast<float>(std::max(1u, upscaling.streamlineDX12.lastDLSSGFramesPresented));
+			frameGenerationMultiplier = framesPresented;
+			state.postFGFrameTimeMs = state.frameTimeMs / framesPresented;
+			state.postFGFps = state.fps * framesPresented;
+		} else {
+			const float multiplier = static_cast<float>(upscaling.GetFrameGenerationMultiplier());
+			frameGenerationMultiplier = multiplier;
+			state.postFGFrameTimeMs = state.frameTimeMs / multiplier;
+			state.postFGFps = state.fps * multiplier;
+		}
+
+		// Update post-FG smooth values when timer elapses
+		if (state.updateTimer <= 0.0f) {
+			state.postFGSmoothFps = state.postFGFps;
+			state.postFGSmoothFrameTimeMs = state.postFGFrameTimeMs;
+		}
 
 		// Update post-FG frametime history
 		if (sampleGraph)
@@ -2175,8 +2470,8 @@ void PerformanceOverlay::UpdateGraphValues()
 		state.smoothFrameTimeMs = state.frameTimeMs;
 	}
 	if (state.isFrameGenerationActive) {
-		state.postFGSmoothFrameTimeMs = state.smoothFrameTimeMs / Settings::kFrameGenerationMultiplier;
-		state.postFGSmoothFps = state.smoothFps * Settings::kFrameGenerationMultiplier;
+		state.postFGSmoothFrameTimeMs = state.smoothFrameTimeMs / frameGenerationMultiplier;
+		state.postFGSmoothFps = Util::CalcFPS(state.postFGSmoothFrameTimeMs);
 	}
 
 	// Avg and 1% low sort the whole window, so they refresh on the interval instead
@@ -2185,5 +2480,163 @@ void PerformanceOverlay::UpdateGraphValues()
 		UpdateFrameStats();
 		state.updateTimer = 0.0f;
 	}
+}
+namespace
+{
+	constexpr uint32_t kMaxABTestIntervalSeconds = 10;
+
+	json CompositorSummaryJson(const CompositorVariantSummary& summary)
+	{
+		return { { "frames", summary.frames },
+			{ "droppedFrames", summary.droppedFrames },
+			{ "reprojectedFrames", summary.reprojectedFrames },
+			{ "meanApplicationGpuMs", summary.meanApplicationGpuMs },
+			{ "meanTotalRenderGpuMs", summary.meanTotalRenderGpuMs },
+			{ "meanCompositorRenderGpuMs", summary.meanCompositorRenderGpuMs },
+			{ "meanCompositorRenderCpuMs", summary.meanCompositorRenderCpuMs },
+			{ "meanClientFrameIntervalMs", summary.meanClientFrameIntervalMs } };
+	}
+
+	/** @brief Run pacing from devbench args; absent keys keep the current pacing, and together applies to the one command only. */
+	ABRunOptions RunOptionsFromArgs(const json& args, ABRunOptions options)
+	{
+		options.intervalSeconds = args.value("intervalSeconds", options.intervalSeconds);
+		options.repeats = args.value("repeats", options.repeats);
+		options.settleFrames = args.value("settleFrames", options.settleFrames);
+		options.closeMenu = args.value("closeMenu", options.closeMenu);
+		options.together = args.value("together", false);
+		return options;
+	}
+
+	json ABTestStatus(const Feature*, const json&)
+	{
+		auto* manager = ABTestingManager::GetSingleton();
+		const auto& aggregator = manager->GetAggregator();
+
+		json drawCalls = json::array();
+		for (const auto& row : aggregator.GetAggregatedResults()) {
+			drawCalls.push_back({ { "label", row.label },
+				{ "shaderType", row.shaderType },
+				{ "meanAMs", row.meanA },
+				{ "meanBMs", row.meanB },
+				{ "deltaMs", row.delta },
+				{ "medianAMs", row.medianA },
+				{ "medianBMs", row.medianB },
+				{ "framesA", row.frameCountA },
+				{ "framesB", row.frameCountB } });
+		}
+
+		json settingsDiff = json::array();
+		for (const auto& entry : manager->GetConfigDiffEntries()) {
+			settingsDiff.push_back({ { "path", ABTestingManager::GetSettingsPathDisplayName(entry.path) },
+				{ "a", entry.aValue },
+				{ "b", entry.bValue } });
+		}
+
+		json status{ { "enabled", manager->IsEnabled() },
+			{ "intervalSeconds", manager->GetTestInterval() },
+			{ "usingTestConfig", manager->IsUsingTestConfig() },
+			{ "warmingUp", aggregator.IsWarmingUp() },
+			{ "durationSeconds", aggregator.GetTotalTestDuration() },
+			{ "frames", aggregator.GetTotalFrameCount() },
+			{ "intervals", aggregator.GetIntervals().size() },
+			{ "drawCalls", std::move(drawCalls) },
+			{ "settingsDiff", std::move(settingsDiff) } };
+
+		status.update(manager->StatusJson());
+
+		if (globals::game::isVR) {
+			const auto& stats = manager->GetCompositorStats();
+			status["compositor"] = { { "available", manager->IsCompositorTimingAvailable() },
+				{ "rejectedFrames", stats.RejectedFrames() },
+				{ "A", CompositorSummaryJson(stats.Summarize(ABVariant::A)) },
+				{ "B", CompositorSummaryJson(stats.Summarize(ABVariant::B)) },
+				{ "deltaApplicationGpuMs", stats.DeltaApplicationGpuMs() },
+				{ "deltaTotalRenderGpuMs", stats.DeltaTotalRenderGpuMs() } };
+		}
+		return status;
+	}
+}
+
+/** @brief Registers A/B test start, stop and status for devbench. */
+void PerformanceOverlay::RegisterUxActions()
+{
+	FEATURE_COMMAND("startABTest",
+		"Start the live in-game comparison, the same as the Start live comparison button in Performance > Benchmark > Live comparison. Variant B (TEST) is the settings active right now (set them first with openshaders.feature set, unsaved); variant A (USER) is the saved settings. It refuses when nothing has changed since the last save, because there would be nothing to compare. Variants swap every intervalSeconds (1-10, default 3); the first B interval is an unmeasured warm-up. Calling it while a comparison runs only changes the interval. Params: intervalSeconds (integer). Read results with the abTestStatus query; stop with stopABTest.",
+		[](Feature*, const json& args) {
+			const auto interval = args.value("intervalSeconds", 3u);
+			if (interval < 1 || interval > kMaxABTestIntervalSeconds)
+				throw std::runtime_error("intervalSeconds must be 1-10");
+			auto* manager = ABTestingManager::GetSingleton();
+			if (manager->IsComparisonRunning())
+				throw std::runtime_error("A comparison is running; stop it with stopABTest first.");
+			manager->SetTestInterval(interval);
+			if (!manager->Enable())
+				throw std::runtime_error(manager->LiveNotice());
+		});
+
+	FEATURE_COMMAND("stopABTest",
+		"Stop the live comparison and restore the variant B (TEST) settings, the same as the Stop live comparison button in Performance > Benchmark > Live comparison; during a startSettingComparison or startPresetComparison run it cancels the run and restores the original settings. The live comparison's verdict is added to the runs in abTestStatus. Results stay readable through abTestStatus until the next start. Params: none.",
+		[](Feature*, const json&) {
+			ABTestingManager::GetSingleton()->Disable();
+		});
+
+	FEATURE_COMMAND("startSettingComparison",
+		"Add a comparison of the current settings with one catalogued setting changed to the benchmark queue and, unless queueOnly, run the queue. A run is an A/B run per queued item: variant A is the current settings, variant B has the change, they alternate for intervalSeconds each (default 4) with the first frames of every interval ignored, and B intervals are bracketed by A so drift becomes uncertainty. The run closes the menu, ends by restoring the settings, reopens the menu and shows the result in the Performance overlay. The right-click 'Add to benchmark' on a setting queues the same comparison. With together true every queued change is applied at once and measured as one bundle, so the run reports their combined cost and not which one is responsible. Params: shortName (feature short name), key (the setting's serialized key), path (its serialized path, empty for a top-level key), value (the value to measure, in the shape the setting is saved in), queueOnly (boolean, default false), intervalSeconds, repeats (B intervals per item, default 2), settleFrames (default 45), closeMenu (default true), together (boolean, default false). Read progress and results with abTestStatus (queue, comparison, runs[]); stop with stopABTest.",
+		[](Feature*, const json& args) {
+			auto* manager = ABTestingManager::GetSingleton();
+			if (manager->IsComparisonRunning())
+				throw std::runtime_error("A comparison is running; stop it with stopABTest first.");
+			manager->RunOptions() = RunOptionsFromArgs(args, manager->RunOptions());
+			std::string error;
+			if (!manager->QueueSettingByKey(args.value("shortName", std::string{}), args.value("key", std::string{}),
+					args.value("path", std::string{}), args.value("value", json{}), &error) ||
+				(!args.value("queueOnly", false) && !manager->RunQueue(&error)))
+				throw std::runtime_error(error);
+		});
+
+	FEATURE_COMMAND("startPresetComparison",
+		"Add a comparison with each Performance, Balanced and Quality preset (the Performance page presets) to the benchmark queue and, unless queueOnly, run the queue. A preset already in effect is reported as changing nothing, and one that changes a setting waiting for a restart (such as the upscaler quality mode) is reported as needing a restart and is not measured. The run closes the menu, ends by restoring the settings, reopens the menu and shows the results in the Performance overlay. together is refused here, because a preset replaces the settings it covers and cannot be combined with other changes. Params: shortName (limit the preset to one feature, omit for the global presets), queueOnly (boolean, default false), intervalSeconds (default 4), repeats (B intervals per item, default 2), settleFrames (default 45), closeMenu (default true), together (boolean, default false). Read progress and results with abTestStatus (queue, comparison, runs[]); stop with stopABTest.",
+		[](Feature*, const json& args) {
+			auto* manager = ABTestingManager::GetSingleton();
+			if (manager->IsComparisonRunning())
+				throw std::runtime_error("A comparison is running; stop it with stopABTest first.");
+			manager->RunOptions() = RunOptionsFromArgs(args, manager->RunOptions());
+			std::string error;
+			if (!manager->QueueProfiles(args.value("shortName", std::string{}), &error) ||
+				(!args.value("queueOnly", false) && !manager->RunQueue(&error)))
+				throw std::runtime_error(error);
+		});
+
+	FEATURE_COMMAND("runComparisonQueue",
+		"Run every queued comparison in order (what the Run benchmark button does) and empty the queue. Params: intervalSeconds, repeats, settleFrames, closeMenu as for startPresetComparison, and together (boolean, default false: apply every queued change at once and measure the bundle, which needs at least two queued changes and no preset). Read results with abTestStatus.",
+		[](Feature*, const json& args) {
+			auto* manager = ABTestingManager::GetSingleton();
+			if (manager->IsComparisonRunning())
+				throw std::runtime_error("A comparison is running; stop it with stopABTest first.");
+			manager->RunOptions() = RunOptionsFromArgs(args, manager->RunOptions());
+			std::string error;
+			if (!manager->RunQueue(&error))
+				throw std::runtime_error(error);
+		});
+
+	FEATURE_COMMAND("repeatComparisonRun",
+		"Run the last benchmark again with the same changes and options (what the Repeat benchmark button does); the new results replace the old ones and the queue is left alone. Params: none.",
+		[](Feature*, const json&) {
+			auto* manager = ABTestingManager::GetSingleton();
+			if (manager->IsComparisonRunning())
+				throw std::runtime_error("A comparison is running; stop it with stopABTest first.");
+			std::string error;
+			if (!manager->RepeatRun(&error))
+				throw std::runtime_error(error);
+		});
+
+	FEATURE_COMMAND("clearComparisonQueue",
+		"Empty the benchmark queue without running it. Params: none.",
+		[](Feature*, const json&) { ABTestingManager::GetSingleton()->ClearQueue(); });
+
+	FEATURE_QUERY("abTestStatus",
+		"Live comparison and benchmark state and results: enabled, comparisonRunning, queue (labels waiting for the next run), queueNotice (presets not added to the queue and why, such as needing a restart), liveNotice (why a live comparison start was refused), comparison (the label running now), comparisonIndex, comparisonCount, frameBudgetMs, runs[] (label, valid, meanAMs, meanBMs, deltaMs, uncertaintyMs against the bracketing A intervals, frameMeanAMs, frameMeanBMs, frameDeltaMs, frameUncertaintyMs over wall-clock frame time, fpsA and fpsB derived from it (0 when the frame series has no usable samples), percentOfBudget, headroomOnly (the frame time held and only the GPU cost moved, so the verdict is GPU headroom), verdict faster/slower/noChange, note) from startSettingComparison and startPresetComparison; intervalSeconds, usingTestConfig, warmingUp, durationSeconds, frames, intervals; drawCalls[] with mean and median frame time in ms for A and B and the B-minus-A delta (the per-shader-type rows read 0 in VR; the OS Passes row carries the GPU time there); settingsDiff[] (path, a, b); and in VR a compositor object with SteamVR frame timing per variant (mean application GPU = pre-submit plus post-submit scene time, total render GPU which also includes compositor work, compositor GPU and CPU, client frame interval, dropped frames, and frames the compositor reprojected for a CPU or GPU reason) plus deltaApplicationGpuMs and deltaTotalRenderGpuMs. compositor.available is false when the runtime returns no frame timing. Params: none.",
+		ABTestStatus);
 }
 #undef I18N_KEY_PREFIX

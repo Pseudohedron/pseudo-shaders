@@ -15,6 +15,7 @@ SamplerState SampColorSampler : register(s0);
 #include "Common/ViewMedium.hlsli"
 
 Texture2D<float> TexMediumDepth : register(t40);
+Texture2D<float> TexPreWaterDepth : register(t42);
 RWTexture2D<float4> MainRW : register(u0);
 
 [numthreads(8, 8, 1)] void main(uint2 pixel : SV_DispatchThreadID) {
@@ -23,14 +24,14 @@ RWTexture2D<float4> MainRW : register(u0);
 	const uint2 activeSize = uint2(clamp(float2(size) * FrameBuffer::DynamicResolutionParams1.xy, 1.0, float2(size)));
 	if (any(pixel >= activeSize))
 		return;
-	const float2 uv = FrameBuffer::GetDynamicResolutionUnadjustedScreenPosition((float2(pixel) + 0.5) / float2(size));
+	const Stereo::EyeUV eye = Stereo::UnpackEyeUV(FrameBuffer::GetDynamicResolutionUnadjustedScreenPosition((float2(pixel) + 0.5) / float2(size)));
 	const float depth = TexMediumDepth[pixel];
 #ifdef HORIZON_FIX
-	const bool fullCloudRay = depth > HorizonFix::SkyDepthThreshold;
+	const bool fullCloudRay = FrameBuffer::ToStandardDepth(depth) > HorizonFix::SkyDepthThreshold;
 #else
-	const bool fullCloudRay = depth >= 1.0 - 1e-6;
+	const bool fullCloudRay = FrameBuffer::ToStandardDepth(depth) >= 1.0 - 1e-6;
 #endif
-	float4 position = mul(FrameBuffer::CameraViewProjInverse, float4(uv * float2(2, -2) + float2(-1, 1), depth, 1));
+	float4 position = mul(FrameBuffer::CameraViewProjInverse[eye.index], float4(eye.uv * float2(2, -2) + float2(-1, 1), depth, 1));
 	position.xyz /= position.w;
 #ifdef HORIZON_FIX
 	if (fullCloudRay && !ViewAtmosphere::Enabled()) {
@@ -39,6 +40,18 @@ RWTexture2D<float4> MainRW : register(u0);
 	}
 #endif
 	float4 color = MainRW[pixel];
-	color.rgb = PreExposure::Encode(ViewMedium::CompositeViewMedium(PreExposure::Decode(color.rgb), position.xyz, uv, SampColorSampler, fullCloudRay));
+	// The world target is still gamma encoded here under linear lighting.
+	float3 sceneColor = PreExposure::Decode(color.rgb);
+	if (ENABLE_LL)
+		sceneColor = Color::SceneGammaToLinear(sceneColor);
+	bool fadeSource = false;
+#ifdef EXP_HEIGHT_FOG
+	if (SharedData::exponentialHeightFogSettings.enabled && SharedData::exponentialHeightFogSettings.respectVanillaFogFade && !fullCloudRay)
+		fadeSource = !FrameBuffer::IsNearerDepth(depth, TexPreWaterDepth[pixel]);
+#endif
+	sceneColor = ViewMedium::CompositeViewMedium(sceneColor, position.xyz, eye.uv, eye.index, SampColorSampler, fullCloudRay, fadeSource);
+	if (ENABLE_LL)
+		sceneColor = Color::SceneLinearToGamma(sceneColor);
+	color.rgb = PreExposure::Encode(sceneColor);
 	MainRW[pixel] = color;
 }

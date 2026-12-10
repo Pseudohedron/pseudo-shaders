@@ -4,6 +4,7 @@
 #include "State.h"
 #include "Utils/Logging.h"
 
+#include <mutex>
 #include <unordered_set>
 
 namespace FeatureConstraints
@@ -35,7 +36,7 @@ namespace FeatureConstraints
 								feature->GetName(), FormatConstraintValue(constraint.forcedValue),
 								result.sources[0].featureName, FormatConstraintValue(result.forcedValue));
 					}
-					result.sources.push_back({ feature->GetName(),
+					result.sources.push_back({ feature->GetDisplayName(),
 						feature->GetShortName(),
 						constraint.reason,
 						constraint.recommendDisableAtBoot });

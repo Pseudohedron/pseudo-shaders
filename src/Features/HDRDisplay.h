@@ -20,6 +20,7 @@ public:
 	virtual inline std::string GetShortName() override { return "HDRDisplay"; }
 	virtual inline std::string GetFeatureModLink() override { return MakeNexusModURL(MOD_ID); }
 	virtual inline std::string_view GetCategory() const override { return "Display"; }
+	virtual inline bool SupportsVR() override { return false; }
 	virtual inline bool IsCore() const override { return false; }
 
 	virtual inline std::string_view GetShaderDefineName() override { return "HDR_OUTPUT"; }
@@ -53,9 +54,9 @@ public:
 	static constexpr float kHdrMenuScenePauseOrMap = 0.58f;
 	static constexpr float kHdrMenuSceneMainOrLoading = 1.f;
 
+	static constexpr uint kHdrPaperWhiteMin = 80;
 	static constexpr uint kHdrPeakNitsMin = 400;
 	static constexpr uint kHdrPeakNitsMax = 10000;
-	// AutoHDR expansion stops looking good past this brightness, so its peak is capped here.
 	static constexpr uint kAutoHDRMaxNits = 500;
 
 	Settings settings;
@@ -63,6 +64,7 @@ public:
 
 	/** @brief Resets HDR settings to defaults, auto-detecting HDR monitor status. */
 	virtual void RestoreDefaultSettings() override;
+	void ApplyContextualDefaults(json& defaults) const override { defaults.erase("hdrAutoDetected"); }
 	/** @brief Loads HDR settings from JSON and schedules auto-detection if needed. */
 	virtual void LoadSettings(json& o_json) override;
 	/** @brief Saves HDR settings to JSON (thread-safe). */
@@ -71,7 +73,7 @@ public:
 	virtual void DrawSettings() override;
 
 	/** @brief Forces bUse64bitsHDRRenderTarget for float16 targets; call right before BSShaderRenderTargets::Create. */
-	void PreCreateRenderTargets();
+	virtual void PreCreateRenderTargets() override;
 	/** @brief Creates HDR, output, and UI textures, constant buffer, and upgrades LDR render targets. */
 	virtual void SetupResources() override;
 	/** @brief Releases cached compute shaders and patched blend states. */
@@ -85,6 +87,15 @@ public:
 	void UpdateHDRData() const;
 	/** @brief Sets the swap chain color space to HDR10 (PQ/BT.2020) or SDR (sRGB) based on settings. */
 	void UpdateSwapChainColorSpace() const;
+	/**
+	 * @brief Turns HDR off for this session when the presenting swap chain is not 10-bit or fp16, keeping the saved choice.
+	 * @note Call with settingsMutex held.
+	 */
+	void HoldHDROffWithoutHDRSwapChain();
+
+	bool swapChainSupportsHDR = true;
+	DXGI_FORMAT presentFormat = DXGI_FORMAT_UNKNOWN;
+	bool hdrHeldOffBySwapChain = false;
 
 	/** @brief Redirects UI rendering to the separate UI texture for HDR compositing. */
 	void BeginUIRendering();
@@ -171,14 +182,14 @@ public:
 	{
 		float enableHDR;                 ///< 1.0 = HDR output with PQ, 0.0 = SDR output with gamma
 		float paperWhite;                ///< Reference white brightness in nits for HDR
-		float peakNits;                  ///< Maximum display brightness in nits for HDR, capped to kAutoHDRMaxNits under AutoHDR
+		float peakNits;                  ///< Display peak in nits, capped to kAutoHDRMaxNits under AutoHDR
 		float skipUIComposite;           ///< 1.0 = FG handles UI, skip our compositing
 		float uiBrightness;              ///< UI brightness multiplier (Frame Gen compositing)
 		float isSceneLinear;             ///< 1.0 = Linear Lighting active, scene already linear
 		float pad0;                      ///< 1.0 = main menu/loading screen active
 		float fgTweenMenuMidAlphaBoost;  ///< 1.0 = TweenMenu (pause) open — FG UIBrightnessCS mid-alpha boost only
-		float previewSDR;                ///< 1.0 = emit gamma 2.2 SDR (crop preview) instead of PQ HDR10
-		float applyAutoHDR;              ///< 1.0 = expand SDR tonemap output (Effects11 or PP SDR tonemapper + AutoHDR) into HDR
+		float previewSDR;                ///< 1.0 = emit sRGB SDR (crop preview) instead of PQ HDR10
+		float applyAutoHDR;              ///< 1.0 = Effects11 replaced ISHDR, so expand its SDR result into HDR
 		float pad2;
 		float pad3;
 	};
@@ -195,7 +206,12 @@ public:
 	Texture2D* uiTexture = nullptr;            // Separate UI render target for proper compositing
 	Texture2D* cleanSceneCapture = nullptr;    // Pre-blur copy of hdrTexture for clean captures
 	uint cleanSceneCaptureFrame = UINT32_MAX;  // frameCount when cleanSceneCapture was last refreshed
-	uint movieDrawnFrame = UINT32_MAX;         // frameCount when a Bink movie was last drawn into the UI buffer
+	uint64_t cleanSceneCaptureGeneration = UINT64_MAX;
+	/** @brief Engine scene redraw count used to distinguish retained HDR contents from a new frame. */
+	uint64_t sceneGeneration = 0;
+	/** @brief Vanilla UI redraw count used to invalidate the menu blur's retained UI copy. */
+	uint64_t uiGeneration = 0;
+	uint movieDrawnFrame = UINT32_MAX;
 
 	ID3D11ComputeShader* hdrOutputCS = nullptr;
 	/** @brief Returns the HDR output compute shader, compiling it on first use. */
@@ -243,9 +259,6 @@ public:
 	std::vector<std::pair<RE::RENDER_TARGETS::RENDER_TARGET, SavedRenderTarget>> savedLDRTargets;
 
 private:
-	/** @brief Restores hdrTexture after the blurred scene has been composed for presentation. */
-	void RestoreCleanScene();
-
 	bool showHDRWarningPopup = false;
 	bool pendingHDREnable = false;
 	bool presentSuppressed = false;

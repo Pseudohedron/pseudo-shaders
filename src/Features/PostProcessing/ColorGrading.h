@@ -10,6 +10,8 @@ struct ColorGrading : public PostProcessFeature
 	virtual inline std::string GetDisplayName() const override { return T("feature.post_processing.color_grading.name", "Color Grading and Tone Mapping"); }
 	virtual inline std::string GetDesc() const override { return T("feature.post_processing.color_grading.description", "Color grading operations and multiple tone mapping options."); }
 	virtual inline bool DisableInMainLoadingMenu() const override { return true; }
+	/** @brief Returns the configured display gamut, including while grading is disabled. */
+	Gamut GetDisplayGamut() const;
 
 	template <size_t N, typename T>
 	constexpr auto make_array(T value) -> std::array<T, N>
@@ -105,6 +107,7 @@ struct ColorGrading : public PostProcessFeature
 		float4 asccdl[3];
 		float4 liftgammagain[3];  // lift，gamma，gain
 		float4 inOutGamma;        // .z = input gamma, .w = output gamma
+		float4 inputLuminance;
 		float4 oklchSaturation;
 		float4 oklchColorMixer[7];
 		float4 contrast;
@@ -116,14 +119,14 @@ struct ColorGrading : public PostProcessFeature
 		float4 shadowsHighlightsRange;  // shadowBegin, shadowEnd, highlightBegin, highlightEnd
 
 		float4 tonemapParams[2];
-		float4 inputToWorking[3];    // sRGB → working color space
+		float4 inputToWorking[3];    // scene RGB → working color space
 		float4 workingToTonemap[3];  // working → tonemapper native space
 		float4 tonemapToOutput[3];   // tonemapper native → output space
 
-		float4 workingToXYZ[3];  // working → CIE XYZ (for white balance)
-		float4 xyzToWorking[3];  // CIE XYZ → working (for white balance)
+		float4 workingToXYZ[3];  // working → XYZ D65
+		float4 xyzToWorking[3];  // XYZ D65 → working
 
-		float4 workingWhitePoint;  // .xy = native white chromaticity of working space
+		float4 workingWhitePoint;  // .xy = D65 reference white of the XYZ matrices
 
 		float4 shadowsOffset;  // SMH color offsets
 		float4 midtonesOffset;
@@ -155,13 +158,16 @@ struct ColorGrading : public PostProcessFeature
 	bool saveImagesFlag = false;
 	winrt::com_ptr<ID3D11VertexShader> colorgradingVS = nullptr;
 	winrt::com_ptr<ID3D11PixelShader> colorgradingPS = nullptr;
+	winrt::com_ptr<ID3D11PixelShader> colorgradingMirrorPS = nullptr;
 	winrt::com_ptr<ID3D11ComputeShader> lutgenCS = nullptr;
+	/** Returns whether the grading shaders are ready for the active display mode. */
+	bool IsReadyForTonemapping() const;
 
 	winrt::com_ptr<ID3D11SamplerState> linearSampler = nullptr;
 
 	virtual void SetupResources() override;
 	virtual void ClearShaderCache() override;
-	/** @brief Drop in-memory PS/CS and recompile for the current tonemapper; keeps disk cache. */
+	/** @brief Drop in-memory grading shaders and recompile for the current tonemapper; keeps disk cache. */
 	void ReloadActiveShaders();
 	void ReleaseActiveShaders();
 	void CompileShaders();
@@ -174,13 +180,20 @@ struct ColorGrading : public PostProcessFeature
 	virtual void DrawSettings() override;
 
 	virtual void Draw(TextureInfo&) override;
+	/** @brief Grades to compatible engine targets and reports whether the alternate target was written. */
+	bool DrawToTarget(TextureInfo& color, const TextureInfo& target, ID3D11RenderTargetView* targetView,
+		ID3D11Texture2D* alternate = nullptr, ID3D11RenderTargetView* alternateView = nullptr);
+	void ResolveTonemapperFromSettings();
 	/// @brief Refreshes the active shaders if needed and checks whether grading can run.
 	bool PrepareDraw();
 	/// @brief Updates grading constants and regenerates the LUT when its inputs change.
-	void UpdateConstantsAndLUT();
-	/// @brief Runs requested diagnostic captures after the graded output is ready.
-	void FinishDraw(const Texture2D& colorOutput);
-	void UpdateColorSpaceTransforms(bool hdrEnabled = false);
+	void UpdateConstantsAndLUT(Gamut inputGamut);
+	/// @brief Draws one grading fullscreen pass with the current constants and LUT.
+	void DrawGradingPass(ID3D11RenderTargetView* drawTarget, ID3D11RenderTargetView* mirror,
+		ID3D11ShaderResourceView* source, float width, float height);
+	/// @brief Runs requested diagnostic captures; pass null when the output is not a capturable scratch texture.
+	void FinishDraw(const Texture2D* colorOutput);
+	void UpdateColorSpaceTransforms(bool hdrEnabled, Gamut inputGamut);
 
 	/**
 	 * @brief True when HDR Display is on, tonemapping is enabled, the active tonemapper is

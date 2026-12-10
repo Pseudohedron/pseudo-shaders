@@ -29,4 +29,3 @@ inline constexpr unsigned short ICON_GI_GLYPH_RANGES[] = {
 	0xeed3, 0xeed3,
 	0
 };
-

@@ -1,11 +1,14 @@
 #include "Common/FrameBuffer.hlsli"
 #include "Common/Random.hlsli"
 #include "Common/SharedData.hlsli"
+#include "Common/VR.hlsli"
 
 #define LinearSampler defaultSampler
 SamplerState defaultSampler : register(s0);
 
 #include "Common/ShadowSampling.hlsli"
+
+#include "Effects11/VolumetricRaysCommon.hlsli"
 
 struct VS_OUTPUT_POST
 {
@@ -26,7 +29,7 @@ static const float MaxRayLength = 154117.64;
 static const float RcpShadowCoverageRadiusSq = 1.0 / (262000.0 * 262000.0);
 
 /** @brief Lit fraction of the view ray up to the pixel, scaled by how much of MaxRayLength it covers. */
-float GetVolumetricRaysScattering(float3 positionMS, float noise, float3 cameraOffset)
+float GetVolumetricRaysScattering(float3 positionMS, float noise, uint eyeIndex)
 {
 	float pixelDistance = length(positionMS);
 	float3 rayDirection = positionMS / max(pixelDistance, 1e-4);
@@ -42,15 +45,7 @@ float GetVolumetricRaysScattering(float3 positionMS, float noise, float3 cameraO
 	{
 		float3 samplePos = rayDirection * ((float(i) + noise) * rcpSampleCount * rayLength);
 
-		float shadow = 1.0;
-
-#if defined(TERRAIN_SHADOWS)
-		shadow = TerrainShadows::GetTerrainShadow(samplePos + cameraOffset, LinearSampler);
-#endif
-
-#if defined(CLOUD_SHADOWS)
-		shadow *= CloudShadows::GetCloudShadowMult(samplePos, LinearSampler);
-#endif
+		float shadow = ShadowSampling::GetWorldShadow(samplePos, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, eyeIndex);
 
 		float alongSun = dot(samplePos, sunDirection);
 		float offsetSq = max(dot(samplePos, samplePos) - alongSun * alongSun, 0.0);
@@ -62,18 +57,17 @@ float GetVolumetricRaysScattering(float3 positionMS, float noise, float3 cameraO
 
 PS_OUTPUT main(VS_OUTPUT_POST input)
 {
-	float2 uv = input.txcoord0;
+	Stereo::EyeUV eye = Stereo::UnpackEyeUV(input.txcoord0);
+	float2 uv = eye.uv;
 
-	float depth = SharedData::GetDepth(uv);
+	float depth = SharedData::GetDepth(uv, eye.index);
 	float4 positionCS = float4(2 * float2(uv.x, -uv.y + 1) - 1, depth, 1);
-	float4 positionMS = mul(FrameBuffer::CameraViewProjInverse, positionCS);
+	float4 positionMS = mul(FrameBuffer::CameraViewProjInverse[eye.index], positionCS);
 	positionMS.xyz /= positionMS.w;
 
-	float noise = Random::InterleavedGradientNoise(input.pos.xy, SharedData::FrameCount);
-	float3 cameraOffset = FrameBuffer::CameraPosAdjust.xyz;
-
+	float noise = Random::InterleavedGradientNoise(Stereo::EyeStableNoiseCoord(input.pos.xy, ScreenSize), SharedData::FrameCount);
 	PS_OUTPUT output;
-	output.Scattering = GetVolumetricRaysScattering(positionMS.xyz, noise, cameraOffset);
+	output.Scattering = GetVolumetricRaysScattering(positionMS.xyz, noise, eye.index);
 	output.Depth = SharedData::GetScreenDepth(depth);
 	return output;
 }

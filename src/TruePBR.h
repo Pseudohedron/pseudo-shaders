@@ -47,6 +47,7 @@ public:
 	virtual std::string_view GetCategory() const override { return FeatureCategories::kMaterials; }
 	/** @brief Indicates this is a core feature bundled with the main mod. */
 	virtual bool IsCore() const override { return true; }
+	virtual bool SupportsVR() override { return true; }
 	/** @brief Indicates this feature appears in the in-game settings menu. */
 	virtual bool IsInMenu() const override { return true; }
 	/** @brief Suppresses the fail-to-load message for this always-available feature. */
@@ -245,7 +246,7 @@ public:
 	{
 		std::array<float, 3> baseColorScale = { 1.f, 1.f, 1.f };
 		float roughness = 1.f;
-		float specularLevel = 1.f;
+		float specularLevel = 0.04f;
 
 		GlintParameters glintParameters;
 	};

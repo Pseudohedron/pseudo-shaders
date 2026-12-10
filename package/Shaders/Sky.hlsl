@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT AND (LicenseRef-GPL-3.0-with-Modding-Exception WITH GPL-3.0-linking-source-exception)
 // Original code Copyright (c) 2022 Ilya Perapechka (MIT), modifications GPL-3.0 with Modding Exception (see EXCEPTIONS.md)
 
+#include "Common/Color.hlsli"
 #include "Common/ColorManagement.hlsli"
 #include "Common/FastMath.hlsli"
 #include "Common/FlareOcclusion.hlsli"
@@ -8,7 +9,9 @@
 #include "Common/Math.hlsli"
 #include "Common/Permutation.hlsli"
 #include "Common/Random.hlsli"
+#include "Common/ReverseZ.hlsli"
 #include "Common/SharedData.hlsli"
+#include "Common/VR.hlsli"
 
 #if defined(PROCEDURAL_AURORA)
 #	include "ProceduralAurora/ProceduralAurora.hlsli"
@@ -53,6 +56,9 @@ struct VS_INPUT
 #	endif
 
 	float4 Color: COLOR0;
+#	if defined(VR)
+	uint InstanceID: SV_INSTANCEID;
+#	endif  // VR
 };
 #endif
 
@@ -88,46 +94,74 @@ struct VS_OUTPUT
 	float4 WorldPosition: POSITION1;
 	float4 PreviousWorldPosition: POSITION2;
 	float3 FogPosition: TEXCOORD4;
+#if defined(DITHER) && defined(TEX)
+	nointerpolation float SunGlareVisibility: TEXCOORD7;
+#endif
+#if defined(VR)
+	float ClipDistance: SV_ClipDistance0;  // o11
+	float CullDistance: SV_CullDistance0;  // p11
+	uint EyeIndex: EYEIDX0;
+#endif  // VR
 };
+
+// Matches the engine's rasterizer depth bias for these passes, which a float reverse-Z buffer cannot apply.
+static const float MoonMaskBiasUnits = 3.0;
+static const float MoonBiasUnits = 9.0;
 
 #ifdef VSHADER
 cbuffer PerGeometry : register(b2)
 {
-	row_major float4x4 WorldViewProj : packoffset(c0);
-	row_major float4x4 World : packoffset(c4);
-	row_major float4x4 PreviousWorld : packoffset(c8);
-	float3 EyePosition : packoffset(c12);
+#	if !defined(VR)
+	row_major float4x4 WorldViewProj[1] : packoffset(c0);
+	row_major float4x4 World[1] : packoffset(c4);
+	row_major float4x4 PreviousWorld[1] : packoffset(c8);
+	float3 EyePosition[1] : packoffset(c12);
 	float VParams : packoffset(c12.w);
 	float4 BlendColor[3] : packoffset(c13);
 	float2 TexCoordOff : packoffset(c16);
+#	else
+	row_major float4x4 WorldViewProj[2] : packoffset(c0);
+	row_major float4x4 World[2] : packoffset(c8);
+	row_major float4x4 PreviousWorld[2] : packoffset(c16);
+	float3 EyePosition[2] : packoffset(c24);
+	float VParams : packoffset(c25.w);
+	float4 BlendColor[3] : packoffset(c26);
+	float2 TexCoordOff : packoffset(c29);
+#	endif  // !VR
 };
 
 #	if defined(DITHER) && defined(TEX)
-/** @brief Fraction of the sun's neighbourhood showing sky, since the vanilla sun query quad sees gaps between distant ridges. */
-float GetSunGlareVisibility()
+float GetSunGlareVisibility(uint eyeIndex)
 {
-	// Scene depth belongs to the main view, not the reflection camera
-	if (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection)
+	if (SharedData::InInterior || SharedData::HideSky || SharedData::InMapMenu ||
+		(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection))
 		return 1.0;
 
-	float4 sunPositionCS = mul(FrameBuffer::CameraViewProj, float4(SharedData::SunDirection.xyz, 0.0));
-	if (sunPositionCS.w <= 0.0)
+	float4 sunPosition = mul(FrameBuffer::CameraViewProj[eyeIndex], float4(SharedData::SunDirection.xyz, 0.0));
+	if (sunPosition.w <= 0.0)
 		return 1.0;
-
-	float2 sunUV = sunPositionCS.xy / sunPositionCS.w * float2(0.5, -0.5) + 0.5;
-	uint visibleSamples = 0;
-	[unroll] for (uint i = 0; i < FlareOcclusion::SampleCount; i++)
+	float2 sunUV = sunPosition.xy / sunPosition.w * float2(0.5, -0.5) + 0.5;
+	float visibility = 0.0;
+	[unroll] for (uint i = 0; i < FlareOcclusion::SampleCount; ++i)
 	{
 		float2 sampleUV = sunUV + FlareOcclusion::GetSampleOffset(i);
-		visibleSamples += FrameBuffer::IsOutsideFrame(sampleUV) || SharedData::GetDepth(sampleUV) >= 1.0;
+		if (any(sampleUV <= 0.0) || any(sampleUV >= 1.0))
+			visibility += 1.0;
+		else
+			visibility += !FrameBuffer::IsNearerDepth(SharedData::GetDepth(sampleUV, eyeIndex), FrameBuffer::FarPlaneDepth());
 	}
-	return FlareOcclusion::GetVisibility(visibleSamples);
+	return FlareOcclusion::GetVisibility(visibility);
 }
 #	endif
 
 VS_OUTPUT main(VS_INPUT input)
 {
 	VS_OUTPUT vsout;
+	uint eyeIndex = Stereo::GetEyeIndexVS(
+#	if defined(VR)
+		input.InstanceID
+#	endif
+	);
 
 	float4 inputPosition = float4(input.Position.xyz, 1.0);
 	float4 previousInputPosition = inputPosition;
@@ -153,8 +187,8 @@ VS_OUTPUT main(VS_INPUT input)
 		float outerCos = SharedData::proceduralSunSettings.haloEnabled && SharedData::proceduralSunSettings.haloIntensity > 0.0f ?
 		                     SharedData::proceduralSunSettings.sunHaloCos :
 		                     SharedData::proceduralSunSettings.sunDiskCos;
-		inputPosition.xyz = StandaloneSun::ResizeBillboardVertex(input.Position.xyz, World, SharedData::proceduralSunSettings.sunQuadModelRadius, outerCos);
-		previousInputPosition.xyz = StandaloneSun::ResizeBillboardVertex(input.Position.xyz, PreviousWorld, SharedData::proceduralSunSettings.sunQuadModelRadius, outerCos);
+		inputPosition.xyz = StandaloneSun::ResizeBillboardVertex(input.Position.xyz, World[eyeIndex], SharedData::proceduralSunSettings.sunQuadModelRadius, outerCos);
+		previousInputPosition.xyz = StandaloneSun::ResizeBillboardVertex(input.Position.xyz, PreviousWorld[eyeIndex], SharedData::proceduralSunSettings.sunQuadModelRadius, outerCos);
 	}
 #	endif
 
@@ -185,12 +219,12 @@ VS_OUTPUT main(VS_INPUT input)
 
 #	elif defined(HORIZFADE)
 
-	float worldHeight = mul(World, inputPosition).z;
-	float eyeHeightDelta = -EyePosition.z + worldHeight;
+	float worldHeight = mul(World[eyeIndex], inputPosition).z;
+	float eyeHeightDelta = -EyePosition[eyeIndex].z + worldHeight;
 
 	vsout.TexCoord0.xy = input.TexCoord;
 	vsout.TexCoord2.x = saturate((1.0 / 17.0) * eyeHeightDelta);
-	vsout.Color.xyz = ColorManagement::SRGBToWorking(BlendColor[0].xyz) * VParams;
+	vsout.Color.xyz = BlendColor[0].xyz * VParams;
 	vsout.Color.w = BlendColor[0].w;
 
 #	else  // MOONMASK HORIZFADE
@@ -220,27 +254,45 @@ VS_OUTPUT main(VS_INPUT input)
 	float3 skyColor = BlendColor[0].xyz * input.Color.xxx + BlendColor[1].xyz * input.Color.yyy +
 	                  BlendColor[2].xyz * input.Color.zzz;
 
-	vsout.Color.xyz = VParams * ColorManagement::SRGBToWorking(skyColor);
+	vsout.Color.xyz = VParams * skyColor;
 	vsout.Color.w = BlendColor[0].w * input.Color.w;
 	vsout.SkyBlendColor0 = float4(BlendColor[0].xyz * VParams, 0);
 	vsout.SkyBlendColor2 = float4(BlendColor[2].xyz * VParams, 0);
-#		if defined(DITHER) && defined(TEX)
-	vsout.Color.w *= GetSunGlareVisibility();
+#	endif      // OCCLUSION MOONMASK HORIZFADE
+
+#	ifdef REVERSE_Z
+	float4 skyPosition = mul(WorldViewProj[eyeIndex], inputPosition);
+#		if defined(MOONMASK)
+	float skyBiasUnits = MoonMaskBiasUnits;
+#		elif defined(TEX)
+	float skyBiasUnits = (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsMoon) ? MoonBiasUnits : 0.0;
+#		else
+	float skyBiasUnits = 0.0;
 #		endif
-#	endif  // OCCLUSION MOONMASK HORIZFADE
+	vsout.Position = float4(skyPosition.xy, FrameBuffer::FarPlaneClipZNearer(skyPosition.w, skyBiasUnits), skyPosition.w);
+#	else
+	vsout.Position = mul(WorldViewProj[eyeIndex], inputPosition).xyww;
+#	endif
+	vsout.WorldPosition = mul(World[eyeIndex], inputPosition);
+	vsout.FogPosition = vsout.WorldPosition.xyz - EyePosition[eyeIndex].xyz;
+	vsout.PreviousWorldPosition = mul(PreviousWorld[eyeIndex], previousInputPosition);
 
-	vsout.Position = mul(WorldViewProj, inputPosition).xyww;
-	vsout.WorldPosition = mul(World, inputPosition);
-	vsout.FogPosition = vsout.WorldPosition.xyz - EyePosition.xyz;
-	vsout.PreviousWorldPosition = mul(PreviousWorld, previousInputPosition);
+#	if defined(DITHER) && defined(TEX)
+	vsout.SunGlareVisibility = GetSunGlareVisibility(eyeIndex);
+#	endif
 
+#	ifdef VR
+	vsout.EyeIndex = eyeIndex;
+	Stereo::VR_OUTPUT VRout = Stereo::GetVRVSOutput(vsout.Position, eyeIndex);
+	vsout.Position = VRout.VRPosition;
+	vsout.ClipDistance.x = VRout.ClipDistance;
+	vsout.CullDistance.x = VRout.CullDistance;
+#	endif  // VR
 #	if defined(PHYSICAL_SKY) && defined(TEX) && defined(CLOUDS)
-	// Hidden in the PS anyway; reflections still feed Cloud Shadows.
 	if (AreVanillaCloudsHidden() &&
 		(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InWorld) && !(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection))
 		vsout.Position = float4(2, 0, 0, 1);
 #	endif
-
 	return vsout;
 }
 #endif
@@ -250,14 +302,23 @@ typedef VS_OUTPUT PS_INPUT;
 struct PS_OUTPUT
 {
 	float4 Color: SV_Target0;
+#if defined(IBL) && !defined(DEFERRED)
+	float4 ReflectionRadiance: SV_Target7;
+#endif
 	float4 MotionVectors: SV_Target1;
 	float4 Normal: SV_Target2;
 #if defined(CLOUD_SHADOWS) && defined(CLOUDS) && !defined(DEFERRED)
 	float4 CloudShadows: SV_Target3;
 #endif
+#if defined(REVERSE_Z) && defined(CLOUDS)
+	float Depth: SV_Depth;
+#endif
 };
 
 #ifdef PSHADER
+static const float SunOcclusionDepthRatio = 0.99;
+static const float SkyDitherTileSize = 8.0;
+
 SamplerState SampBaseSampler : register(s0);
 SamplerState SampBlendSampler : register(s1);
 SamplerState SampNoiseGradSampler : register(s2);
@@ -271,10 +332,12 @@ cbuffer PerGeometry : register(b2)
 	float2 PParams : packoffset(c0);
 };
 
+#	if !defined(VR)
 cbuffer AlphaTestRefCB : register(b11)
 {
 	float AlphaTestRefRS : packoffset(c0);
 }
+#	endif
 
 #	include "Common/MotionBlur.hlsli"
 #	include "Common/SharedData.hlsli"
@@ -288,12 +351,9 @@ cbuffer AlphaTestRefCB : register(b11)
 #		define EFFECTS11_CELESTIAL_EXTINCTION
 #	endif
 
-#	if defined(EFFECTS11) && defined(DITHER) && !defined(TEX)
-#		define EFFECTS11_SKY_GRADIENT
-#	endif
-
-#	if defined(EFFECTS11) && (defined(CLOUDS) || defined(EFFECTS11_CELESTIAL_EXTINCTION) || defined(EFFECTS11_SKY_GRADIENT))
-#		include "Effects11/SkyScattering.hlsli"
+#	if defined(CLOUD_RELIGHT) && defined(CLOUD_SHADOWS) && defined(TEX) && defined(CLOUDS)
+#		define CR_CLOUDS
+#		include "CloudRelight/CloudRelight.hlsli"
 #	endif
 
 #	ifdef HDR_OUTPUT
@@ -329,21 +389,41 @@ Texture2D<float> TexDepthSampler : register(t17);
 #	if defined(PHYSICAL_SKY)
 float GetPhysSkyCloudShadow(float3 viewDir, uint2 pxCoord)
 {
+	float shadow = 0.0;
 	if ((Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection) != 0) {
 #		if defined(CLOUD_SHADOWS)
 		float cloudCubeSample = CloudShadows::CloudShadowsTexture.SampleLevel(SampBaseSampler, viewDir, 0).x;
-		return saturate(cloudCubeSample * SharedData::cloudShadowsSettings.Opacity);
-#		else
-		return 0.0;
+		shadow = saturate(cloudCubeSample * SharedData::cloudShadowsSettings.Opacity);
 #		endif
+	} else {
+		shadow = PhysSky::GetApShadow(pxCoord);
 	}
-
-	return PhysSky::GetApShadow(pxCoord);
+	return shadow;
 }
 #	endif
 
-#	if defined(EFFECTS11) && defined(HORIZFADE)
-/** Stars: StarsCurve and StarsIntensity, plus optional per-star twinkle on isolated bright texels. */
+#	if defined(EFFECTS11) && (defined(HORIZFADE) || (defined(TEX) && !defined(DITHER) && !defined(CLOUDS)))
+#		define EFFECTS11_CELESTIAL_EXTINCTION
+#	endif
+
+#	if defined(EFFECTS11) && defined(DITHER) && !defined(TEX)
+#		define EFFECTS11_SKY_GRADIENT
+#	endif
+
+#	if defined(EFFECTS11) && (defined(CLOUDS) || defined(EFFECTS11_CELESTIAL_EXTINCTION) || defined(EFFECTS11_SKY_GRADIENT))
+#		include "Effects11/SkyScattering.hlsli"
+#	endif
+
+float3 ComposeSkyColor(float3 skyColor, float3 textureColor, float3 skyOffset, bool composeAuthoredSky)
+{
+	if (composeAuthoredSky)
+		skyColor = Color::Sky(skyColor * textureColor + skyOffset);
+	else
+		skyColor = Color::Sky(skyColor) * textureColor + Color::Sky(skyOffset);
+	return skyColor;
+}
+
+#	if defined(EFFECTS11) && (defined(HORIZFADE) || defined(MOONMASK))
 float3 ShadeStars(float4 starTexel, float2 uv)
 {
 	float3 color = starTexel.xyz;
@@ -404,12 +484,17 @@ void EvaluateProceduralSun(float3 viewDirection, float3 sunTint, float haloInten
 PS_OUTPUT main(PS_INPUT input)
 {
 	PS_OUTPUT psout;
+	const bool gammaRenderTarget = (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::GammaRenderTarget) != 0;
+	float3 skyScale = PParams.yyy;
 #	if defined(EFFECTS11)
-	float3 skyScale = ColorManagement::SRGBToWorking(PParams.yyy * SharedData::enbSettings.SkyScaleMultiplier);
-#	else
-	float3 skyScale = ColorManagement::SRGBToWorking(PParams.yyy);
+	skyScale *= SharedData::enbSettings.SkyScaleMultiplier;
 #	endif
-	float alphaTransmittance = 1.0;
+	bool composeAuthoredSky = ENABLE_LL;
+#	if !defined(VR)
+	uint eyeIndex = 0;
+#	else
+	uint eyeIndex = input.EyeIndex;
+#	endif  // !VR
 #	if defined(PROCEDURAL_AURORA) && defined(DITHER) && !defined(TEX)
 	float3 auroraColor = 0.0;  // kept for the physical sky dome, which replaces the vanilla gradient
 #	endif
@@ -426,30 +511,30 @@ PS_OUTPUT main(PS_INPUT input)
 #	ifndef OCCLUSION
 #		ifndef TEXLERP
 	float4 baseColor = TexBaseSampler.Sample(SampBaseSampler, input.TexCoord0.xy);
-#			if defined(EFFECTS11) && defined(HORIZFADE)
+#			if defined(EFFECTS11) && (defined(HORIZFADE) || defined(MOONMASK))
 	[branch] if (SharedData::enbSettings.Enable)
 		baseColor.xyz = ShadeStars(baseColor, input.TexCoord0.xy);
-#			elif defined(EFFECTS11) && defined(TEX) && !defined(DITHER) && !defined(CLOUDS) && !defined(MOONMASK)
+#			elif defined(EFFECTS11) && defined(TEX) && !defined(DITHER) && !defined(CLOUDS)
 	[branch] if (SharedData::enbSettings.Enable && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsMoon))
 	{
 		float2 edge = abs(input.TexCoord0.xy * 2.0 - 1.0);
 		baseColor.xyz = pow(max(baseColor.xyz, 0.0), SharedData::enbSettings.MoonCurve);
-		// Drop the billboard's border texels so the moon texture cannot bleed at its edges
 		if (max(edge.x, edge.y) > 0.985)
 			baseColor = 0.0;
 	}
 #			endif
-#			ifndef MOONMASK
-	baseColor.xyz = ColorManagement::TextureToWorking(baseColor.xyz);
-#			endif
+	if (!composeAuthoredSky)
+		baseColor.xyz = Color::Sky(baseColor.xyz);
 #			ifdef TEXFADE
 	baseColor.w *= PParams.x;
 #			endif
 #		else
 	float4 blendColor = TexBlendSampler.Sample(SampBlendSampler, input.TexCoord1.xy);
 	float4 baseColor = TexBaseSampler.Sample(SampBaseSampler, input.TexCoord0.xy);
-	blendColor.xyz = ColorManagement::TextureToWorking(blendColor.xyz);
-	baseColor.xyz = ColorManagement::TextureToWorking(baseColor.xyz);
+	if (!composeAuthoredSky) {
+		blendColor.xyz = Color::Sky(blendColor.xyz);
+		baseColor.xyz = Color::Sky(baseColor.xyz);
+	}
 	baseColor = PParams.xxxx * (-baseColor + blendColor) + baseColor;
 #		endif
 #		if defined(PHYSICAL_SKY)
@@ -459,7 +544,29 @@ PS_OUTPUT main(PS_INPUT input)
 	bool enableProceduralSun = false;
 #		endif
 
-	float2 hdrSunTexCoord = input.TexCoord0.xy;
+#		if defined(CLOUDS) && defined(EFFECTS11)
+	float3 unrelitCloudTexture = baseColor.xyz;
+#		endif
+
+#		if defined(CR_CLOUDS)
+	bool relightClouds = SharedData::cloudRelightSettings.enabled;
+#			if defined(PS_CLOUDS)
+	relightClouds = relightClouds && !SharedData::physSkyData.enabled;
+#			endif
+	if (relightClouds) {
+		if (composeAuthoredSky)
+			baseColor.xyz = Color::DecodeAuthoredColor(baseColor.xyz);
+		float3 viewDir = normalize(input.WorldPosition.xyz);
+		baseColor.rgb = CloudRelight::RelightCloud(baseColor, viewDir, SampBaseSampler);
+		if (composeAuthoredSky)
+			baseColor.rgb = Color::EncodeAuthoredColor(baseColor.rgb);
+	}
+#		endif
+
+	float2 hdrSunTexCoord = 0.5;
+#		if defined(TEX) || defined(DITHER) || defined(HORIZFADE)
+	hdrSunTexCoord = input.TexCoord0.xy;
+#		endif
 	float sunCloudTransmission = 1.0;
 	bool standaloneSunActive = false;
 #		if defined(PROCEDURAL_SUN) && defined(TEX) && !defined(DITHER)
@@ -480,7 +587,8 @@ PS_OUTPUT main(PS_INPUT input)
 			proceduralSunColor,
 			sunCoverage);
 
-		baseColor.xyz = ColorManagement::TextureToWorking(proceduralSunColor, true);
+		baseColor.xyz = ENABLE_LL ? Color::GamutTransform(proceduralSunColor) : proceduralSunColor;
+		composeAuthoredSky = false;
 		baseColor.w = sunCoverage;
 #			if defined(CLOUD_SHADOWS)
 		if (sunCoverage > 0.0f && SharedData::proceduralSunSettings.cloudOcclusionStrength > 0.0f) {
@@ -488,9 +596,8 @@ PS_OUTPUT main(PS_INPUT input)
 			sunCloudTransmission = StandaloneSun::GetCloudTransmission(cloudOpacity, SharedData::proceduralSunSettings.cloudOcclusionStrength);
 		}
 #			endif
-		// The resized billboard's UVs span the outer cone, not the disc, so the HDR gain weighs only brightness and coverage
 		hdrSunTexCoord = 0.5;
-		skyScale = 0.0;
+		skyScale = 0.0f;
 	}
 #		endif
 
@@ -513,6 +620,7 @@ PS_OUTPUT main(PS_INPUT input)
 		float sunTextureAlpha = saturate(TexBaseSampler.SampleLevel(SampBaseSampler, 0.5, 0).w);
 
 		baseColor.xyz = proceduralSunColor;
+		composeAuthoredSky = false;
 		baseColor.w = sunCoverage * sunTextureAlpha;
 
 		skyScale = 0.0;
@@ -520,60 +628,71 @@ PS_OUTPUT main(PS_INPUT input)
 #		endif
 
 #		if defined(HDR_OUTPUT)
+	if (HDRSun::IsHdrSunActive()
 #			if defined(EFFECTS11_PROCEDURAL_SUN)
-	// The procedural disc already carries physical radiance
-	[branch] if (!proceduralSunActive)
-	{
+	    && !proceduralSunActive
 #			endif
+	) {
+		if (composeAuthoredSky)
+			baseColor.xyz = Color::Sky(baseColor.xyz);
+		composeAuthoredSky = false;
 		float hdrSunGain = HDRSun::GetHdrSunGain(hdrSunTexCoord, baseColor);
 		baseColor.xyz *= hdrSunGain;
-		// Physical Sky's vanilla-sun treatment; without it the sun takes the plain HDR gain only
-		const bool physicalSkyHdrSun = HDRSun::IsHdrSunActive() && SharedData::physSkyData.enabled && !enableProceduralSun;
-		if (physicalSkyHdrSun) {
-			// Dither bright output to reduce banding in high-boost sun path.
-			// Same baseColor/skyScale treatment for DITHER and non-DITHER; DITHER adds noiseGrad later.
-			baseColor.xyz += (Random::InterleavedGradientNoise(input.Position.xy) - 0.5f) *
-			                 (saturate(hdrSunGain - 1.0f) / 255.0f);
-			skyScale = 0.0f;
-		}
+		// Dither bright output to reduce banding in high-boost sun path.
+		// Same baseColor/skyScale treatment for DITHER and non-DITHER; DITHER adds noiseGrad later.
+		baseColor.xyz += (Random::InterleavedGradientNoise(Stereo::EyeStableNoiseCoord(input.Position.xy, SharedData::BufferDim.xy)) - 0.5f) *
+		                 (saturate(hdrSunGain - 1.0f) / 255.0f);
+		skyScale = 0.0f;
+	}
 
 #			if defined(CLOUD_SHADOWS)
-		if (physicalSkyHdrSun && !standaloneSunActive) {
-			float cloudMult = CloudShadows::GetCloudShadowMult(input.WorldPosition.xyz, SampBaseSampler);
-			baseColor.xyz *= cloudMult;
-#				if defined(ENABLE_LL)
-			alphaTransmittance = cloudMult;
-#				else
-			baseColor.w *= cloudMult;
+	if (HDRSun::IsHdrSunActive() && SharedData::physSkyData.enabled && !enableProceduralSun && !standaloneSunActive
+#				if defined(EFFECTS11_PROCEDURAL_SUN)
+	    && !proceduralSunActive
 #				endif
-		}
-#			endif
-#			if defined(EFFECTS11_PROCEDURAL_SUN)
+	) {
+		float cloudMult = CloudShadows::GetCloudShadowMult(input.WorldPosition.xyz, SampBaseSampler);
+		baseColor.xyz *= cloudMult;
+		baseColor.w *= cloudMult;
 	}
 #			endif
 #		endif
 
 #		if defined(PS_CLOUDS) && defined(CLOUD_SHADOWS)
-	if (SharedData::physSkyData.enabled && SharedData::physSkyData.enableVanillaClouds)
+	if (SharedData::physSkyData.enabled && SharedData::physSkyData.enableVanillaClouds) {
+		if (composeAuthoredSky)
+			baseColor.xyz = Color::DecodeAuthoredColor(baseColor.xyz);
 		baseColor.rgb = PhysSky::RelightCloud(baseColor, viewDir, float3(0, 0, 0) + viewDir * psCloudDist, PhysSky::SampTr, SampBaseSampler);
-	else if (AreVanillaCloudsHidden())
+		if (composeAuthoredSky)
+			baseColor.rgb = Color::EncodeAuthoredColor(baseColor.rgb);
+	} else if (AreVanillaCloudsHidden())
 		baseColor.a = 0;  // Hide vanilla clouds when disabled
 #		elif defined(PS_CLOUDS)
 	if (AreVanillaCloudsHidden())
 		baseColor.a = 0;  // Hide vanilla clouds when disabled (no cloud shadows)
 #		endif
-	// After the HDR gain, whose coverage weighting would otherwise count the cloud a second time
+
 	baseColor.w *= sunCloudTransmission;
 
+#		if defined(CLOUDS)
+	float skyBrightnessMultiplier = SharedData::csUtilitySettings.cloudBrightness;
+#		else
+	float skyBrightnessMultiplier = SharedData::csUtilitySettings.skyBrightness;
+#		endif
+
 #		if defined(DITHER)
-	float2 noiseGradUv = float2(0.125, 0.125) * (input.Position.xy + Random::TemporalTileOffset(SharedData::FrameCount, 8.0));
-	float noiseGrad = TexNoiseGradSampler.Sample(SampNoiseGradSampler, noiseGradUv).x * 0.03125 - 0.0078125;
-	noiseGrad *= 10.0;
+	float2 noiseGradUv = (input.Position.xy + Random::TemporalTileOffset(SharedData::FrameCount, SkyDitherTileSize)) / SkyDitherTileSize;
+	// The 8x8 engine dither texture stores 0..63, so center it without shifting the weather color.
+	const float noiseGradCenter = 31.5 / 255.0;
+	float noiseGrad = (TexNoiseGradSampler.Sample(SampNoiseGradSampler, noiseGradUv).x - noiseGradCenter) * 0.03125;
 
 #			ifdef TEX
-	psout.Color.xyz = input.Color.xyz * baseColor.xyz + skyScale;
-	psout.Color.xyz *= 1.0 + noiseGrad;
-	psout.Color.w = baseColor.w * input.Color.w;
+	float3 skyVertColor = ENABLE_LL ? (input.Color.xyz + noiseGrad) : input.Color.xyz;
+	float3 sunGlareColor = ComposeSkyColor(skyVertColor, baseColor.xyz, skyScale, composeAuthoredSky);
+	sunGlareColor = Color::AdjustUtilityColor(sunGlareColor, SharedData::csUtilitySettings.sunGlareColor);
+	// Dither/noise term is the legacy sky path contribution for gradient smoothing.
+	psout.Color.xyz = ((sunGlareColor * skyBrightnessMultiplier) + (ENABLE_LL ? 0.0 : noiseGrad)) * SharedData::csUtilitySettings.sunGlareIntensity;
+	psout.Color.w = baseColor.w * input.Color.w * input.SunGlareVisibility;
 #			else
 	float3 skyGradientColor = input.Color.xyz;
 
@@ -586,15 +705,16 @@ PS_OUTPUT main(PS_INPUT input)
 	[branch] if (SharedData::enbSettings.EnableCloudsScattering)
 		skyGradientColor = SkyScattering::ApplySkyScattering(skyGradientColor, input.SkyBlendColor2.xyz, viewDirection) + SkyScattering::GetMoonGlow(viewDirection);
 #				endif
-	psout.Color.xyz = skyGradientColor + skyScale;
+	psout.Color.xyz = ComposeSkyColor(skyGradientColor + noiseGrad, 1.0, skyScale, ENABLE_LL);
+	psout.Color.xyz *= skyBrightnessMultiplier;
 
 #				if defined(PROCEDURAL_AURORA)
-	// Drawn on the sky dome so stars, moons and clouds still draw over it. The gradient is taken outside the branch.
+	// Drawn on the sky dome so stars, moons and clouds still draw over it.
 	const float3 auroraDirection = normalize(input.WorldPosition.xyz);
 	const float auroraPixelAngle = length(fwidth(auroraDirection));
 	[branch] if (SharedData::proceduralAuroraSettings.Enabled && SharedData::proceduralAuroraSettings.Atmosphere.x > 0.0 && auroraDirection.z > -0.03)
 	{
-		auroraColor = ColorManagement::SRGBToWorking(ProceduralAurora::Render(auroraDirection, auroraPixelAngle));
+		auroraColor = Color::AuthoredColor(ProceduralAurora::Render(auroraDirection, auroraPixelAngle));
 #					if defined(EFFECTS11)
 		[branch] if (SharedData::enbSettings.Enable)
 			auroraColor = pow(max(auroraColor, 0.0), SharedData::enbSettings.AuroraCurve) * SharedData::enbSettings.AuroraIntensity;
@@ -602,26 +722,13 @@ PS_OUTPUT main(PS_INPUT input)
 		psout.Color.xyz += auroraColor;
 	}
 #				endif
-
-#				if defined(EFFECTS11)
-	// FixBlackCrush: multiplicative dither vanishes near black and bands dark skies, so fade to additive dither there
-	[branch] if (SharedData::enbSettings.Enable && SharedData::enbSettings.FixBlackCrush)
-	{
-		float3 additiveDither = max(psout.Color.xyz + noiseGrad * 0.1, 0.0);
-		psout.Color.xyz = lerp(additiveDither, psout.Color.xyz * (1.0 + noiseGrad), saturate(dot(psout.Color.xyz, 8.0)));
-	}
-	else
-	{
-		psout.Color.xyz *= 1.0 + noiseGrad;
-	}
-#				else
-	psout.Color.xyz *= 1.0 + noiseGrad;
-#				endif
 	psout.Color.w = input.Color.w;
 #			endif  // TEX
 
 #		elif defined(MOONMASK)
 	psout.Color.xyzw = baseColor;
+	if (composeAuthoredSky)
+		psout.Color.xyz = Color::Sky(psout.Color.xyz);
 
 	if (baseColor.w - AlphaTestRefRS.x < 0) {
 		discard;
@@ -629,19 +736,22 @@ PS_OUTPUT main(PS_INPUT input)
 
 #		elif defined(HORIZFADE)
 #			if defined(EFFECTS11)
-	// StarsIntensity owns star brightness, so the sky's additive scale must not lift the star layer
 	if (SharedData::enbSettings.Enable)
 		skyScale = 0.0;
 #			endif
-	psout.Color.xyz = float3(1.5, 1.5, 1.5) * (input.Color.xyz * baseColor.xyz + skyScale);
+	psout.Color.xyz = composeAuthoredSky ? Color::Sky(1.5 * (input.Color.xyz * baseColor.xyz + skyScale)) :
+	                                       1.5 * ComposeSkyColor(input.Color.xyz, baseColor.xyz, skyScale, false);
+	psout.Color.xyz *= skyBrightnessMultiplier;
 	psout.Color.w = input.TexCoord2.x * (baseColor.w * input.Color.w);
 #		else
 
 	float3 vertexColor = input.Color.xyz;
+	bool moonDiscOverride = false;
 #			if defined(PHYSICAL_SKY) && defined(TEX) && !defined(DITHER) && !defined(CLOUDS) && !defined(MOONMASK)
 	if (SharedData::physSkyData.enabled && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsMoon)) {
 		const float4 discRadiance = SharedData::physSkyData.moonDiscRadiance[(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsSecunda) ? 1 : 0];
 		// Glare mode scales the glare-tinted texture so its mean integrates to the light's illuminance; a negative mode keeps the vanilla disc
+		moonDiscOverride = discRadiance.w >= 0.0;
 		if (discRadiance.w == 0.0)
 			vertexColor = discRadiance.rgb;
 		else if (discRadiance.w > 0.0)
@@ -650,7 +760,11 @@ PS_OUTPUT main(PS_INPUT input)
 #			endif
 
 	psout.Color.w = input.Color.w * baseColor.w;
-	psout.Color.xyz = vertexColor * baseColor.xyz + skyScale;
+	psout.Color.xyz = ComposeSkyColor(input.Color.xyz, baseColor.xyz, skyScale, composeAuthoredSky);
+	// The disc radiance is already linear, so only the texture and offset are decoded
+	if (moonDiscOverride)
+		psout.Color.xyz = vertexColor * (composeAuthoredSky ? Color::Sky(baseColor.xyz) : baseColor.xyz) + Color::Sky(skyScale);
+	psout.Color.xyz *= skyBrightnessMultiplier;
 
 #			if defined(PROCEDURAL_SUN) && defined(TEX)
 	// The disc intensity and HDR gain can multiply past the render target's range
@@ -671,10 +785,10 @@ PS_OUTPUT main(PS_INPUT input)
 		{
 			float3 viewDirection = normalize(input.WorldPosition.xyz);
 			float cloudTextureAlpha = saturate(baseColor.w);
-			float cloudTextureBrightness = max(dot(baseColor.xyz, 1.0 / 3.0), 0.0);
+			float cloudTextureBrightness = max(dot(unrelitCloudTexture, 1.0 / 3.0), 0.0);
 			float cloudTextureGray = pow(cloudTextureBrightness, SharedData::enbSettings.CloudsCurve);
 
-			float3 cloudColor = pow(max(input.Color.xyz * baseColor.xyz, 0.0), SharedData::enbSettings.CloudsCurve);
+			float3 cloudColor = pow(max(ComposeSkyColor(input.Color.xyz, baseColor.xyz, 0.0, composeAuthoredSky), 0.0), SharedData::enbSettings.CloudsCurve);
 			cloudColor = lerp(cloudColor, dot(cloudColor, 1.0 / 3.0), SharedData::enbSettings.CloudsDesaturation) * SharedData::enbSettings.CloudsIntensity * SharedData::enbSettings.CloudsColorFilter;
 
 			bool cloudScattering = SharedData::enbSettings.EnableCloudsScattering && !(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::NoSkyScattering);
@@ -695,7 +809,7 @@ PS_OUTPUT main(PS_INPUT input)
 					// faint layers barely deepen, so layers stacked over a cloud that already hid the sun add little glow
 					float sunContrast = saturate(sunBehind / max(ProceduralSun::CloudSunContrast * Color::RGBToLuminance(psout.Color.xyz), 1e-5) - 1.0);
 					float cloudAlpha = psout.Color.w;
-					psout.Color.w = 1.0 - pow(1.0 - cloudAlpha, lerp(1.0, ProceduralSun::CloudExtinction, sunContrast * cloudAlpha));
+					psout.Color.w = max(cloudAlpha, 1.0 - pow(1.0 - cloudAlpha, lerp(1.0, ProceduralSun::CloudExtinction, sunContrast * cloudAlpha)));
 
 					// The halo the deeper cloud hides comes back as a smooth glow, so clouds around the sun stay lit without its sharp rim
 					float haloPlateau = ProceduralSun::EvaluateHaloPlateau(
@@ -716,19 +830,30 @@ PS_OUTPUT main(PS_INPUT input)
 				}
 			}
 #				endif
+			psout.Color.xyz *= skyBrightnessMultiplier;
 		}
 	}
 #			endif
 #		endif
 
 #		if defined(EFFECTS11_CELESTIAL_EXTINCTION)
-	[branch] if (SharedData::enbSettings.EnableCloudsScattering && !(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsSun))
+	[branch] if (SharedData::enbSettings.Enable && SharedData::enbSettings.EnableCloudsScattering && !(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsSun))
 		psout.Color *= SkyScattering::GetCelestialExtinction(normalize(input.WorldPosition.xyz));
 #		endif
 
 #	else
 	psout.Color = float4(0, 0, 0, 1.0);
 #	endif  // OCCLUSION
+
+#	if !defined(OCCLUSION) && !defined(MOONMASK)
+#		if defined(CLOUDS)
+	float saturation = SharedData::csUtilitySettings.cloudSaturation;
+#		else
+	float saturation = SharedData::csUtilitySettings.skySaturation;
+#		endif
+	if (saturation != 1.0)
+		psout.Color.xyz = Color::Saturation(psout.Color.xyz, saturation);
+#	endif
 
 	const bool inReflection = (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection) != 0;
 #	if defined(PHYSICAL_SKY)
@@ -768,15 +893,16 @@ PS_OUTPUT main(PS_INPUT input)
 			float sunDiskSin = sqrt(1.0 - SharedData::physSkyData.sunDiskCos * SharedData::physSkyData.sunDiskCos);
 			float tanTheta = sqrt(1.0 - cosTheta * cosTheta) / cosTheta;
 			float normDist = tanTheta * SharedData::physSkyData.sunDiskCos * rcp(sunDiskSin);
-			float3 limbFactor = Color::LinearSRGBToWorking(PhysSky::LimbDarkenHestroffer(normDist));
+			float3 limbFactor = PhysSky::LimbDarkenHestroffer(normDist);
+			if (ENABLE_LL)
+				limbFactor = Color::GamutTransform(limbFactor);
 
 			const float softEdge = saturate(8.0f * (cosTheta - SharedData::physSkyData.sunDiskCos) / (1.0f - SharedData::physSkyData.sunDiskCos));
 			const float sunSolidAngle = Math::TAU * (1.0f - SharedData::physSkyData.sunDiskCos);
 			const float3 transmittance = PhysSky::SampleViewCelestialTr(normalize(input.WorldPosition.xyz), SampBlendSampler);
 			float3 sunDiskRadiance = (SharedData::physSkyData.sunlightColor / max(sunSolidAngle, 1e-6f)) * transmittance;
-#			if !defined(ENABLE_LL)
-			sunDiskRadiance = min(sunDiskRadiance, 62250.0f);
-#			endif
+			if (!ENABLE_LL)
+				sunDiskRadiance = min(sunDiskRadiance, 62250.0f);
 
 			float3 sunDiskColor = sunDiskRadiance * limbFactor * softEdge;
 			psout.Color.xyz = sunDiskColor;
@@ -816,23 +942,29 @@ PS_OUTPUT main(PS_INPUT input)
 		skyFogDistance = max(skyFogDistance, SharedData::horizonFixSettings.farWaterDistance);
 #		endif
 		float3 skyFogPosition = normalize(input.FogPosition.xyz) * skyFogDistance;
-		float4 exponentialHeightFog = ExponentialHeightFog::GetExponentialHeightFogNoVolumetric(skyFogPosition, FrameBuffer::CameraPosAdjust.xyz, psout.Color.xyz, float4(input.Position.xy * FrameBuffer::DynamicResolutionParams2.xy, input.Position.z, 1));
+		float4 exponentialHeightFog = ExponentialHeightFog::GetExponentialHeightFogNoVolumetric(skyFogPosition, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, psout.Color.xyz, float4(input.Position.xy * FrameBuffer::DynamicResolutionParams2.xy, input.Position.z, 1));
 		psout.Color.xyz = lerp(psout.Color.xyz, exponentialHeightFog.xyz, exponentialHeightFog.w);
 	}
 #	endif
 
-	float2 screenMotionVector = MotionBlur::GetSSMotionVector(input.WorldPosition, input.PreviousWorldPosition);
+	if (ENABLE_LL && gammaRenderTarget)
+		psout.Color.xyz = Color::SceneLinearToGamma(psout.Color.xyz);
 
-	psout.MotionVectors = float4(screenMotionVector, 0, psout.Color.w * alphaTransmittance);
-	psout.Normal = float4(0.5, 0.5, 0, psout.Color.w * alphaTransmittance);
+	float2 screenMotionVector = MotionBlur::GetSSMotionVector(input.WorldPosition, input.PreviousWorldPosition, eyeIndex);
+
+	psout.MotionVectors = float4(screenMotionVector, 0, psout.Color.w);
+	psout.Normal = float4(0.5, 0.5, 0, psout.Color.w);
 
 #	if defined(CLOUD_SHADOWS) && defined(CLOUDS) && !defined(DEFERRED)
-	// A broadcast alpha would square coverage under SRC_ALPHA blending.
-	psout.CloudShadows = float4(1, 1, 1, psout.Color.w * alphaTransmittance);
+	psout.CloudShadows = float4(1.0, 1.0, 1.0, psout.Color.w);
 
 	// Keep sun behind scene depth to prevent halo leaks through geometry.
 	float depth = TexDepthSampler.Load(int3(input.Position.xy, 0));
+#		ifdef REVERSE_Z
+	if (depth > 0.0 && depth < 1.0 && SharedData::GetScreenDepth(depth) < SharedData::GetScreenDepth(input.Position.z) * SunOcclusionDepthRatio)
+#		else
 	if (depth < input.Position.z)
+#		endif
 		psout.Color.w = 0;
 
 #	elif !defined(DITHER) || !defined(TEX)
@@ -842,24 +974,28 @@ PS_OUTPUT main(PS_INPUT input)
 	[branch] if ((Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsSun) && !(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::InReflection) && psout.Color.w > 0.0)
 	{
 		float depth = TexDepthSampler.Load(int3(input.Position.xy, 0));
+#		ifdef REVERSE_Z
+		if (depth > 0.0 && depth < 1.0 && SharedData::GetScreenDepth(depth) < SharedData::GetScreenDepth(input.Position.z) * SunOcclusionDepthRatio)
+#		else
 		if (depth < input.Position.z)
+#		endif
 			psout.Color.w = 0;
 	}
 #	endif
 
-#	if defined(ENABLE_LL)
-#		if (defined(TEX) || defined(HORIZFADE)) && !defined(MOONMASK) && !defined(CLOUDS)
-	if ((!Permutation::RenderToUI || inReflection) && !SharedData::physSkyData.enabled) {
-		psout.Color.w = pow(saturate(psout.Color.w), TransferFunctions::GAME_GAMMA);
-	}
-#		endif
-	if (Permutation::RenderToUI && !inReflection)
-		psout.Color.rgb = ColorManagement::WorkingToUI(psout.Color.rgb);
-#	endif
-	psout.Color.w *= alphaTransmittance;
 #	if !defined(OCCLUSION)
 	psout.Color.rgb = PreExposure::EncodeScene(psout.Color.rgb);
 #	endif
+
+#	if defined(IBL) && !defined(DEFERRED)
+	psout.ReflectionRadiance = psout.Color;
+#	endif
+
+#	if defined(REVERSE_Z) && defined(CLOUDS)
+	// Do not move this into a clip-z offset: the cloud dome crosses the camera plane and clips to depth 1.0.
+	psout.Depth = FrameBuffer::IsReverseProjection() ? MoonBiasUnits * FrameBuffer::DepthBiasUnit24 : input.Position.z;
+#	endif
+
 	return psout;
 }
 #endif

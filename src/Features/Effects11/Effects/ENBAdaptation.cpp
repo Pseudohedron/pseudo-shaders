@@ -4,20 +4,21 @@
 #include "../SettingManager.h"
 #include "../TextureManager.h"
 #include "Features/Effects11.h"
-#include "Features/SkySync.h"
 #include "Globals.h"
+#include "GpuPass.h"
 #include "Utils/D3D.h"
 #include "Utils/Game.h"
 
 namespace
 {
+	constexpr float kNeutralExposure[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
 	constexpr float kSunMaskMarginRadians = DirectX::XMConvertToRadians(0.75f);
 	constexpr uint32_t kSunMaskSize = 256;
 }
 
 void ENBAdaptation::Execute()
 {
-	outputTextureName = nullptr;
+	outputWritten = false;
 
 	auto& textureManager = TextureManager::GetSingleton();
 
@@ -34,40 +35,36 @@ void ENBAdaptation::Execute()
 	if (!textureCurrent.texture)
 		return;
 
+	auto* downsampleTechnique = effect->GetTechniqueByName("Downsample");
+	if (!downsampleTechnique || !downsampleTechnique->IsValid())
+		return;
 	ExecuteTechnique("Downsample", textureCurrent);
 
 	SetShaderResourceVariable("TextureCurrent", textureCurrent.srv.get());
 
-	const auto [texturePreviousName, textureAdaptationName] = GetTextureNames();
-
-	// Set input texture (previous frame's adaptation value)
-	auto* texturePrevious = textureManager.GetCommonTexture(texturePreviousName);
-	if (!texturePrevious) {
+	auto* texturePrevious = adaptationTextures[historyIndex];
+	auto* textureAdaptation = adaptationTextures[historyIndex ^ 1];
+	if (!texturePrevious || !textureAdaptation)
 		return;
-	}
 	SetShaderResourceVariable("TexturePrevious", texturePrevious->srv.get());
-
-	// Execute adaptation technique, writing to output texture
-	auto* textureAdaptation = textureManager.GetCommonTexture(textureAdaptationName);
-	if (!textureAdaptation) {
+	auto* drawTechnique = effect->GetTechniqueByName("Draw");
+	if (!drawTechnique || !drawTechnique->IsValid())
 		return;
-	}
-	if (ExecuteTechnique("Draw", *textureAdaptation))
-		outputTextureName = textureAdaptationName;
+	if (!ExecuteTechnique("Draw", *textureAdaptation))
+		return;
+	historyIndex ^= 1;
+	historyValid = true;
+	outputWritten = true;
 }
 
-std::pair<const char*, const char*> ENBAdaptation::GetTextureNames()
+ID3D11ShaderResourceView* ENBAdaptation::GetHistorySRV() const
 {
-	const bool swap = (TextureManager::GetSingleton().GetTextureSwap() & 1) != 0;
-	return swap ? std::pair{ "TextureAdaptationSwap", "TextureAdaptation" } : std::pair{ "TextureAdaptation", "TextureAdaptationSwap" };
+	return IsCompiled() && adaptationTextures[historyIndex] ? adaptationTextures[historyIndex]->srv.get() : nullptr;
 }
 
 ID3D11ShaderResourceView* ENBAdaptation::GetOutputSRV() const
 {
-	if (!outputTextureName)
-		return nullptr;
-	auto* texture = TextureManager::GetSingleton().FindCommonTexture(outputTextureName);
-	return texture ? texture->srv.get() : nullptr;
+	return outputWritten ? GetHistorySRV() : nullptr;
 }
 
 bool ENBAdaptation::EnsureSunMaskResources()
@@ -76,7 +73,9 @@ bool ENBAdaptation::EnsureSunMaskResources()
 		return false;
 
 	if (!sunMaskPS && !sunMaskPSFailed) {
-		sunMaskPS = static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\Effects11\\AdaptationSunMaskPS.hlsl", {}, "ps_5_0"));
+		sunMaskPS.attach(static_cast<ID3D11PixelShader*>(Util::CompileShader(L"Data\\Shaders\\Effects11\\AdaptationSunMaskPS.hlsl", {}, "ps_5_0")));
+		if (sunMaskPS)
+			Util::SetResourceName(sunMaskPS.get(), "ENBAdaptation::SunMaskPS");
 		if (!sunMaskPS) {
 			logger::error("[EFFECTS11] Failed to compile AdaptationSunMaskPS.hlsl; the procedural sun stays visible to adaptation");
 			sunMaskPSFailed = true;
@@ -128,7 +127,7 @@ ID3D11ShaderResourceView* ENBAdaptation::MaskProceduralSun(ID3D11ShaderResourceV
 	if (Util::GetSunVisibility(sky->sun) <= 0.0f)
 		return a_source;
 
-	const auto sunDirection = globals::features::skySync.GetCelestialDirection(sky, SkySync::Caster::Sun);
+	const auto sunDirection = Util::GetSunDirection();
 
 	if (!EnsureSunMaskResources())
 		return a_source;
@@ -143,11 +142,12 @@ ID3D11ShaderResourceView* ENBAdaptation::MaskProceduralSun(ID3D11ShaderResourceV
 	if (FAILED(context->Map(sunMaskCB.get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
 		return a_source;
 	auto* cb = static_cast<SunMaskCB*>(mapped.pData);
-	cb->CameraViewProj = frame.GetCameraViewProj();
-	cb->CameraViewProjInverse = frame.GetCameraViewProjInverse();
-	cb->SunDirection = { sunDirection.x, sunDirection.y, sunDirection.z, 0.0f };
-	cb->DynamicResolution = { frame.GetDynamicResolutionParams1().x, frame.GetDynamicResolutionParams1().y, frame.GetDynamicResolutionParams2().x, frame.GetDynamicResolutionParams2().y };
-	cb->MaskParams = { std::cos(maskAngle), std::cos(sampleAngle), std::sin(sampleAngle), 0.0f };
+	const uint32_t eyeIndex = globals::game::isVR ? 1u : 0u;
+	cb->CameraViewProj = frame.GetCameraViewProj(eyeIndex);
+	cb->CameraViewProjInverse = frame.GetCameraViewProjInverse(eyeIndex);
+	cb->SunDirection = float4{ sunDirection.x, sunDirection.y, sunDirection.z, 0.0f };
+	cb->DynamicResolution = float4{ frame.GetDynamicResolutionParams1().x, frame.GetDynamicResolutionParams1().y, frame.GetDynamicResolutionParams2().x, frame.GetDynamicResolutionParams2().y };
+	cb->MaskParams = float4{ std::cos(maskAngle), std::cos(sampleAngle), std::sin(sampleAngle), 0.0f };
 	context->Unmap(sunMaskCB.get(), 0);
 
 	auto& effectManager = EffectManager::GetSingleton();
@@ -172,16 +172,17 @@ ID3D11ShaderResourceView* ENBAdaptation::MaskProceduralSun(ID3D11ShaderResourceV
 	context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
 
 	context->VSSetShader(effectManager.copyVertexShader.get(), nullptr, 0);
-	context->PSSetShader(sunMaskPS, nullptr, 0);
+	context->PSSetShader(sunMaskPS.get(), nullptr, 0);
 	context->PSSetShaderResources(0, 1, &a_source);
 	ID3D11SamplerState* samplers[] = { sunMaskSampler.get() };
 	context->PSSetSamplers(0, 1, samplers);
 	ID3D11Buffer* constantBuffers[] = { sunMaskCB.get() };
 	context->PSSetConstantBuffers(0, 1, constantBuffers);
 
-	globals::profiler->BeginPass("Effects11::AdaptationSunMask");
-	context->Draw(4, 0);
-	globals::profiler->EndPass();
+	{
+		CS_GPU_PASS("Effects11::AdaptationSunMask");
+		context->Draw(4, 0);
+	}
 
 	ID3D11RenderTargetView* nullRTV = nullptr;
 	context->OMSetRenderTargets(1, &nullRTV, nullptr);
@@ -193,10 +194,7 @@ ID3D11ShaderResourceView* ENBAdaptation::MaskProceduralSun(ID3D11ShaderResourceV
 
 void ENBAdaptation::ClearShaderCache()
 {
-	if (sunMaskPS) {
-		sunMaskPS->Release();
-		sunMaskPS = nullptr;
-	}
+	sunMaskPS = nullptr;
 	sunMaskPSFailed = false;
 }
 
@@ -222,13 +220,20 @@ void ENBAdaptation::UpdateEffectVariables()
 	adaptationParameters.x = !forceMinMaxValues ? 0.0f : settingManager.GetValue<float>(idAdaptMin);
 	adaptationParameters.y = !forceMinMaxValues ? 65535.0f : settingManager.GetValue<float>(idAdaptMax);
 	adaptationParameters.z = settingManager.GetValue<float>(idAdaptSens);
-	adaptationParameters.w = std::clamp((adaptationTime > 0.0f) ? (deltaTime / adaptationTime) : 1.0f, 0.0f, 1.0f);
+	adaptationParameters.w = historyValid ? std::clamp((adaptationTime > 0.0f) ? (deltaTime / adaptationTime) : 1.0f, 0.0f, 1.0f) : 1.0f;
 
 	SetVectorVariable("AdaptationParameters", &adaptationParameters, sizeof(adaptationParameters));
 }
 
 void ENBAdaptation::CreateEffectTextures()
 {
+	auto& textureManager = TextureManager::GetSingleton();
+	adaptationTextures[0] = textureManager.GetCommonTexture("TextureAdaptation");
+	adaptationTextures[1] = textureManager.GetCommonTexture("TextureAdaptationSwap");
+	for (const auto* texture : adaptationTextures)
+		globals::d3d::context->ClearRenderTargetView(texture->rtv.get(), kNeutralExposure);
+	historyIndex = 0;
+	historyValid = false;
 	textureCurrent = CreateTexture(16, 16, DXGI_FORMAT_R32_FLOAT, "ENBAdaptation::TextureCurrent");
 	textureSunMasked = CreateTexture(kSunMaskSize, kSunMaskSize, DXGI_FORMAT_R11G11B10_FLOAT, "ENBAdaptation::TextureSunMasked");
 }

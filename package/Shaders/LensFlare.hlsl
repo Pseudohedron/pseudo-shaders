@@ -1,7 +1,6 @@
 #include "Common/FlareOcclusion.hlsli"
 #include "Common/FrameBuffer.hlsli"
-
-// Only the VISIBILITY pass is replaced; the flare sprite pass stays vanilla.
+#include "Common/ReverseZ.hlsli"
 
 struct VS_INPUT
 {
@@ -33,26 +32,26 @@ struct PS_OUTPUT
 static const uint MaxLights = 16;
 
 SamplerState DepthSampler : register(s0);
-Texture2D<float4> DepthTex : register(t0);
+Texture2D<SCENE_DEPTH_FORMAT> DepthTex : register(t0);
 
 cbuffer PerGeometry : register(b2)
 {
-	float4 ScreenSpaceLightPos[MaxLights];  // xy: screen UV, z: depth a tap must reach to count as unoccluded
+	float4 ScreenSpaceLightPos[MaxLights];
 };
 
 PS_OUTPUT main(PS_INPUT input)
 {
 	PS_OUTPUT psout;
-
-	// The target is one texel per light
 	float4 light = ScreenSpaceLightPos[uint(input.Position.x)];
-	uint visibleSamples = 0;
-	[unroll] for (uint i = 0; i < FlareOcclusion::SampleCount; i++)
+	float visibleSamples = 0.0;
+	[unroll] for (uint i = 0; i < FlareOcclusion::SampleCount; ++i)
 	{
-		// Off-screen taps count as visible, matching the sun glare
 		float2 sampleUV = light.xy + FlareOcclusion::GetSampleOffset(i);
-		visibleSamples += FrameBuffer::IsOutsideFrame(sampleUV) ||
-		                  DepthTex.Sample(DepthSampler, FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(sampleUV)).x >= light.z;
+		if (!FrameBuffer::IsOutsideFrame(sampleUV)) {
+			// Engine light depths use the standard projection.
+			float depth = FrameBuffer::ToStandardDepth(DepthTex.Sample(DepthSampler, FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(sampleUV)));
+			visibleSamples += depth >= light.z;
+		}
 	}
 	psout.Visibility = FlareOcclusion::GetVisibility(visibleSamples);
 	return psout;

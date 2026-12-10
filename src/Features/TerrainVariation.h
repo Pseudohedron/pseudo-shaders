@@ -30,6 +30,7 @@ public:
 		return loaded && shaderType == RE::BSShader::Type::Lighting;
 	}
 	virtual bool IsCore() const override { return false; };
+	virtual bool SupportsVR() override { return true; }
 	virtual std::string_view GetCategory() const override { return FeatureCategories::kLandscapeAndTextures; }
 
 	/** @brief Returns a description and list of key features for the UI summary. */
@@ -70,7 +71,6 @@ public:
 	std::shared_mutex meshTextureMutex;
 	// Canonical diffuse paths of every land texture record, relative to textures/.
 	std::unordered_set<std::string> landscapeDiffusePaths;
-	// File names of the land texture diffuses that live under a landscape/ directory.
 	std::unordered_set<std::string> landscapeDiffuseFileNames;
 	// Keyed on the interned BSFixedString pointer of a diffuse texture name.
 	std::unordered_map<const char*, bool> meshTextureCache;
@@ -82,9 +82,7 @@ public:
 	bool lastMeshTextureResult = false;
 
 	/**
-	 * @brief Resolves whether a diffuse texture is painted on the landscape surface, memoising the result.
-	 * @details Matches the exact diffuse path of a land texture record, or a texture under a landscape/
-	 * directory that shares its file name with one (a mesh copy kept in a subfolder).
+	 * @brief Matches landscape diffuse paths or landscape copies with a matching file name, memoising the result.
 	 * @param a_name The interned diffuse texture name from the shader property.
 	 * @return True if the texture qualifies for mesh stochastic variation.
 	 */

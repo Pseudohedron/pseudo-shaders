@@ -23,13 +23,8 @@ class RemoteControl
 public:
 	static RemoteControl* GetSingleton();
 
-	/**
-	 * @brief Registers the plugin's tools into the devbench host. Called from DeveloperTools::DataLoaded.
-	 *
-	 * Runs at DataLoaded rather than Load: Load runs during SKSEPluginLoad, before devbench's
-	 * kPostLoad init, so its cross-plugin interface isn't ready yet.
-	 */
-	void DataLoaded();
+	/** @brief Registers the devbench bridge before the startup shader wait. */
+	void PostPostLoad();
 
 	/** @brief True when the devbench host's cross-plugin interface is present. */
 	static bool IsDevBenchHostPresent();

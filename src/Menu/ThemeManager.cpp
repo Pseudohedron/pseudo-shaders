@@ -32,6 +32,8 @@
 #include "../Util.h"
 #include "../Utils/FileSystem.h"
 #include "../Utils/UI.h"
+#include "Features/VR.h"
+
 using namespace SKSE;
 
 namespace
@@ -56,15 +58,6 @@ namespace
 		} catch (...) {
 			return 0;
 		}
-	}
-
-	bool IsSimplifiedChineseLocale(const std::string& locale)
-	{
-		return locale == "zh" ||
-		       locale == "zh_CN" ||
-		       locale == "zh_SG" ||
-		       locale == "zh_Hans" ||
-		       locale.starts_with("zh-Hans");
 	}
 
 	bool IsTraditionalChineseLocale(const std::string& locale)
@@ -192,6 +185,30 @@ namespace
 		state.gameIconsFont = LoadStandaloneIconFont(atlas, fontSize, FONT_ICON_FILE_NAME_GI,
 			reinterpret_cast<const ImWchar*>(ICON_GI_GLYPH_RANGES), "Game Icons");
 	}
+
+	ImFont* LoadSectionHeadingFont(const Menu& menu, const ImFontConfig& config)
+	{
+		auto& atlas = MenuFonts::GetAtlasState();
+		constexpr auto bodyIndex = static_cast<size_t>(Menu::FontRole::Body);
+		auto* bodyFont = atlas.GetFont(bodyIndex);
+		const auto& body = menu.GetFontRoleSettings(Menu::FontRole::Body);
+		const auto catalog = Util::Fonts::DiscoverFontCatalog();
+		for (const char* weight : { "SemiBold", "Semi Bold", "DemiBold", "Demi Bold", "Medium", "Bold" }) {
+			const auto* style = catalog.FindStyle(body.Family, weight);
+			if (!style)
+				continue;
+			if (style->file == atlas.cachedFontFilesByRole[bodyIndex])
+				return bodyFont;
+			const auto fontsRoot = Util::PathHelpers::GetFontsPath();
+			const auto fontPath = fontsRoot / style->file;
+			if (!Util::IsPathWithinDirectory(fontsRoot, fontPath) || !std::filesystem::exists(fontPath))
+				continue;
+			if (auto* font = ImGui::GetIO().Fonts->AddFontFromFileTTF(fontPath.string().c_str(), atlas.cachedFontPixelSizesByRole[bodyIndex], &config))
+				return font;
+		}
+		return bodyFont;
+	}
+
 }
 
 // Static UI helper methods
@@ -244,7 +261,7 @@ void ThemeManager::SetupImGuiStyle(const Menu& menu)
 			return 0.0f;
 		return ImMax(1.0f, ImTrunc(value * scaleFactor));
 	};
-	styleCopy.WindowBorderSize = scaleSize(themeSettings.Style.WindowBorderSize);
+	styleCopy.WindowBorderSize = scaleSize(std::max(Constants::WINDOW_BORDER_MIN, themeSettings.Style.WindowBorderSize));
 	styleCopy.ChildBorderSize = scaleSize(themeSettings.Style.ChildBorderSize);
 	styleCopy.PopupBorderSize = scaleSize(themeSettings.Style.PopupBorderSize);
 	styleCopy.FrameBorderSize = scaleSize(themeSettings.Style.FrameBorderSize);
@@ -321,6 +338,41 @@ void ThemeManager::InitDefaultFontConfig(ImFontConfig& config)
 	config.RasterizerMultiply = Constants::FCONF_RASTERIZER_MULTIPLY;
 }
 
+ImFont* ThemeManager::LoadStandaloneFont(const Menu& menu)
+{
+	ImGuiIO& io = ImGui::GetIO();
+	if (!io.Fonts)
+		return nullptr;
+
+	auto effective = menu.GetFontRoleSettings(Menu::FontRole::Body);
+	if (effective.SizeScale <= 0.f)
+		effective.SizeScale = Menu::GetFontRoleDefaultScale(Menu::FontRole::Body);
+	if (effective.File.empty())
+		effective = Menu::GetDefaultFontRole(Menu::FontRole::Body);
+
+	const float fontSize = ResolveFontSize(menu);
+	const float roundedSize = std::round(std::clamp(fontSize * effective.SizeScale, Constants::MIN_FONT_SIZE, Constants::MAX_FONT_SIZE));
+
+	ImFontConfig font_config;
+	InitDefaultFontConfig(font_config);
+
+	ImFont* font = nullptr;
+	auto fontsRoot = Util::PathHelpers::GetFontsPath();
+	auto fontPath = fontsRoot / effective.File;
+	if (Util::IsPathWithinDirectory(fontsRoot, fontPath) && std::filesystem::exists(fontPath))
+		font = io.Fonts->AddFontFromFileTTF(fontPath.string().c_str(), roundedSize, &font_config);
+	if (!font)
+		font = io.Fonts->AddFontDefault();
+
+	if (!io.Fonts->Build()) {
+		logger::error("LoadStandaloneFont: Failed to build font atlas");
+		return nullptr;
+	}
+
+	io.FontDefault = font;
+	return font;
+}
+
 bool ThemeManager::ReloadFont(const Menu& menu, float& cachedFontSize)
 {
 	// Thread-safe reentrancy guard using atomic flag
@@ -373,6 +425,7 @@ bool ThemeManager::ReloadFont(const Menu& menu, float& cachedFontSize)
 	// Clear existing fonts from the atlas
 	io.Fonts->Clear();
 	MenuFonts::InvalidatePreviewFonts();
+
 	io.Fonts->TexGlyphPadding = 1;
 
 	ImFontConfig font_config;
@@ -382,6 +435,7 @@ bool ThemeManager::ReloadFont(const Menu& menu, float& cachedFontSize)
 	auto& atlas = MenuFonts::GetAtlasState();
 	auto fontsRoot = Util::PathHelpers::GetFontsPath();
 	atlas.loadedFontRoles.fill(nullptr);
+	atlas.sectionHeadingFont = nullptr;
 	ClearStandaloneIconFonts(atlas);
 
 	std::unordered_map<std::string, ImFont*> atlasCache;
@@ -489,6 +543,7 @@ bool ThemeManager::ReloadFont(const Menu& menu, float& cachedFontSize)
 	}
 
 	io.FontDefault = bodyFont ? bodyFont : io.Fonts->AddFontDefault();
+	atlas.sectionHeadingFont = LoadSectionHeadingFont(menu, font_config);
 	atlas.cachedFontName = const_cast<Menu&>(menu).GetFontRoleSettings(Menu::FontRole::Body).File;
 	cachedFontSize = fontSize;
 	const_cast<Menu&>(menu).GetSettings().Theme.FontName = atlas.cachedFontName;
@@ -615,6 +670,13 @@ bool ThemeManager::ReloadFont(const Menu& menu, float& cachedFontSize)
 
 				bodyFont = atlas.loadedFontRoles[static_cast<size_t>(Menu::FontRole::Body)];
 				io.FontDefault = bodyFont;
+				atlas.sectionHeadingFont = LoadSectionHeadingFont(menu, font_config);
+				if (atlas.sectionHeadingFont != bodyFont) {
+					const float sectionSize = atlas.cachedFontPixelSizesByRole[bodyIndex];
+					tryMergeGlyphSet(atlas.sectionHeadingFont, sectionSize, primaryCJKFontPaths, primaryGlyphRanges, std::format("active locale '{}' glyphs", locale), Menu::FontRole::Body);
+					for (const auto& merge : supplementalGlyphMerges)
+						tryMergeGlyphSet(atlas.sectionHeadingFont, sectionSize, merge.fontPaths, merge.glyphRanges.Data, std::format("locale display '{}'", merge.locale), Menu::FontRole::Body);
+				}
 
 				if (mergedAnyCJKFont) {
 					logger::info("[I18n] Rebuilt font atlas with locale glyph support for '{}'", locale);
@@ -648,6 +710,7 @@ bool ThemeManager::ReloadFont(const Menu& menu, float& cachedFontSize)
 		LoadStandaloneIconFonts(io.Fonts, atlas, fontSize);
 		if (fallbackFont && io.Fonts->Build()) {
 			atlas.loadedFontRoles.fill(fallbackFont);
+			atlas.sectionHeadingFont = fallbackFont;
 			io.FontDefault = fallbackFont;
 		} else {
 			logger::error("ReloadFont: Emergency fallback failed");
@@ -688,6 +751,7 @@ bool ThemeManager::ReloadFont(const Menu& menu, float& cachedFontSize)
 			ImGui_ImplDX11_InvalidateDeviceObjects();
 			if (ImGui_ImplDX11_CreateDeviceObjects()) {
 				atlas.loadedFontRoles.fill(fallbackFont);
+				atlas.sectionHeadingFont = fallbackFont;
 				io.FontDefault = fallbackFont;
 				atlas.cachedFontName = "ImGui Default";
 				recoverySucceeded = true;
@@ -972,9 +1036,9 @@ void ThemeManager::CreateDefaultThemeFiles()
 	auto defaultThemeFile = themesDir / "Default.json";
 	constexpr std::string_view defaultTheme = R"({
 	"DisplayName": "Default Theme",
-	"Description": "Default community shaders theme",
+	"Description": "Default Open Shaders theme",
 	"Version": "1.0",
-	"Author": "Community Shaders",
+	"Author": "Open Shaders",
 	"Theme": {
 		"UseSimplePalette": true,
 		"Palette": {
@@ -1042,9 +1106,17 @@ float ThemeManager::ResolveFontSize(const Menu& menu)
 
 	// Compute dynamic size from screen resolution
 	float dynamicSize;
-	if (globals::game::graphicsState && globals::game::graphicsState->screenHeight > 0) {
-		// Use current screen height
-		dynamicSize = (float)globals::game::graphicsState->screenHeight * Constants::DEFAULT_FONT_RATIO;
+	if (globals::game::isVR) {
+		// VR: canvas is sized 1:1 to the helper panel, so size the font from
+		// the live panel height; falls back to kOverlayHeight before the panel exists.
+		uint32_t panelW = 0, panelH = 0;
+		const float canvasH = globals::features::vr.GetHelperPanelSize(panelW, panelH) ?
+		                          static_cast<float>(panelH) :
+		                          static_cast<float>(VR::Config::kOverlayHeight);
+		dynamicSize = canvasH * Constants::DEFAULT_FONT_RATIO;
+	} else if (globals::state && globals::state->screenSize.y > 0) {
+		// Non-VR: use current screen height
+		dynamicSize = globals::state->screenSize.y * Constants::DEFAULT_FONT_RATIO;
 	} else {
 		// Fallback: use default font size
 		logger::warn("ThemeManager::ResolveFontSize() - Falling back to Constants::DEFAULT_FONT_SIZE due to missing screen height.");

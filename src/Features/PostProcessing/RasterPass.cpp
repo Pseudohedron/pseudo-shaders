@@ -1,34 +1,35 @@
 #include "RasterPass.h"
 
+#include "Globals.h"
+#include "State.h"
+
+#include <cassert>
+
 namespace PostProcessingRaster
 {
-	RasterPass::RasterPass(ID3D11DeviceContext* a_context, UINT a_psSRVCount, UINT a_psSamplerCount) :
-		context(a_context), psSRVCount(std::min(a_psSRVCount, kPSSRVCount)), psSamplerCount(std::min(a_psSamplerCount, kPSSamplerCount))
+	bool IsDirectTarget(ID3D11Texture2D* a_texture, ID3D11RenderTargetView* a_view, UINT a_width, UINT a_height, DXGI_FORMAT a_format)
 	{
-		context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRTVs, &savedDSV);
-		context->OMGetBlendState(&savedBlendState, savedBlendFactor, &savedSampleMask);
-		context->OMGetDepthStencilState(&savedDepthStencilState, &savedStencilRef);
+		if (!a_view || !a_texture)
+			return false;
+		D3D11_TEXTURE2D_DESC textureDesc{};
+		D3D11_RENDER_TARGET_VIEW_DESC viewDesc{};
+		a_texture->GetDesc(&textureDesc);
+		a_view->GetDesc(&viewDesc);
+		return textureDesc.Width == a_width && textureDesc.Height == a_height &&
+		       textureDesc.SampleDesc.Count == 1 && textureDesc.Format == a_format &&
+		       viewDesc.Format == a_format && viewDesc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D &&
+		       viewDesc.Texture2D.MipSlice == 0;
+	}
 
-		context->RSGetState(&savedRasterizerState);
-		savedViewportCount = static_cast<UINT>(savedViewports.size());
-		context->RSGetViewports(&savedViewportCount, savedViewports.data());
-		savedScissorCount = static_cast<UINT>(savedScissors.size());
-		context->RSGetScissorRects(&savedScissorCount, savedScissors.data());
+	RasterPass::RasterPass(ID3D11DeviceContext* a_context, UINT, UINT) :
+		context(a_context),
+		savedState(a_context)
+	{
+		assert(context && globals::state && globals::state->sharedDataCB && globals::state->featureDataCB);
 
-		context->IAGetPrimitiveTopology(&savedTopology);
-		context->IAGetInputLayout(&savedInputLayout);
+		const std::array sharedBuffers{ globals::state->sharedDataCB->CB(), globals::state->featureDataCB->CB() };
+		context->PSSetConstantBuffers(kSharedCBStart, static_cast<UINT>(sharedBuffers.size()), sharedBuffers.data());
 
-		context->VSGetShader(&savedVS, nullptr, nullptr);
-		context->HSGetShader(&savedHS, nullptr, nullptr);
-		context->DSGetShader(&savedDS, nullptr, nullptr);
-		context->GSGetShader(&savedGS, nullptr, nullptr);
-		context->PSGetShader(&savedPS, nullptr, nullptr);
-		context->PSGetShaderResources(0, psSRVCount, savedPSSRVs.data());
-		context->PSGetConstantBuffers(0, kPSCBCount, savedPSCBs.data());
-		context->PSGetSamplers(0, psSamplerCount, savedPSSamplers.data());
-
-		// Fullscreen triangle state: no vertex buffer, no input layout, no depth, no
-		// scissor (default rasterizer state), blending off until a pass opts in.
 		context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		context->IASetInputLayout(nullptr);
 		context->RSSetState(nullptr);
@@ -39,67 +40,9 @@ namespace PostProcessingRaster
 		context->GSSetShader(nullptr, nullptr, 0);
 	}
 
-	RasterPass::~RasterPass()
-	{
-		std::array<ID3D11ShaderResourceView*, kPSSRVCount> nullSRVs = {};
-		context->PSSetShaderResources(0, psSRVCount, nullSRVs.data());
-
-		context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRTVs, savedDSV);
-		context->OMSetBlendState(savedBlendState, savedBlendFactor, savedSampleMask);
-		context->OMSetDepthStencilState(savedDepthStencilState, savedStencilRef);
-
-		context->RSSetState(savedRasterizerState);
-		context->RSSetViewports(savedViewportCount, savedViewports.data());
-		context->RSSetScissorRects(savedScissorCount, savedScissors.data());
-
-		context->IASetPrimitiveTopology(savedTopology);
-		context->IASetInputLayout(savedInputLayout);
-
-		context->VSSetShader(savedVS, nullptr, 0);
-		context->HSSetShader(savedHS, nullptr, 0);
-		context->DSSetShader(savedDS, nullptr, 0);
-		context->GSSetShader(savedGS, nullptr, 0);
-		context->PSSetShader(savedPS, nullptr, 0);
-		context->PSSetShaderResources(0, psSRVCount, savedPSSRVs.data());
-		context->PSSetConstantBuffers(0, kPSCBCount, savedPSCBs.data());
-		context->PSSetSamplers(0, psSamplerCount, savedPSSamplers.data());
-
-		for (auto* rtv : savedRTVs)
-			if (rtv)
-				rtv->Release();
-		if (savedDSV)
-			savedDSV->Release();
-		if (savedBlendState)
-			savedBlendState->Release();
-		if (savedDepthStencilState)
-			savedDepthStencilState->Release();
-		if (savedRasterizerState)
-			savedRasterizerState->Release();
-		if (savedInputLayout)
-			savedInputLayout->Release();
-		if (savedVS)
-			savedVS->Release();
-		if (savedHS)
-			savedHS->Release();
-		if (savedDS)
-			savedDS->Release();
-		if (savedGS)
-			savedGS->Release();
-		if (savedPS)
-			savedPS->Release();
-		for (auto* srv : savedPSSRVs)
-			if (srv)
-				srv->Release();
-		for (auto* cb : savedPSCBs)
-			if (cb)
-				cb->Release();
-		for (auto* sampler : savedPSSamplers)
-			if (sampler)
-				sampler->Release();
-	}
-
 	void RasterPass::SetTargets(std::initializer_list<ID3D11RenderTargetView*> a_rtvs, float a_width, float a_height)
 	{
+		assert(a_rtvs.size() <= D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT && a_width > 0.f && a_height > 0.f);
 		ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
 		UINT count = 0;
 		for (auto* rtv : a_rtvs) {

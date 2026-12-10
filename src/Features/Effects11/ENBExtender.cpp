@@ -1,4 +1,9 @@
-﻿#include "ENBExtender.h"
+#include "ENBExtender.h"
+#include "EffectSourceCompatibility.h"
+#include "I18n/I18n.h"
+#include "SettingValueParser.h"
+#include "Utils/ShaderInclude.h"
+#include "Utils/StringUtils.h"
 
 #include <d3dcompiler.h>
 #include <detours/detours.h>
@@ -81,19 +86,17 @@ namespace ENBExtender
 
 	float SafeStof(const std::string& s, float fallback)
 	{
-		try {
-			return std::stof(s);
-		} catch (...) {
-			if (!s.empty())
-				logger::warn("[ENBExtender] Failed to parse float from '{}'", s);
-			return fallback;
-		}
+		float value;
+		if (Effects11Settings::TryParseHlslFloat(s, value))
+			return value;
+		if (!s.empty())
+			logger::warn("[ENBExtender] Failed to parse float from '{}'", s);
+		return fallback;
 	}
 
 	static Effect::UIWidgetType ParseWidgetType(const std::string& widget)
 	{
-		std::string lower = widget;
-		std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+		const std::string lower = Util::ToLowerAscii(widget);
 		if (lower == "dropdown")
 			return Effect::UIWidgetType::Dropdown;
 		if (lower == "vector")
@@ -222,7 +225,6 @@ namespace ENBExtender
 		std::string finalVal = defaultVal;
 		std::string compiledVal;
 		if (!iniPath.empty() && !iniSection.empty() && !uiName.empty()) {
-			// Same key Effect::GetVariableIniKey saves under, so an edited define survives recompiles
 			std::string iniKey = ann("UniqueName");
 			if (iniKey.empty())
 				iniKey = uiGroup.empty() ? uiName : (uiGroup + "." + uiName);
@@ -331,9 +333,7 @@ namespace ENBExtender
 		content = std::move(result);
 	}
 
-	// D3DPreprocess doesn't support the # stringification operator, so macros like
-	// #define TO_STRING(x) #x produce unexpanded tokens instead of string literals.
-	// We detect these definitions, strip them, and replace all invocations with quoted arguments.
+	// D3DPreprocess leaves stringification tokens unexpanded, so they need a separate conversion.
 
 	static std::optional<std::string> ParseStringifyDefine(const std::string& line)
 	{
@@ -381,92 +381,122 @@ namespace ENBExtender
 		return trimmed.substr(nameStart, nameEnd - nameStart);
 	}
 
+	static size_t SkipSourceLiteralOrComment(std::string_view source, size_t pos)
+	{
+		const char quote = source[pos];
+		if (quote == '"' || quote == '\'') {
+			for (size_t end = pos + 1; end < source.size(); ++end) {
+				if (source[end] == '\\')
+					++end;
+				else if (source[end] == quote)
+					return end + 1;
+			}
+			return source.size();
+		}
+		if (source.substr(pos, 2) == "//") {
+			const auto end = source.find('\n', pos + 2);
+			return end == std::string_view::npos ? source.size() : end;
+		}
+		if (source.substr(pos, 2) == "/*") {
+			const auto end = source.find("*/", pos + 2);
+			return end == std::string_view::npos ? source.size() : end + 2;
+		}
+		return pos;
+	}
+
+	static std::string StringifyArgument(std::string_view argument)
+	{
+		std::string normalized;
+		for (size_t pos = 0; pos < argument.size();) {
+			const auto end = SkipSourceLiteralOrComment(argument, pos);
+			const bool comment = end != pos && argument[pos] == '/';
+			if (comment || std::isspace(static_cast<unsigned char>(argument[pos]))) {
+				if (!normalized.empty() && normalized.back() != ' ')
+					normalized += ' ';
+				pos = comment ? end : pos + 1;
+			} else if (end != pos) {
+				normalized.append(argument.substr(pos, end - pos));
+				pos = end;
+			} else {
+				normalized += argument[pos++];
+			}
+		}
+		Trim(normalized);
+
+		std::string result = "\"";
+		for (size_t pos = 0; pos < normalized.size();) {
+			const auto end = SkipSourceLiteralOrComment(normalized, pos);
+			if (end != pos) {
+				for (; pos < end; ++pos) {
+					if (normalized[pos] == '\\' || normalized[pos] == '"')
+						result += '\\';
+					result += normalized[pos];
+				}
+			} else if (normalized.compare(pos, 3, "| -") == 0) {
+				result += "|-";
+				pos += 3;
+			} else if (normalized.compare(pos, 2, " .") == 0) {
+				++pos;
+			} else if (normalized.compare(pos, 2, ". ") == 0) {
+				result += '.';
+				pos += 2;
+			} else {
+				result += normalized[pos++];
+			}
+		}
+		return result + '"';
+	}
+
 	static std::string ReplaceStringifyInvocations(const std::string& source, const std::string& macroName)
 	{
 		std::string result;
 		result.reserve(source.size());
 		size_t pos = 0;
-
 		while (pos < source.size()) {
-			size_t found = source.find(macroName, pos);
-			if (found == std::string::npos) {
-				result.append(source, pos);
-				break;
-			}
-
-			bool partOfLargerIdent =
-				(found > 0 && IsIdentChar(source[found - 1])) ||
-				(found + macroName.size() < source.size() && IsIdentChar(source[found + macroName.size()]));
-
-			if (partOfLargerIdent) {
-				result.append(source, pos, found + macroName.size() - pos);
-				pos = found + macroName.size();
+			const auto tokenEnd = SkipSourceLiteralOrComment(source, pos);
+			if (tokenEnd != pos) {
+				result.append(source, pos, tokenEnd - pos);
+				pos = tokenEnd;
 				continue;
 			}
-
-			size_t afterName = found + macroName.size();
-			while (afterName < source.size() && (source[afterName] == ' ' || source[afterName] == '\t'))
+			if (!IsIdentChar(source[pos])) {
+				result += source[pos++];
+				continue;
+			}
+			size_t nameEnd = pos + 1;
+			while (nameEnd < source.size() && IsIdentChar(source[nameEnd]))
+				++nameEnd;
+			size_t afterName = nameEnd;
+			while (afterName < source.size() && std::isspace(static_cast<unsigned char>(source[afterName])))
 				++afterName;
-
-			if (afterName >= source.size() || source[afterName] != '(') {
-				result.append(source, pos, found + macroName.size() - pos);
-				pos = found + macroName.size();
+			if (source.compare(pos, nameEnd - pos, macroName) != 0 || afterName == source.size() || source[afterName] != '(') {
+				result.append(source, pos, nameEnd - pos);
+				pos = nameEnd;
 				continue;
 			}
 
 			int depth = 1;
 			size_t argEnd = afterName + 1;
 			while (argEnd < source.size() && depth > 0) {
+				const auto end = SkipSourceLiteralOrComment(source, argEnd);
+				if (end != argEnd) {
+					argEnd = end;
+					continue;
+				}
 				if (source[argEnd] == '(')
 					++depth;
 				else if (source[argEnd] == ')')
 					--depth;
 				++argEnd;
 			}
-
 			if (depth != 0) {
-				result.append(source, pos, found + macroName.size() - pos);
-				pos = found + macroName.size();
-				continue;
+				result.append(source, pos);
+				break;
 			}
-
-			std::string arg = source.substr(afterName + 1, argEnd - afterName - 2);
-			Trim(arg);
-
-			// D3DPreprocess inserts spaces between tokens. Collapse to
-			// match the spacing ENB's #x stringification would produce:
-			//   "| -" → "|-"  (UI name prefix)
-			//   " . " → "."  (group path separator — no spaces)
-			std::string collapsed;
-			collapsed.reserve(arg.size());
-			for (size_t ci = 0; ci < arg.size(); ++ci) {
-				if (ci + 2 < arg.size() && arg[ci] == '|' && arg[ci + 1] == ' ' && arg[ci + 2] == '-') {
-					collapsed += "|-";
-					ci += 2;
-				} else if (arg[ci] == ' ' && ci + 1 < arg.size() && arg[ci + 1] == '.') {
-					continue;
-				} else if (arg[ci] == '.' && ci + 1 < arg.size() && arg[ci + 1] == ' ') {
-					collapsed += '.';
-					++ci;
-				} else {
-					collapsed += arg[ci];
-				}
-			}
-
-			result.append(source, pos, found - pos);
-			result += "\"" + collapsed + "\"";
+			result += StringifyArgument(std::string_view(source).substr(afterName + 1, argEnd - afterName - 2));
 			pos = argEnd;
 		}
-
 		return result;
-	}
-
-	void ExpandStringificationMacros(std::string& source)
-	{
-		std::vector<std::string> macroNames;
-		StripStringifyDefines(source, macroNames);
-		if (!macroNames.empty())
-			ExpandStringifyMacros(source, macroNames);
 	}
 
 	void StripStringifyDefines(std::string& source, std::vector<std::string>& macroNames)
@@ -476,13 +506,29 @@ namespace ENBExtender
 
 		std::istringstream stream(source);
 		std::string line;
+		size_t lineStart = 0, scanPos = 0;
 		while (std::getline(stream, line)) {
-			if (auto name = ParseStringifyDefine(line)) {
+			bool directiveIsCode = false;
+			const auto first = line.find_first_not_of(" \t\r");
+			if (first != std::string::npos) {
+				const auto directivePos = lineStart + first;
+				while (scanPos <= directivePos) {
+					const auto end = SkipSourceLiteralOrComment(source, scanPos);
+					if (end != scanPos) {
+						scanPos = end;
+					} else {
+						directiveIsCode = scanPos == directivePos;
+						++scanPos;
+					}
+				}
+			}
+			if (auto name = directiveIsCode ? ParseStringifyDefine(line) : std::nullopt) {
 				macroNames.push_back(*name);
 				stripped += "\n";
 			} else {
 				stripped += line + "\n";
 			}
+			lineStart += line.size() + 1;
 		}
 
 		source = std::move(stripped);
@@ -684,7 +730,7 @@ namespace ENBExtender
 		}
 	}
 
-	// CreateUIVariable — consolidated annotation reading for compiled effect variables
+	// CreateUIVariable - consolidated annotation reading for compiled effect variables
 
 	bool CreateUIVariable(Effect::UIVariable& out, ID3DX11EffectVariable* variable,
 		const D3DX11_EFFECT_VARIABLE_DESC& varDesc, const D3DX11_EFFECT_TYPE_DESC& typeDesc,
@@ -752,15 +798,18 @@ namespace ENBExtender
 				if (!s.empty())
 					out.dropdownItems = ParseDropdownList(s);
 			} else if (out.widgetType == Effect::UIWidgetType::Quality) {
-				out.dropdownItems = { "Very High", "High", "Medium", "Low", "Very Low" };
+				out.dropdownItems = { T("feature.effects11.quality_very_high", "Very High"), T("feature.effects11.quality_high", "High"), T("feature.effects11.quality_medium", "Medium"), T("feature.effects11.quality_low", "Low"), T("feature.effects11.quality_very_low", "Very Low") };
 				out.intMin = -1;
 				out.intMax = 3;
 			}
 		}
 
+		if (out.floatMin > out.floatMax)
+			std::swap(out.floatMin, out.floatMax);
+		if (out.intMin > out.intMax)
+			std::swap(out.intMin, out.intMax);
+
 		ApplyAnnotations(out, variable, groupStack, effect);
-		if (out.isHidden)
-			return false;
 
 		if (!out.isReadOnly) {
 			if ((out.type == Effect::UIVariableType::Float || out.type == Effect::UIVariableType::Float2 ||
@@ -859,7 +908,7 @@ namespace ENBExtender
 				if (uiVar.widgetType == Effect::UIWidgetType::Dropdown && !def.list.empty())
 					uiVar.dropdownItems = ParseDropdownList(def.list);
 				else if (uiVar.widgetType == Effect::UIWidgetType::Quality) {
-					uiVar.dropdownItems = { "Very High", "High", "Medium", "Low", "Very Low" };
+					uiVar.dropdownItems = { T("feature.effects11.quality_very_high", "Very High"), T("feature.effects11.quality_high", "High"), T("feature.effects11.quality_medium", "Medium"), T("feature.effects11.quality_low", "Low"), T("feature.effects11.quality_very_low", "Very Low") };
 					uiVar.intMin = -1;
 					uiVar.intMax = 3;
 				}
@@ -1010,207 +1059,53 @@ namespace ENBExtender
 		source = std::move(result);
 	}
 
-	static std::string ReadAndProcessInclude(const std::filesystem::path& fullPath,
-		const std::filesystem::path& basePath,
-		const std::string& iniPath,
-		const std::string& iniSection,
-		std::vector<std::filesystem::path>& includeDirs,
-		std::unordered_set<std::string>& visited,
-		std::vector<Effect::UIDefineInfo>& uiDefines,
-		int depth);
-
-	std::string InlineIncludes(const std::string& source,
-		const std::filesystem::path& basePath,
-		const std::string& iniPath,
-		const std::string& iniSection,
-		std::vector<std::filesystem::path>& includeDirs,
-		std::unordered_set<std::string>& visited,
-		std::vector<Effect::UIDefineInfo>& uiDefines,
-		int depth)
-	{
-		if (depth > 20)
-			return source;
-
-		std::string result;
-		result.reserve(source.size());
-		std::istringstream stream(source);
-		std::string line;
-		while (std::getline(stream, line)) {
-			size_t firstNonSpace = line.find_first_not_of(" \t");
-			if (firstNonSpace != std::string::npos && line[firstNonSpace] == '#') {
-				auto rest = line.substr(firstNonSpace + 1);
-				size_t dirStart = rest.find_first_not_of(" \t");
-				if (dirStart != std::string::npos && rest.compare(dirStart, 7, "include") == 0) {
-					size_t q1 = rest.find('"', dirStart + 7);
-					size_t q2 = (q1 != std::string::npos) ? rest.find('"', q1 + 1) : std::string::npos;
-					if (q1 != std::string::npos && q2 != std::string::npos) {
-						std::string includeName = rest.substr(q1 + 1, q2 - q1 - 1);
-
-						std::string_view nameView(includeName);
-						while (!nameView.empty() && (nameView.front() == '/' || nameView.front() == '\\'))
-							nameView.remove_prefix(1);
-						includeName = std::string(nameView);
-
-						std::filesystem::path inclPath;
-						bool found = false;
-						auto baseCanonical = std::filesystem::weakly_canonical(basePath);
-						for (auto& dir : includeDirs) {
-							auto candidate = std::filesystem::weakly_canonical(dir / includeName);
-							auto [baseEnd, _] = std::mismatch(baseCanonical.begin(), baseCanonical.end(), candidate.begin(), candidate.end());
-							if (baseEnd != baseCanonical.end())
-								continue;
-							if (std::filesystem::exists(candidate)) {
-								inclPath = candidate;
-								found = true;
-								break;
-							}
-						}
-						if (!found) {
-							auto candidate = std::filesystem::weakly_canonical(basePath / includeName);
-							auto [baseEnd, _] = std::mismatch(baseCanonical.begin(), baseCanonical.end(), candidate.begin(), candidate.end());
-							if (baseEnd != baseCanonical.end()) {
-								result += "\n";
-								continue;
-							}
-							inclPath = candidate;
-						}
-
-						std::string canonical = inclPath.string();
-						if (visited.count(canonical)) {
-							result += "\n";
-							continue;
-						}
-
-						std::string expanded = ReadAndProcessInclude(inclPath, basePath, iniPath, iniSection, includeDirs, visited, uiDefines, depth + 1);
-						result += expanded;
-						result += "\n";
-						continue;
-					}
-				}
-			}
-			result += line;
-			result += "\n";
-		}
-		return result;
-	}
-
-	static std::string ReadAndProcessInclude(const std::filesystem::path& fullPath,
-		const std::filesystem::path& basePath,
-		const std::string& iniPath,
-		const std::string& iniSection,
-		std::vector<std::filesystem::path>& includeDirs,
-		std::unordered_set<std::string>& visited,
-		std::vector<Effect::UIDefineInfo>& uiDefines,
-		int depth)
-	{
-		std::string canonical = fullPath.string();
-		visited.insert(canonical);
-
-		std::ifstream file(fullPath, std::ios::binary | std::ios::ate);
-		if (!file.is_open())
-			return "";
-
-		auto size = file.tellg();
-		if (size < 0)
-			return "";
-		file.seekg(0, std::ios::beg);
-
-		std::string content(static_cast<size_t>(size), '\0');
-		if (!file.read(content.data(), size))
-			return "";
-
-		Util::ShaderPatches::Apply(fullPath.filename().string().c_str(), content);
-		ConvertExtenderSyntax(content, basePath, uiDefines, iniPath, iniSection);
-
-		auto parentDir = fullPath.parent_path();
-		if (std::find(includeDirs.begin(), includeDirs.end(), parentDir) == includeDirs.end())
-			includeDirs.push_back(parentDir);
-
-		auto expanded = InlineIncludes(content, basePath, iniPath, iniSection, includeDirs, visited, uiDefines, depth);
-		visited.erase(canonical);
-		return expanded;
-	}
-
 	PresetInclude::PresetInclude(const std::filesystem::path& a_basePath, std::vector<Effect::UIDefineInfo>& a_uiDefines, const std::string& a_iniPath, const std::string& a_iniSection) :
-		basePath(a_basePath), uiDefines(a_uiDefines), iniPath(a_iniPath), iniSection(a_iniSection) {}
+		basePath(a_basePath), uiDefines(a_uiDefines), iniPath(a_iniPath), iniSection(a_iniSection), sourceIncludes(a_basePath) {}
 
-	HRESULT PresetInclude::Open(D3D_INCLUDE_TYPE, LPCSTR pFileName, LPCVOID, LPCVOID* ppData, UINT* pBytes)
+	HRESULT PresetInclude::Open(D3D_INCLUDE_TYPE type, LPCSTR fileName, LPCVOID parent, LPCVOID* data, UINT* bytes)
 	{
-		std::string_view name(pFileName);
-		while (!name.empty() && (name.front() == '/' || name.front() == '\\'))
-			name.remove_prefix(1);
-
-		std::filesystem::path fullPath;
-		bool found = false;
-
-		auto baseCanonical = std::filesystem::weakly_canonical(basePath);
-		for (auto& dir : includeDirs) {
-			auto candidate = std::filesystem::weakly_canonical(dir / name);
-			auto [baseEnd, _] = std::mismatch(baseCanonical.begin(), baseCanonical.end(), candidate.begin(), candidate.end());
-			if (baseEnd != baseCanonical.end())
-				continue;
-			if (std::filesystem::exists(candidate)) {
-				fullPath = candidate;
-				found = true;
-				break;
+		*data = nullptr;
+		*bytes = 0;
+		const auto parentIt = openIncludes.find(parent);
+		LPCVOID original = nullptr;
+		UINT size = 0;
+		const auto result = sourceIncludes.Open(type, fileName, parentIt != openIncludes.end() ? parentIt->second.original : parent, &original, &size);
+		if (FAILED(result))
+			return result;
+		try {
+			std::string content(static_cast<const char*>(original), size);
+			Util::ShaderPatches::Apply(fileName, content);
+			EffectSourceCompatibility::PatchInteriorTimeOfDayMacro(content);
+			ConvertExtenderSyntax(content, basePath, uiDefines, iniPath, iniSection);
+			StripStringifyDefines(content, stringifyMacros);
+			if (content.size() > UINT_MAX) {
+				sourceIncludes.Close(original);
+				return E_OUTOFMEMORY;
 			}
-		}
-
-		if (!found) {
-			auto candidate = std::filesystem::weakly_canonical(basePath / name);
-			auto [baseEnd, _] = std::mismatch(baseCanonical.begin(), baseCanonical.end(), candidate.begin(), candidate.end());
-			if (baseEnd != baseCanonical.end()) {
-				logger::warn("[ENBEXTENDER] Include path escapes base directory: '{}'", std::string(name));
-				auto* buf = new char[1];
-				buf[0] = '\n';
-				*ppData = buf;
-				*pBytes = 1;
-				return S_OK;
-			}
-			fullPath = candidate;
-		}
-
-		std::ifstream file(fullPath, std::ios::binary | std::ios::ate);
-		if (!file.is_open()) {
-			logger::debug("[ENBEXTENDER] Include file not found: '{}' (resolved: '{}')", std::string(name), fullPath.string());
-			auto* buf = new char[1];
-			buf[0] = '\n';
-			*ppData = buf;
-			*pBytes = 1;
+			auto buffer = std::make_unique<char[]>(content.size() + 1);
+			memcpy(buffer.get(), content.data(), content.size());
+			buffer[content.size()] = '\0';
+			const auto pointer = buffer.get();
+			openIncludes.emplace(pointer, IncludeData{ std::move(buffer), original });
+			*data = pointer;
+			*bytes = static_cast<UINT>(content.size());
 			return S_OK;
+		} catch (...) {
+			sourceIncludes.Close(original);
+			return E_FAIL;
 		}
-
-		auto size = file.tellg();
-		if (size < 0)
-			return E_FAIL;
-		file.seekg(0, std::ios::beg);
-
-		std::string content(static_cast<size_t>(size), '\0');
-		if (!file.read(content.data(), size))
-			return E_FAIL;
-
-		Util::ShaderPatches::Apply(pFileName, content);
-		ConvertExtenderSyntax(content, basePath, uiDefines, iniPath, iniSection);
-		StripStringifyDefines(content, stringifyMacros);
-
-		auto parentDir = fullPath.parent_path();
-		if (std::find(includeDirs.begin(), includeDirs.end(), parentDir) == includeDirs.end())
-			includeDirs.push_back(parentDir);
-
-		auto* buf = new char[content.size()];
-		memcpy(buf, content.data(), content.size());
-		*ppData = buf;
-		*pBytes = static_cast<UINT>(content.size());
-		return S_OK;
 	}
 
-	HRESULT PresetInclude::Close(LPCVOID pData)
+	HRESULT PresetInclude::Close(LPCVOID data)
 	{
-		delete[] static_cast<const char*>(pData);
+		const auto it = openIncludes.find(data);
+		if (it == openIncludes.end())
+			return E_INVALIDARG;
+		sourceIncludes.Close(it->second.original);
+		openIncludes.erase(it);
 		return S_OK;
 	}
 
-	/** @brief ENB Extender's preset file slots, as exported by KiENBExtender.dll. */
 	enum class KiCompileFileIndex : uint32_t
 	{
 		None,
@@ -1227,7 +1122,6 @@ namespace ENBExtender
 
 	using KiCompileFn = HRESULT (*)(KiCompileFileIndex, ID3DBlob**, ID3DBlob**);
 
-	/** @brief Maps an effect file name to its ENB Extender compile slot, if it has one. */
 	static std::optional<KiCompileFileIndex> GetKiCompileFileIndex(std::string_view effectName)
 	{
 		static constexpr std::pair<std::string_view, KiCompileFileIndex> slots[] = {
@@ -1336,14 +1230,14 @@ namespace ENBExtender
 		auto effectName = effectPath.filename().string();
 		auto index = GetKiCompileFileIndex(effectName);
 		if (!index) {
-			error = fmt::format("Encrypted effect '{}' has no ENB Extender compile slot", effectName);
+			error = I18n::GetSingleton()->Format("feature.effects11.error.encrypted_slot", { { "file", effectName } }, "Encrypted effect '{file}' has no ENB Extender compile slot");
 			return false;
 		}
 
 		auto* module = GetModuleHandleW(L"KiENBExtender");
 		auto compile = module ? reinterpret_cast<KiCompileFn>(GetProcAddress(module, "ENBExt_Compile")) : nullptr;
 		if (!compile) {
-			error = "Encrypted preset: requires KiLoader and ENB Extender (KiENBExtender.dll)";
+			error = T("feature.effects11.error.encrypted_dependency", "Encrypted preset: requires KiLoader and ENB Extender (KiENBExtender.dll)");
 			return false;
 		}
 
@@ -1352,7 +1246,7 @@ namespace ENBExtender
 		std::error_code ec;
 		const bool redirecting = !std::filesystem::equivalent(effectPath.parent_path(), rootSeries, ec);
 		if (redirecting && !InstallCompileRedirect(module)) {
-			error = "Encrypted preset: this ENB Extender version only loads presets from the game folder's enbseries";
+			error = T("feature.effects11.error.encrypted_redirect", "Encrypted preset: this ENB Extender version only loads presets from the game folder's enbseries");
 			return false;
 		}
 		CompileRedirect redirect{ rootSeries.native(), std::filesystem::absolute(effectPath.parent_path()).native() };
@@ -1365,7 +1259,7 @@ namespace ENBExtender
 			hr = compile(*index, code.put(), errors.put());
 		}
 		if (redirecting && !redirect.opens) {
-			error = "Encrypted preset: ENB Extender did not read the selected preset's files, so it only loads presets from the game folder's enbseries";
+			error = T("feature.effects11.error.encrypted_redirect_unused", "Encrypted preset: ENB Extender did not read the selected preset's files, so it only loads presets from the game folder's enbseries");
 			return false;
 		}
 		if (FAILED(hr) || !code) {
@@ -1374,12 +1268,12 @@ namespace ENBExtender
 				error.assign(text, strnlen(text, errors->GetBufferSize()));
 			}
 			if (error.empty())
-				error = fmt::format("ENB Extender compile failed ({:#x})", static_cast<uint32_t>(hr));
+				error = I18n::GetSingleton()->Format("feature.effects11.error.extender_compile", { { "code", std::format("{:#x}", static_cast<uint32_t>(hr)) } }, "ENB Extender compile failed ({code})");
 			return false;
 		}
 
 		if (FAILED(D3DX11CreateEffectFromMemory(code->GetBufferPointer(), code->GetBufferSize(), 0, globals::d3d::device, effect.put()))) {
-			error = "Failed to create effect from ENB Extender output";
+			error = T("feature.effects11.error.extender_create", "Failed to create effect from ENB Extender output");
 			return false;
 		}
 		return true;
@@ -1433,7 +1327,6 @@ namespace ENBExtender
 		return normalized;
 	}
 
-	/** @brief Collects the normalized keys of one ini section (case-insensitive section match). */
 	static std::unordered_set<std::string> ReadIniSectionKeys(const std::filesystem::path& iniPath, const std::string& section)
 	{
 		std::unordered_set<std::string> keys;
@@ -1449,10 +1342,10 @@ namespace ENBExtender
 				inSection = close != std::string::npos && _stricmp(line.substr(1, close - 1).c_str(), section.c_str()) == 0;
 				continue;
 			}
-			auto equals = line.find('=');
-			if (!inSection || equals == std::string::npos)
+			auto eq = line.find('=');
+			if (!inSection || eq == std::string::npos)
 				continue;
-			std::string key = line.substr(0, equals);
+			std::string key = line.substr(0, eq);
 			Trim(key);
 			if (!key.empty())
 				keys.insert(NormalizeIniKey(key));
@@ -1460,7 +1353,6 @@ namespace ENBExtender
 		return keys;
 	}
 
-	/** @brief Group paths in declaration order, one per UIGroupBegin/End marker, starting with the root scope. */
 	static std::vector<std::string> CollectGroupScopes(Effect& effect)
 	{
 		std::vector<std::string> scopes{ std::string{} };
@@ -1518,7 +1410,6 @@ namespace ENBExtender
 			scopeIdOf[scope] = it->second;
 		}
 
-		// A scoped ini hit beats a root hit, which beats a miss
 		static constexpr uint8_t scopedHitCost = 0, rootHitCost = 1, missCost = 4;
 		const size_t varCount = vars.size(), scopeCount = scopes.size(), uniqueCount = uniqueScopes.size();
 		std::vector<uint8_t> cost(varCount * uniqueCount);

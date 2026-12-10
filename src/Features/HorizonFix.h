@@ -41,11 +41,14 @@ struct HorizonFix : Feature
 		return t == RE::BSShader::Type::Water || t == RE::BSShader::Type::Sky || t == RE::BSShader::Type::ImageSpace;
 	}
 	virtual std::string_view GetCategory() const override { return FeatureCategories::kWater; }
+	virtual inline bool SupportsVR() override { return true; }
+	/** @brief Explains a missing companion plugin after the SKSE plugin probe completes. */
+	const char* GetUnavailableMessage() const override;
 
 	/** @brief The subtitle under the feature's name in the settings header; no key features. */
 	virtual std::pair<std::string, std::vector<std::string>> GetFeatureSummary() override
 	{
-		return { T("feature.horizon_fix.description", "Community Shaders integration feature for Horizon Fix"), {} };
+		return { T("feature.horizon_fix.description", "{brand} integration feature for Horizon Fix"), {} };
 	}
 
 	virtual void DrawSettings() override;
@@ -100,6 +103,8 @@ private:
 	using GetWaterSkirtRimQualityFn = int (*)();
 	using ResetWaterSkirtRimQualityFn = void (*)();
 
+	/** @brief Companion plugin presence, probed once in PostPostLoad; the module list doesn't change after SKSE plugin load. */
+	std::optional<bool> companionPluginDetected;
 	/** @brief True while Exponential Height Fog is loaded, turned on, and not handed off to Effects 11. */
 	static bool IsHeightFogActive();
 
@@ -112,6 +117,7 @@ private:
 	// Exports of the companion plugin, resolved in PostPostLoad; each is null when the installed
 	// version predates it. A setter only counts together with its reset (and, for an INI-backed
 	// option, its getter), and its reset is non-null whenever it is.
+	/** @brief HorizonFix_GetFarWaterDistance from the companion plugin; null when its version predates the export. */
 	FarWaterDistanceFn farWaterDistanceFn = nullptr;
 	SetHorizonBandEnabledFn setHorizonBandEnabledFn = nullptr;
 	ResetHorizonBandFn resetHorizonBandFn = nullptr;

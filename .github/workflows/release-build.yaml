@@ -20,7 +20,7 @@ on:
                 required: false
                 default: true
             validate-shaders:
-                description: "Run HLSL shader validation for manual dispatch"
+                description: "Run HLSL shader/cache validation (required to publish artifacts)"
                 type: boolean
                 required: false
                 default: true
@@ -33,63 +33,62 @@ concurrency:
     cancel-in-progress: true
 
 jobs:
+    # Fallback for anything outside release-semantic.yaml's chained build
+    # (manual draft, workflow_dispatch, direct tag push, or a failed chain):
+    # skip rebuilding when the AIO archive is already attached.
+    check-existing:
+        name: Check for already-attached artifacts
+        if: github.event_name == 'release'
+        runs-on: ubuntu-latest
+        outputs:
+            needs-build: ${{ steps.check.outputs.needs-build }}
+        steps:
+            - name: Check release assets
+              id: check
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  GH_REPO: ${{ github.repository }}
+                  RELEASE_TAG: ${{ github.event.release.tag_name }}
+              run: |
+                  set -euo pipefail
+                  if gh release view "$RELEASE_TAG" --json assets -q '.assets[].name' 2>/dev/null | grep -q '_AIO-.*\.7z$'; then
+                    echo "AIO archive already attached to $RELEASE_TAG -- skipping rebuild."
+                    echo "needs-build=false" >> "$GITHUB_OUTPUT"
+                  else
+                    echo "No AIO archive on $RELEASE_TAG yet -- building."
+                    echo "needs-build=true" >> "$GITHUB_OUTPUT"
+                  fi
+
     build:
         name: Build
-        # Build on dispatch / tag push / a non-draft `release: created`, but NOT
-        # on `release: published`: the artifacts were already built and attached
-        # when the draft was created, so publishing must not rebuild.
-        if: github.event.action != 'published'
+        needs: [check-existing]
+        if: always() && !cancelled() && (github.event_name != 'release' || needs.check-existing.outputs.needs-build == 'true')
         uses: ./.github/workflows/_shared-build.yaml
         with:
             ref: ${{ github.ref }}
             repository: ${{ github.repository }}
             run-cpp: ${{ github.event_name != 'workflow_dispatch' || inputs.build-cpp == true }}
             run-shader-validation: ${{ github.event_name != 'workflow_dispatch' || inputs.validate-shaders == true }}
+            run-shader-tests: ${{ github.event_name != 'workflow_dispatch' || inputs.validate-shaders == true }}
             cache-key-suffix: ${{ inputs.cache-key-suffix || '' }}
-
-    feature-audit:
-        name: Feature Version Audit (Release)
-        if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release') && github.event.action != 'published'
-        runs-on: ubuntu-latest
-        continue-on-error: true
-        steps:
-            - name: Checkout code
-              uses: actions/checkout@v6
-              with:
-                  fetch-depth: 0
-                  submodules: recursive
-
-            - name: Setup Python
-              uses: actions/setup-python@v6
-              with:
-                  python-version: "3.11"
-
-            - name: Run feature version audit
-              run: |
-                  python tools/feature_version_audit.py --output feature-version-audit-latest.md
-                  cat feature-version-audit-latest.md
-
-            - name: Upload feature audit markdown
-              uses: actions/upload-artifact@v7
-              with:
-                  name: feature-version-audit
-                  path: feature-version-audit-latest.md
+            cache-artifacts: true
+            # Cache build only needs the release-parity (profile) pass.
+            run-full-config-validation: false
 
     release:
         name: Post Release for Draft, Manual Run, or Tag
-        needs: [build, feature-audit]
+        needs: [check-existing, build]
+        # Publishing requires the plugin and validated caches from this build.
         if: >
             always() && !cancelled() &&
             needs.build.outputs.cpp-built == 'true' &&
-            github.event.action != 'published' &&
+            needs.build.outputs.cache-validated == 'true' &&
             (github.event_name == 'workflow_dispatch' ||
              startsWith(github.ref, 'refs/tags/v') ||
              (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')))
-        runs-on: windows-2025
+        runs-on: ubuntu-latest
         outputs:
-            release_tag: ${{ steps.combined_notes.outputs.release_tag }}
-        permissions:
-            contents: write
+            release_tag: ${{ steps.resolve-tag.outputs.release_tag }}
         steps:
             - name: Ensure ref is a tag
               if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
@@ -100,111 +99,56 @@ jobs:
                     exit 1
                   fi
 
-            - name: Download dist artifacts
-              uses: actions/download-artifact@v7
-              with:
-                  name: dist-artifacts
-                  path: dist/
-
-            - name: Download feature audit artifact
-              continue-on-error: true
-              uses: actions/download-artifact@v7
-              with:
-                  name: feature-version-audit
-                  path: .
-
-            - name: Generate combined release notes
-              id: combined_notes
+            - name: Resolve release tag
+              id: resolve-tag
               shell: bash
-              # GH_TOKEN is required for `gh release view` — without it the
-              # call silently failed and the `||` fallback wrote an empty
-              # file, which then clobbered the existing release body when
-              # ncipollo updated it (this happened on v1.5.1).
-              #
-              # GH_REPO is required because this job downloads artifacts but
-              # never runs actions/checkout. Without it `gh` falls back to
-              # `git remote` to infer the repo and dies with "fatal: not a
-              # git repository" — which then mismatches the `release not
-              # found` fallback grep and aborts the whole step (this
-              # happened on v1.5.2: run 25871339509).
               env:
-                  GH_TOKEN: ${{ github.token }}
-                  GH_REPO: ${{ github.repository }}
+                  EVENT_NAME: ${{ github.event_name }}
+                  RELEASE_TAG: ${{ github.event.release.tag_name }}
+                  REF_NAME: ${{ github.ref_name }}
               run: |
                   set -euo pipefail
-
-                  if [ "${{ github.event_name }}" = "release" ]; then
-                    RELEASE_TAG="${{ github.event.release.tag_name }}"
+                  if [ "$EVENT_NAME" = "release" ]; then
+                    echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
                   else
-                    RELEASE_TAG="${{ github.ref_name }}"
+                    echo "release_tag=$REF_NAME" >> "$GITHUB_OUTPUT"
                   fi
 
-                  # Fetch existing body. If the release does not exist yet
-                  # (e.g. tag-push trigger before any release was created),
-                  # treat empty as acceptable. Any other failure is fatal so
-                  # we never clobber a real body with empty content.
-                  if gh release view "$RELEASE_TAG" --json body -q .body > auto-release-notes.md 2>/tmp/gh-err; then
-                    :
-                  else
-                    if grep -q 'release not found' /tmp/gh-err; then
-                      echo "Release $RELEASE_TAG does not exist yet; starting with empty body."
-                      : > auto-release-notes.md
-                    else
-                      echo "::error::Failed to fetch release body for $RELEASE_TAG:"
-                      cat /tmp/gh-err
-                      exit 1
-                    fi
-                  fi
+    attach:
+        name: Attach artifacts to release
+        needs: [release]
+        if: always() && !cancelled() && needs.release.result == 'success'
+        permissions:
+            contents: write
+            id-token: write
+            attestations: write
+        uses: ./.github/workflows/_attach-release-artifacts.yaml
+        with:
+            tag: ${{ needs.release.outputs.release_tag }}
+            draft: "true"
+        secrets:
+            token: ${{ secrets.GITHUB_TOKEN }}
 
-                  if [ -f feature-version-audit-latest.md ]; then
-                    # Strip any prior audit section so re-runs don't duplicate
-                    # it. Find the first "# Feature Version Audit" heading and
-                    # drop everything from the preceding "---" separator
-                    # onward.
-                    audit_line=$(grep -nx '# Feature Version Audit' auto-release-notes.md | head -1 | cut -d: -f1 || true)
-                    if [ -n "${audit_line:-}" ]; then
-                      sep_line=$(awk -v target="$audit_line" 'NR < target && /^---$/ { last = NR } END { print last }' auto-release-notes.md)
-                      if [ -n "${sep_line:-}" ]; then
-                        head -n $((sep_line - 1)) auto-release-notes.md > auto-release-notes.tmp
-                        mv auto-release-notes.tmp auto-release-notes.md
-                      fi
-                    fi
-                    echo -e "\n---\n\n" >> auto-release-notes.md
-                    cat feature-version-audit-latest.md >> auto-release-notes.md
-                  fi
-                  echo "body_file=auto-release-notes.md" >> $GITHUB_OUTPUT
-                  echo "release_tag=$RELEASE_TAG" >> $GITHUB_OUTPUT
-
-            - name: Create or Update Release
-              id: create_release
-              uses: ncipollo/release-action@v1
-              with:
-                  name: "Community Shaders ${{ steps.combined_notes.outputs.release_tag }}"
-                  draft: true
-                  omitDraftDuringUpdate: true
-                  tag: ${{ steps.combined_notes.outputs.release_tag }}
-                  # AIO is .7z when 7-Zip is found at configure time, .zip otherwise.
-                  artifacts: "${{ github.workspace }}/dist/*.zip,${{ github.workspace }}/dist/*.7z"
-                  bodyFile: ${{ steps.combined_notes.outputs.body_file }}
-                  generateReleaseNotes: false
-                  replacesArtifacts: true
-                  removeArtifacts: true
-                  allowUpdates: true
-
-    nexus-dry-run:
-        # Runs only on publish, independently of the build jobs (which are
-        # skipped on publish). Artifacts were already built and attached to the
-        # release when its draft was created, and nexus-upload downloads them
-        # from the release assets — so there is nothing to wait on and no rebuild.
-        # Stable tags only (no '-' in the tag name).
-        name: Nexus Upload (dry run)
+    nexus-upload:
+        # Stable tags only. Proceeds whether THIS run attached artifacts or
+        # check-existing found them already attached by the chained build.
+        name: Nexus Upload
+        needs: [check-existing, attach]
         if: >
+            always() && !cancelled() &&
             github.event_name == 'release' &&
             github.event.action == 'published' &&
-            !contains(github.event.release.tag_name, '-')
+            !contains(github.event.release.tag_name, '-') &&
+            (needs.attach.result == 'success' ||
+             (needs.check-existing.result == 'success' && needs.check-existing.outputs.needs-build == 'false'))
         uses: ./.github/workflows/nexus-upload.yaml
         with:
             tag: ${{ github.event.release.tag_name }}
-            dry_run: "true"
-        secrets:
-            UNEX_APIKEY: ${{ secrets.UNEX_APIKEY }}
+            # aio mode (the default) ships *_AIO-*.7z to the fork
+            # page (180419); leave artifact_pattern unset so it uses that default
+            # rather than the CORE archive. Real upload (dry_run=false): the
+            # reusable workflow skips a version already on Nexus, so re-runs are safe.
+            dry_run: "false"
+        # Nested reusable workflows don't auto-inherit repo secrets; inherit
+        # passes the UNEX_* set (cookie + API key) without enumerating each.
+        secrets: inherit

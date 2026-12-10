@@ -1,5 +1,8 @@
+#include "Common/BlurDither.hlsli"
 #include "Common/DummyVSTexCoord.hlsl"
 #include "Common/FrameBuffer.hlsli"
+#include "Common/Math.hlsli"
+#include "Common/ReverseZ.hlsli"
 #include "Common/SharedData.hlsli"
 
 #if defined(HORIZON_FIX)
@@ -11,7 +14,7 @@ namespace DepthOfField
 	// Scene depth above this is sky, which the blur and the fogged variant leave untouched
 #if defined(HORIZON_FIX)
 	// Only the depth clear itself: water past the far plane is folded just inside it
-	// (HorizonFix::FoldedDepth) and is blurred and fogged like the water in front of it
+	// (HorizonFix.hlsli) and is blurred and fogged like the water in front of it
 	static const float SkyDepth = HorizonFix::SkyDepthThreshold;
 #else
 	static const float SkyDepth = 0.999998987;
@@ -38,6 +41,8 @@ Texture2D<float> DepthTex : register(t2);
 Texture2D<float4> AvgDepthTex : register(t3);
 Texture2D<float4> MaskTex : register(t4);
 
+static const float DOF_DOWNSAMPLE_FACTOR = 4.0f;
+
 cbuffer PerGeometry : register(b2)
 {
 	float4 invScreenRes : packoffset(c0);  // inverse render target width and height in xy
@@ -50,10 +55,21 @@ cbuffer PerGeometry : register(b2)
 	float4 params7 : packoffset(c7);
 };
 
+float3 SampleBlurredWithSoftening(float2 uv, float2 pixelPos, float2 texelSize)
+{
+	float3 result = 0.0f;
+	[unroll] for (int i = 0; i < BlurDither::kSampleCount; i++)
+	{
+		result += BlurredTex.Sample(BlurredSampler, uv + BlurDither::GetOffset(pixelPos, i) * texelSize).xyz;
+	}
+
+	return result / (float)BlurDither::kSampleCount;
+}
+
 void CheckOffsetDepth(float2 center, float2 offset, inout float crossSection,
 	inout float totalDepth)
 {
-	float depth = DepthTex.Sample(DepthSampler, FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(invScreenRes.xy * offset + center));
+	float depth = FrameBuffer::ToStandardDepth(DepthTex.Sample(DepthSampler, FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(invScreenRes.xy * offset + center)));
 
 	float crossSectionDelta = 0;
 	if (depth > DepthOfField::SkyDepth) {
@@ -61,11 +77,6 @@ void CheckOffsetDepth(float2 center, float2 offset, inout float crossSection,
 	}
 	crossSection += crossSectionDelta;
 	totalDepth += depth;
-}
-
-float GetFinalDepth(float depth, float near, float far)
-{
-	return (2 * near * far) / ((far + near) - (depth * 2 - 1) * (far - near));
 }
 
 PS_OUTPUT main(PS_INPUT input)
@@ -76,7 +87,15 @@ PS_OUTPUT main(PS_INPUT input)
 	float2 imageTexCoord = invScreenRes.z > 0.5 ? adjustedTexCoord : input.TexCoord;
 
 	float3 imageColor = ImageTex.Sample(ImageSampler, imageTexCoord).xyz;
-	float3 blurColor = BlurredTex.Sample(BlurredSampler, imageTexCoord).xyz;
+	float3 blurColor;
+	[branch] if (params5.w > 0.5f)
+	{
+		blurColor = SampleBlurredWithSoftening(imageTexCoord, input.Position.xy, invScreenRes.xy * DOF_DOWNSAMPLE_FACTOR);
+	}
+	else
+	{
+		blurColor = BlurredTex.Sample(BlurredSampler, imageTexCoord).xyz;
+	}
 
 	float mask = 1;
 	float4 dofParams = params;
@@ -98,7 +117,7 @@ PS_OUTPUT main(PS_INPUT input)
 	}
 #	endif
 
-	float depthCC = DepthTex.Sample(DepthSampler, adjustedTexCoord);
+	float depthCC = FrameBuffer::ToStandardDepth(DepthTex.Sample(DepthSampler, adjustedTexCoord));
 
 	float crossSection = 0;
 	float avgDepth = depthCC;
@@ -132,7 +151,7 @@ PS_OUTPUT main(PS_INPUT input)
 			near = dofParams.z;
 			far = dofParams.w;
 		}
-		finalDepth = GetFinalDepth(depth, near, far);
+		finalDepth = Math::GetFinalDepth(depth, near, far);
 
 		float dofStrength = 0;
 #	if defined(DISTANT)

@@ -2,15 +2,14 @@
 #define __SHARED_DATA_DEPENDENCY_HLSL__
 
 #include "Common/FrameBuffer.hlsli"
+#include "Common/ReverseZ.hlsli"
 #include "Common/Spherical Harmonics/SphericalHarmonics.hlsli"
+#include "Common/TransientWindTypes.hlsli"
+#include "Common/VR.hlsli"
+#include "Common/WindFieldTypes.hlsli"
 
 namespace SharedData
 {
-	static const uint TonemapOwnerVanilla = 0;
-	static const uint TonemapOwnerPostProcessing = 1;
-	static const uint TonemapOwnerEffects11 = 2;
-	static const uint TonemapOwnerPostProcessingFallback = 3;
-
 	cbuffer SharedData : register(b5)
 	{
 		float4 WaterData[25];
@@ -32,19 +31,41 @@ namespace SharedData
 		bool InMapMenu;           // If the world/local map is open (note that the renderer is still deferred here)
 		bool HideSky;             // HideSky flag in WorldSpace, e.g. Blackreach
 		float MipBias;            // Offset to mip level for TAA sharpness
-		float WaterSystemHeight;  // TES::GetWaterHeight in camera-relative Z; -FLT_MAX when no water body found
+		float WaterSystemHeight;  // TES::GetWaterHeight at eye-0 in camera-relative Z; -FLT_MAX when no water body found (VR only)
 		uint PostWaterComposite;
 		uint ResetHistory;
 		uint TonemapOwner;
 		float4 AmbientSHR;
 		float4 AmbientSHG;
 		float4 AmbientSHB;
+		float4 VRFoveationData0;          // x=center coverage scale, y=feather, z=horizontal scale, w=SSR raymarch mode (0 off, 1 feathered, 2 hard cutoff)
+		float4 VRFoveationCenterOffsets;  // xy=left eye center offset, zw=right eye center offset
 		float4 HDRData;
 		float PreExposure;
 		float RcpPreExposure;
 		float PreviousPreExposure;
 		float PreExposureHistoryRatio;
+		float RefractionScale;
+		float3 pad1;
+		WindField::WindTuning WindFieldTuning;
+		float4 WindFieldAmbient;
+		float4 WindFieldPreviousAmbient;
+		WindField::Field WindFieldCurrent;
+		WindField::Field WindFieldPrevious;
+		WindField::Field WindFieldTransition;
+		WindField::Field WindFieldPreviousTransition;
+		float4 WindFieldTransitionData;  // x/y: current/previous blend, z: gust advection speed in units/s, w: reserved
+		float4 WindFieldSpringDebug;     // xy: field minimum, z: field size, w: maximum tilt radians
+		uint4 WindFieldActiveCounts;     // x/y: current/previous transient impulse counts, z/w: reserved
+		WindField::TransientWindSource WindFieldTransientImpulses[WindField::TransientImpulseCapacity];
+		WindField::TransientWindSource WindFieldPreviousTransientImpulses[WindField::TransientImpulseCapacity];
 	};
+
+	// Declared after the cbuffer: DXC otherwise drops its members out of the namespace
+	static const uint TonemapOwnerVanilla = 0;
+	static const uint TonemapOwnerPostProcessing = 1;
+	static const uint TonemapOwnerEffects11 = 2;
+	static const uint TonemapOwnerPostProcessingFallback = 3;
 
 	struct GrassLightingSettings
 	{
@@ -54,6 +75,7 @@ namespace SharedData
 		bool OverrideComplexGrassSettings;
 
 		float BasicGrassBrightness;
+		bool EnableWrappedLighting;
 		float ComplexGrassThreshold;
 		// Only read by the GRASS_OPTIMIZATIONS permutation, for grass drawn with an LOD mesh.
 		float MidLODBrightness;
@@ -62,6 +84,8 @@ namespace SharedData
 		float SubsurfaceBalance;
 		float CanopyOcclusion;
 		float ClumpShading;
+		bool EnableNewLightingModel;
+		float2 pad0;
 	};
 
 	struct CPMSettings
@@ -95,14 +119,25 @@ namespace SharedData
 
 	struct LightLimitFixSettings
 	{
+		uint EnableContactShadows;
+		uint ContactShadowMaxSteps;
+		float ContactShadowMaxDistance;
+		float ContactShadowLength;
+		float ContactShadowDepthThickness;
+		float ContactShadowMinIntensity;
+		uint ShadowMapSlots;  // total shadow map texture-array capacity
+		// Removing this shifts ClusterSize off its required 16-byte boundary and the GPU
+		// reads the cluster config from the wrong offsets. The C++ mirror has the same hole.
+		uint SunLitHair;  // 1: the forward hair pass reuses the directional shadow the deferred hair pass stored
+		// Cluster config (computed)
+		uint4 ClusterSize;
+		// Debug (last)
 		uint EnableLightsVisualisation;
 		uint LightsVisualisationMode;
-		float2 pad0;
-		uint4 ClusterSize;
-		uint EnableLocalShadows;
-		uint LocalShadowSamples;
-		float LocalShadowFilterRadius;
-		float LocalShadowTexelSize;
+		uint EnableParticleContactShadows;
+		uint ClusteredLightCount;
+		float SoftShadowScale;
+		uint3 pad0;
 	};
 
 	struct WetnessEffectsSettings
@@ -118,6 +153,7 @@ namespace SharedData
 		float MaxRainWetness;
 		float MaxPuddleWetness;
 		float MaxShoreWetness;
+		float GrassWetnessRoughness;
 
 		uint ShoreRange;
 		float PuddleRadius;
@@ -125,7 +161,7 @@ namespace SharedData
 		float PuddleMinWetness;
 
 		float MinRainWetness;
-		float SkinWetness;
+		float HairWetness;
 		float WeatherTransitionSpeed;
 		bool EnableRaindropFx;
 
@@ -147,6 +183,20 @@ namespace SharedData
 		float RippleRadius;
 		float RippleBreadth;
 		float RippleLifetimeRcp;
+
+		uint EnableCharacterRainSpots;
+		float CharacterSpotDensity;
+		float CharacterSpotRadius;
+		float CharacterSpotStrength;
+		float CharacterSpotRoughness;
+		float CharacterSpotNormalStrength;
+		uint CharacterSpotDebug;
+		float CharacterCoatIntensity;
+		float CharacterWetSheen;
+		float CharacterRainActivityMultiplier;
+		float CharacterDryTime;
+		uint EnableWeaponRainDrops;
+
 		float WallRainDensity;
 
 		float WallRainDropSize;
@@ -158,6 +208,10 @@ namespace SharedData
 		float WallRainDarkening;
 		bool EnableWallRain;
 		float WallRainTrailLength;
+
+		float CharacterImpactIntensity;
+		float CharacterRetainedWetness;
+		float2 CharacterStatePadding;
 	};
 
 	struct SkylightingSettings
@@ -175,14 +229,52 @@ namespace SharedData
 
 		float MinDiffuseVisibility;
 		float MinSpecularVisibility;
-		uint AccumulateOcclusion;  // 0 on zenith frames, whose capture is not a sky visibility sample
-		uint pad0;
+		uint ProbeDataReady;
+		uint ShadowDataAvailable;
+		uint3 ArrayDims;
+		float ProbeArrayWorldSize;
+
+		uint Enabled;
+		uint AccumulateOcclusion;
+		uint2 pad0;
+
+		uint SliceStart;
+		uint SliceCount;
+		uint2 pad1;
 	};
 
 	struct CloudShadowsSettings
 	{
 		float Opacity;
 		float3 pad0;
+	};
+
+	struct CloudRelightSettings
+	{
+		uint enabled;
+		float cloudRelightMix;
+		float cloudOriginalMix;
+		float silverLiningMix;
+
+		float silverLiningSpread;
+		float3 celestialLightWeights;
+	};
+
+	struct ProceduralSunSettings
+	{
+		uint enabled;
+		float sunDiskCos;
+		float diskIntensity;
+		float edgeSoftness;
+
+		uint haloEnabled;
+		float sunHaloCos;
+		float haloIntensity;
+		float haloFalloff;
+
+		float cloudOcclusionStrength;
+		float sunQuadModelRadius;
+		float2 pad0;
 	};
 
 	struct LODBlendingSettings
@@ -255,27 +347,92 @@ namespace SharedData
 		float Strength;      // [0, 1.0] The inverse blend weight of the effect
 	};
 
-	struct LinearLightingSettings
+	struct CSUtilitySettings
 	{
-		uint isMainOrLoadingMenu;
-		float diffuseGamma;
+		float skyBrightness;
+		float ambientLightMult;
 		float directionalLightMult;
 		float pointLightMult;
-		float ambientMult;
+		float linearPointLightMult;
+		float spotlightMult;
+		float linearSpotlightMult;
+		float omnidirectionalBulbMult;
+		float linearOmnidirectionalBulbMult;
+		float waterBrightness;
+		float waterReflectionAmount;
+		float waterRefractionAmount;
+		float waterSunSpecularMultiplier;
+		float waterWaveAmplitude;
+		float waterFresnelMin;
+		float waterFresnelMax;
+		float waterMuddiness;
+		float emitColorMult;
 		float glowmapMult;
 		float effectLightingMult;
-		float membraneEffectMult;
-		float bloodEffectMult;
-		float projectedEffectMult;
-		float deferredEffectMult;
-		float otherEffectMult;
-		float particleEffectMult;
-		float lightSpriteEffectMult;
-		float fireEffectMult;
-		float fireEffectCurve;
+		float skyGammaOffset;
+		float fogGammaOffset;
+		float fogAlphaGammaOffset;
+		float waterGammaOffset;
+		float vlGammaOffset;
+		float waterCausticsStrength;
+		float waterCausticsTiling;
+		float waterCausticsSpeed;
+		float waterCausticsDispersion;
+		float waterParallaxStrength;
+		float skySaturation;
+		uint waterParallaxQuality;
+		float cloudBrightness;
+		float cloudSaturation;
+		float cloudGammaOffset;
+		float fogIntensity;
+		float vlIntensity;
+		float sunGlareIntensity;
+		uint useAmbientEffectLighting;
+		float skyStaticTransparency;
+		float effectBrightness;
+		float skyStaticBrightness;
+		float fogSaturation;
+		float vlSaturation;
+		float2 ambientLightColor;
+		float2 directionalLightColor;
+		float2 pointLightColor;
+		float2 linearPointLightColor;
+		float2 spotlightColor;
+		float2 linearSpotlightColor;
+		float2 omnidirectionalBulbColor;
+		float2 linearOmnidirectionalBulbColor;
+		float2 emitColor;
+		float2 glowmapColor;
+		float2 effectLightingColor;
+		float2 effectColor;
+		float2 skyStaticColor;
+		float2 sunGlareColor;
+		float waterSaturation;
+		float padding;
+		float2 sceneColor;
+	};
+
+	struct WindSettings
+	{
+		uint windFieldDebugEnabled;
+		uint windFieldDebugView;
+		float2 padding;
+	};
+
+	struct LinearLightingSettings
+	{
+		uint enableLinearLighting;
+		uint enableACEScg;
+		uint isDirLightLinear;
+		float dirLightMult;
+		float diffuseGamma;
 		float diffuseCurve;
 		float diffuseWhiteReflectance;
-		float2 pad;
+		float conversionSaturation;
+		float3 effectLightingColor;
+		float ambientMult;
+		float3 skyStaticsColor;
+		float pad;
 	};
 
 	struct ENBSettings
@@ -302,11 +459,13 @@ namespace SharedData
 		float ProceduralSunHaloIntensity;
 		uint UseProceduralGradientWeights;
 		float ProceduralGradientWeightCurve;
-
 		float LightSpriteCurve;
+		uint EnableParticle;
 		float ProceduralSunHaloFalloff;
 		float ProceduralSunRadianceLimit;
-		float pad1;
+
+		float SkyScaleMultiplier;
+		float3 pad1;
 
 		float ParticleIntensity;
 		float ParticleLightingInfluence;
@@ -320,6 +479,21 @@ namespace SharedData
 
 		float VolumetricRaysDesaturation;
 		float3 VolumetricRaysColorFilter;
+
+		uint EnableWater;
+		float WaterWavesAmplitude;
+		float WaterMuddiness;
+		float WaterSunLightingMultiplier;
+
+		float WaterSunSpecularMultiplier;
+		float WaterFresnelMin;
+		float WaterFresnelMax;
+		float WaterFresnelMultiplier;
+
+		float WaterReflectionAmount;
+		float WaterPad0;
+		float WaterPad1;
+		float WaterPad2;
 
 		uint EnableCloudsScattering;
 		float SkyScatteringIntensity;
@@ -365,23 +539,19 @@ namespace SharedData
 
 		float MasserBillboardTan;
 		float SecundaBillboardTan;
-		float SkyScaleMultiplier;
 		float SkyScatteringPad0;
+		float SkyScatteringPad1;
 
-		uint EnableWater;
-		float WaterWavesAmplitude;
-		float WaterMuddiness;
-		float WaterSunLightingMultiplier;
+		float3 VolumetricFogColorFilter;
+		float VolumetricFogIntensity;
 
-		float WaterSunSpecularMultiplier;
-		float WaterFresnelMin;
-		float WaterFresnelMax;
-		float WaterFresnelMultiplier;
+		float VolumetricFogCurve;
+		float VolumetricFogOpacity;
+		float VolumetricFogShadowAmount;
+		uint VolumetricFogEnableLighting;
 
-		float WaterReflectionAmount;
-		float WaterPad0;
-		float WaterPad1;
-		float WaterPad2;
+		float3 VolumetricRaysSkyColor;
+		uint VolumetricFogEnableShadows;
 
 		float StarsCurve;
 		float StarsIntensity;
@@ -394,19 +564,7 @@ namespace SharedData
 		float AuroraIntensity;
 
 		float AuroraCurve;
-		uint FixBlackCrush;
-		float2 NightSkyPad0;
-
-		float3 VolumetricFogColorFilter;
-		float VolumetricFogIntensity;
-
-		float VolumetricFogCurve;
-		float VolumetricFogOpacity;
-		float VolumetricFogShadowAmount;
-		uint VolumetricFogEnableLighting;
-
-		float3 VolumetricRaysSkyColor;
-		uint VolumetricFogEnableShadows;
+		float3 NightSkyPad;
 
 		uint VolumetricRaysSampleCount;
 		uint GameVolumetricRaysDisableDithering;
@@ -475,11 +633,33 @@ namespace SharedData
 		float volumetricFogScatteringDistribution;
 		float volumetricFogExtinctionScale;
 		float volumetricLocalLightScatteringIntensity;
+		uint useVanillaFogSettings;
+		float vanillaFogMaxOpacity;
+		float vanillaFogDensity;
+		float vanillaFogNear;
+		float vanillaFogFar;
+		float vanillaFogPower;
+		float vanillaFogStrength;
+		float3 pad0;
+		float4 vanillaFogNearColor;
+		float4 vanillaFogFarColor;
+		float fogLightingInfluence;
+		float distanceHazeMaxOpacity;
+		float distanceHazeStartDistance;
+		float distanceHazeFadeDistance;
 		float volumetricFogNoiseScale;
 		float volumetricFogNoiseThreshold;
-		float pad3;
+		float2 pad3;
 		float3 volumetricFogNoiseVelocity;
-		float pad0;
+		uint volumetricFogNoiseType;
+		uint mistsEnabled;
+		float mistStrength;
+		float mistRange;
+		float mistSize;
+		float mistDriftSpeed;
+		uint mistFollowWind;
+		float mistWindMultiplier;
+		float pad5;
 		float4 originalFogColorOverride;
 	};
 
@@ -491,6 +671,16 @@ namespace SharedData
 		uint pad;
 	};
 
+	struct FoliageLightingSettings
+	{
+		uint EnableFoliageScattering;
+		uint EnableFoliageAmbientBoost;
+		uint EnableFoliageAmbientFlip;
+		float FoliageAmbientAmount;
+		uint EnableGrassScattering;
+		uint3 pad;
+	};
+
 	struct SkinData
 	{
 		float4 skinParams;
@@ -500,6 +690,53 @@ namespace SharedData
 		float4 fuzzParams;
 		float4 physicalParams;
 		float4 wetParams;
+	};
+
+	struct VanillaFresnelSettings
+	{
+		uint Enable;
+		uint EnableGGX;
+		uint EnableGGXOnGrass;
+		uint EnableDynamicCubemapsConversion;
+		uint EnableEyeSpecialHandling;
+		float RoughnessMultiplier;
+		float SpecularRoughnessBlend;
+		float BaseF0Multiplier;
+		float MinF0;
+		float CubemapToF0Multiplier;
+		float ComplexMaterialF0Multiplier;
+		float pad;
+	};
+
+	struct BloomSettings
+	{
+		uint Enabled;
+		float EnhancementIntensity;
+		float HaloRadius;
+		float HaloSpread;
+
+		float BloomSaturation;
+		float3 BloomTint;
+		float CompressionThreshold;
+		float CompressionCeiling;
+		float2 pad;
+	};
+
+	struct PostProcessingSettings
+	{
+		uint DisableVanillaTonemapping;
+		uint3 pad0;
+	};
+
+	struct GrassCollisionData
+	{
+		float2 PosOffset;
+		uint2 ArrayOrigin;
+		float2 PreviousPosOffset;
+		uint2 PreviousArrayOrigin;
+		float CompressionHeight;
+		float MaximumCompressibleGrassHeight;
+		float2 pad0;
 	};
 
 	struct HorizonFixSettings
@@ -530,7 +767,7 @@ namespace SharedData
 
 		// GENERAL
 		uint enabled;  //
-		float pad;
+		uint directionalLightEnabled;
 		float vanillaMix;
 
 		// WORLD
@@ -598,28 +835,74 @@ namespace SharedData
 		uint Enable;
 		float MotionStretch;
 		float MotionTransparency;
-		float pad0;
+		float WindInfluence;
 		float4 TextureBounds;
 		float2 TextureRadiusScale;
+		float FallSpeed;
+		float WindResponseSeconds;
+		float CurtainStrength;
+		float CurtainScale;
 		float2 pad1;
 	};
 
-	struct ProceduralSunSettings
+#if defined(SNOW_COVER) && (defined(PSHADER) || defined(COMPUTESHADER))
+	struct SnowCoverSettings
 	{
-		uint enabled;
-		float sunDiskCos;
-		float diskIntensity;
-		float edgeSoftness;
+		float Month;
+		float TimeSnowing;
+		float SnowingDensity;
+		float SeasonalAltitude;
 
-		uint haloEnabled;
-		float sunHaloCos;
-		float haloIntensity;
-		float haloFalloff;
+		uint EnableExpensiveFoliage;
+		float SnowHeightOffset;
+		uint2 pad;
 
-		float cloudOcclusionStrength;
-		float sunQuadModelRadius;
-		float2 pad0;
+		float RooftopSnow;
+		float RooftopHeight;
+		float RooftopExposure;
+		uint rooftopPad;
+
+		uint EnableSnowCover;
+		uint AffectGrassTint;
+		uint AffectTreeTint;
+		float FoliageHeightOffset;
+
+		float UVScale;
+		float peakMainAngle;
+		float peakAltAngle;
+		float minAngle;
+
+		float maxAngle;
+		float mainSpec;
+		float altSpec;
+		float mapZscale;
+
+		float2 mapScale;
+		float2 mapOffset;
+
+		float4 Glint;
+		float4 MainTint;
+		float4 AltTint;
+
+		float BlendSmoothness;
+		float WeatherFadeStart;
+		float WeatherFadeEnd;
+		float ObjectFadeStart;
+
+		float ObjectFadeEnd;
+		float ObjectFadeAmount;
+		uint2 pad2;
+
+		uint FireMeltCount;
+		float FireMeltStrength;
+		float FireMeltRadiusScale;
+		uint pad3;
+		float4 FireMeltSpheres[8];
+		int2 LandscapeGridOrigin;
+		uint LandscapeGridWidth;
+		uint LandscapeMaterialMode;
 	};
+#endif
 
 	struct ProceduralAuroraSettings
 	{
@@ -650,62 +933,101 @@ namespace SharedData
 		WetnessEffectsSettings wetnessEffectsSettings;
 		SkylightingSettings skylightingSettings;
 		CloudShadowsSettings cloudShadowsSettings;
+		CloudRelightSettings cloudRelightSettings;
+		ProceduralSunSettings proceduralSunSettings;
 		LODBlendingSettings lodBlendingSettings;
 		HairSpecularSettings hairSpecularSettings;
 		TerrainVariationSettings terrainVariationSettings;
 		IBLSettings iblSettings;
 		ExtendedTranslucencySettings extendedTranslucencySettings;
+		CSUtilitySettings csUtilitySettings;
+		WindSettings windSettings;
 		LinearLightingSettings linearLightingSettings;
 		ENBSettings enbSettings;
 		TerrainBlendingSettings terrainBlendingSettings;
 		ExponentialHeightFogSettings exponentialHeightFogSettings;
 		TruePBRSettings truePBRSettings;
+		FoliageLightingSettings foliageLightingSettings;
 		SkinData skinData;
+		VanillaFresnelSettings vanillaFresnelSettings;
+		BloomSettings bloomSettings;
+		PostProcessingSettings postProcessingSettings;
+		GrassCollisionData grassCollisionData;
 		HorizonFixSettings horizonFixSettings;
 		PhysSkyData physSkyData;
 		RainRefractionSettings rainRefractionSettings;
 		ViewAtmosphereSettings viewAtmosphereSettings;
-		ProceduralSunSettings proceduralSunSettings;
 		ProceduralAuroraSettings proceduralAuroraSettings;
+#if defined(SNOW_COVER) && (defined(PSHADER) || defined(COMPUTESHADER))
+		SnowCoverSettings snowCoverSettings;
+#endif
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);
 
-	// Get a int3 to be used as texture sample coord. [0,1] in uv space
-	int3 ConvertUVToSampleCoord(float2 uv)
+	/**
+	 * @brief Dynamic-resolution adjusted UV for a per-eye mono UV, for callers that need the texel
+	 * grid (Gather footprints, bilinear weights). Point loads use ConvertUVToSampleCoord.
+	 */
+	float2 ConvertUVToSampleUV(float2 uv, uint a_eyeIndex)
 	{
-		uv = FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(uv);
-		return int3(uv * BufferDim.xy, 0);
+		uv = Stereo::ConvertToStereoUV(uv, a_eyeIndex);
+		return FrameBuffer::GetDynamicResolutionAdjustedScreenPosition(uv);
+	}
+
+	// Get a int3 to be used as texture sample coord. [0,1] in uv space
+	int3 ConvertUVToSampleCoord(float2 uv, uint a_eyeIndex)
+	{
+		return int3(ConvertUVToSampleUV(uv, a_eyeIndex) * BufferDim.xy, 0);
 	}
 
 	// Get a raw depth from the depth buffer. [0,1] in uv space
-	float GetDepth(float2 uv)
+	float GetDepth(float2 uv, uint a_eyeIndex = 0)
 	{
-		return DepthTexture.Load(ConvertUVToSampleCoord(uv)).x;
+		return DepthTexture.Load(ConvertUVToSampleCoord(uv, a_eyeIndex)).x;
 	}
 
 	float GetScreenDepth(float depth)
 	{
+#ifdef REVERSE_Z
+#	if defined(PSHADER) || defined(VSHADER)
+		if (!FrameBuffer::IsReverseProjection())
+			return (CameraData.w / (-depth * CameraData.z + CameraData.x));
+#	endif
+		return (CameraData.w / (depth * CameraData.z + CameraData.y));
+#else
 		return (CameraData.w / (-depth * CameraData.z + CameraData.x));
+#endif
 	}
 
 	float4 GetScreenDepths(float4 depths)
 	{
+#ifdef REVERSE_Z
+#	if defined(PSHADER) || defined(VSHADER)
+		if (!FrameBuffer::IsReverseProjection())
+			return (CameraData.w / (-depths * CameraData.z + CameraData.x));
+#	endif
+		return (CameraData.w / (depths * CameraData.z + CameraData.y));
+#else
 		return (CameraData.w / (-depths * CameraData.z + CameraData.x));
+#endif
 	}
 
-	float GetScreenDepth(float2 uv)
+	float GetScreenDepth(float2 uv, uint a_eyeIndex = 0)
 	{
-		float depth = GetDepth(uv);
+		float depth = GetDepth(uv, a_eyeIndex);
 		return GetScreenDepth(depth);
 	}
 
 	// Returns water data for the tile containing worldPosition (camera-relative XY).
-	float4 GetWaterData(float3 worldPosition)
+	// The .w component (water surface height) is stored in C++ as camera-relative Z of
+	// eye 0 (left eye).  Pass eyeIndex to have .w corrected into the current eye's
+	// camera-relative frame; defaults to 0 (no correction, backwards-compatible).
+	float4 GetWaterData(float3 worldPosition, uint eyeIndex = 0)
 	{
 		// floor keeps negative coordinates and cell borders exact
-		float2 absolutePosition = worldPosition.xy + FrameBuffer::CameraPosAdjust.xy;
-		int2 cellInt = (int2)(floor(absolutePosition / 4096.0) - floor(FrameBuffer::CameraPosAdjust.xy / 4096.0)) + 2;  // 5x5 cell grid
+		float2 absolutePosition = worldPosition.xy + FrameBuffer::CameraPosAdjust[0].xy;
+		int2 cellInt = (int2)(floor(absolutePosition / 4096.0) - floor(FrameBuffer::CameraPosAdjust[0].xy / 4096.0)) + 2;  // 5x5 cell grid
 
 		uint waterTile = (uint)clamp(cellInt.x + (cellInt.y * 5), 0, 24);  // remap xy to 0-24
 
@@ -713,6 +1035,12 @@ namespace SharedData
 
 		[flatten] if (cellInt.x < 5 && cellInt.x >= 0 && cellInt.y < 5 && cellInt.y >= 0)
 			waterData = WaterData[waterTile];
+
+#if defined(VR)
+		// Correct .w from eye-0 camera-relative Z to the current eye's camera-relative Z.
+		// No-op when eyeIndex == 0 (both terms are identical).
+		waterData.w += FrameBuffer::CameraPosAdjust[0].z - FrameBuffer::CameraPosAdjust[eyeIndex].z;
+#endif
 
 		return waterData;
 	}

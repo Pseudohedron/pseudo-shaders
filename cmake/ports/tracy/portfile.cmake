@@ -4,8 +4,6 @@ vcpkg_from_github(
     REF 20a293b3575118b15a33f5cdea8866df1fb07b64
     SHA512 f008a750f58733236ef32799383f17745d7dd72ae54f35b12cfb06f05792a80e7e3db728ed34a2dac396b6bb026317ec45c327c8a3da12190c6f7442d11d40cd
     HEAD_REF master
-    PATCHES
-        build-tools.patch
 )
 
 vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS
@@ -17,12 +15,7 @@ vcpkg_check_features(OUT_FEATURE_OPTIONS FEATURE_OPTIONS
         crash-handler TRACY_NO_CRASH_HANDLER
 )
 
-vcpkg_check_features(OUT_FEATURE_OPTIONS TOOLS_OPTIONS
-    FEATURES
-        cli-tools VCPKG_CLI_TOOLS
-        gui-tools VCPKG_GUI_TOOLS
-)
-
+set(TOOLS_OPTIONS "")
 if("cli-tools" IN_LIST FEATURES OR "gui-tools" IN_LIST FEATURES)
     vcpkg_find_acquire_program(PKGCONFIG)
     list(APPEND TOOLS_OPTIONS "-DPKG_CONFIG_EXECUTABLE=${PKGCONFIG}")
@@ -47,8 +40,19 @@ vcpkg_cmake_configure(
         LEGACY
 )
 vcpkg_cmake_install()
+
 vcpkg_copy_pdbs()
 vcpkg_cmake_config_fixup(PACKAGE_NAME Tracy CONFIG_PATH lib/cmake/Tracy)
+
+# Public headers reach ../common and ../client by relative path; forward via thin
+# <Tracy/*.hpp> wrappers instead of copying so those relative includes keep resolving.
+file(MAKE_DIRECTORY "${CURRENT_PACKAGES_DIR}/include/Tracy")
+foreach(header IN ITEMS Tracy.hpp TracyC.h TracyD3D11.hpp)
+    file(
+        WRITE "${CURRENT_PACKAGES_DIR}/include/Tracy/${header}"
+        "#pragma once\n#include \"../tracy/tracy/${header}\"\n"
+    )
+endforeach()
 
 function(tracy_copy_tool tool_name tool_dir)
     vcpkg_copy_tools(

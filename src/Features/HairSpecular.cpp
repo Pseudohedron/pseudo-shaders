@@ -1,7 +1,9 @@
 #include "HairSpecular.h"
 
 #include "../I18n/I18n.h"
+#include "../Utils/UI.h"
 #include "Utils/D3D.h"
+#include "Utils/MathUtils.h"
 #include "Utils/Serialize.h"
 #include <DirectXTex.h>
 
@@ -29,8 +31,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 
 void HairSpecular::DrawSettings()
 {
-	ImGui::Checkbox(T(TKEY("enabled"), "Enabled"), (bool*)&settings.Enabled);
-	ImGui::Combo(T(TKEY("hair_mode"), "Hair Mode"), (int*)&settings.HairMode, "Kajiya-Kay\0Marschner\0");
+	Util::CheckboxFlag(T(TKEY("enabled"), "Enabled"), settings.Enabled);
+	static constexpr const char* hairModes[] = { "Kajiya-Kay", "Marschner" };
+	Util::Combo(T(TKEY("hair_mode"), "Hair Mode"), &settings.HairMode, hairModes);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("hair_mode_tooltip"),
 							  "Select the hair shading model to use.\n"
@@ -55,7 +58,7 @@ void HairSpecular::DrawSettings()
 	ImGui::SliderFloat(T(TKEY("hair_saturation"), "Hair Saturation"), &settings.HairSaturation, 0.0f, 5.0f, "%.2f");
 	ImGui::SliderFloat(T(TKEY("transmission"), "Transmission"), &settings.Transmission, 0.0f, 1.0f, "%.2f");
 	ImGui::Spacing();
-	ImGui::Checkbox(T(TKEY("enable_tangent_shift"), "Enable Tangent Shift"), (bool*)&settings.EnableTangentShift);
+	Util::CheckboxFlag(T(TKEY("enable_tangent_shift"), "Enable Tangent Shift"), settings.EnableTangentShift);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("enable_tangent_shift_tooltip"),
 							  "Enables the use of a tangent shift texture to vary specular highlights across hair strands.\n"
@@ -66,7 +69,7 @@ void HairSpecular::DrawSettings()
 		ImGui::SliderFloat(T(TKEY("secondary_tangent_shift"), "Secondary Specular Tangent Shift"), &settings.SecondaryTangentShift, -1.0f, 1.0f, "%.2f");
 	}
 	ImGui::Spacing();
-	ImGui::Checkbox(T(TKEY("enable_self_shadow"), "Enable Screen-Space Self Shadow"), (bool*)&settings.EnableSelfShadow);
+	Util::CheckboxFlag(T(TKEY("enable_self_shadow"), "Enable Screen-Space Self Shadow"), settings.EnableSelfShadow);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
 		ImGui::Text("%s", T(TKEY("enable_self_shadow_tooltip"),
 							  "Enables screen-space self-shadowing for hair.\n"
@@ -82,9 +85,9 @@ void HairSpecular::LoadSettings(json& o_json)
 	settings = o_json;
 	const Settings defaults{};
 	settings.HairMode = std::min(settings.HairMode, 1u);
-	settings.HairGlossiness = Util::ClampFinite(settings.HairGlossiness, defaults.HairGlossiness, 0.0f, 256.0f);
-	settings.SelfShadowExponent = Util::ClampFinite(settings.SelfShadowExponent, defaults.SelfShadowExponent, 0.01f, 10.0f);
-	settings.SelfShadowScale = Util::ClampFinite(settings.SelfShadowScale, defaults.SelfShadowScale, 0.0f, 10.0f);
+	settings.HairGlossiness = Util::ClampFinite(settings.HairGlossiness, 0.0f, 256.0f, defaults.HairGlossiness);
+	settings.SelfShadowExponent = Util::ClampFinite(settings.SelfShadowExponent, 0.01f, 10.0f, defaults.SelfShadowExponent);
+	settings.SelfShadowScale = Util::ClampFinite(settings.SelfShadowScale, 0.0f, 10.0f, defaults.SelfShadowScale);
 }
 
 void HairSpecular::SaveSettings(json& o_json)

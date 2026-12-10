@@ -22,6 +22,7 @@
 #include "State.h"
 #include "Util.h"
 #include "Utils/Format.h"
+#include "Utils/TracyZones.h"
 #include "Utils/UI.h"
 
 namespace
@@ -34,6 +35,10 @@ namespace
 		{ Ids::kShadersCache, "menu.advanced.compiler_threads", "Compiler Threads" },
 		{ Ids::kShadersCache, "menu.advanced.background_compiler_threads", "Background Compiler Threads" },
 		{ Ids::kShadersCache, "menu.advanced.dump_shaders", "Dump Shaders" },
+		{ Ids::kShadersCache, "menu.advanced.background_compile_boot", "Background Compile on Boot" },
+		{ Ids::kShadersCache, "menu.advanced.hide_compilation_hud_vr", "Hide Compilation HUD in VR" },
+		{ Ids::kDeveloper, "menu.advanced.refraction_scale", "Refraction Scale" },
+		{ Ids::kDeveloper, "menu.advanced.tracy_per_draw_zones", "Tracy Per-Draw Zones" },
 		{ Ids::kShadersCache, "menu.advanced.clear_shader_cache", "Clear Shader Cache" },
 		// Developer
 		{ Ids::kDeveloper, "menu.advanced.enable_developer_mode", "Enable Developer Mode" },
@@ -77,25 +82,15 @@ namespace
 			diskPath);
 	}
 
-	constexpr double kStoreUsageRefreshSeconds = 5.0;
 	constexpr double kBytesPerMB = 1024.0 * 1024.0;
 
 	/// Location, size and restore count of the persistent shader store, with a size limit and a button to empty it.
 	void DrawContentStoreDetails(SIE::ShaderCache* a_cache, bool a_enabled)
 	{
-		// Measuring walks the whole store, so it runs on a worker every few seconds instead of in the frame.
-		static SIE::ShaderCache::ContentStoreUsage usage;
-		static std::future<SIE::ShaderCache::ContentStoreUsage> pendingUsage;
-		static double lastRefresh = -kStoreUsageRefreshSeconds;
-		const double now = ImGui::GetTime();
-		if (pendingUsage.valid() && pendingUsage.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
-			usage = pendingUsage.get();
-		if (!pendingUsage.valid() && now - lastRefresh >= kStoreUsageRefreshSeconds) {
-			pendingUsage = std::async(std::launch::async, [a_cache] { return a_cache->GetContentStoreUsage(); });
-			lastRefresh = now;
-		}
-		if (!a_enabled && usage.blobs == 0)
+		const auto cached = a_cache->GetCachedContentStoreUsage();
+		if (!cached || (!a_enabled && cached->blobs == 0))
 			return;
+		const auto& usage = *cached;
 
 		ImGui::Indent();
 		ImGui::TextDisabled("%s", I18n::GetSingleton()->Format("menu.advanced.content_store_location", { { "path", usage.path } }, "Location: {path}").c_str());
@@ -106,7 +101,7 @@ namespace
 														  "Stored: {count} shaders, {size} MB (limit {cap} MB)")
 									  .c_str());
 		if (a_enabled)
-			ImGui::TextDisabled("%s", I18n::GetSingleton()->Format("menu.advanced.content_store_hits", { { "count", std::to_string(a_cache->GetContentStoreHitTasks()) } }, "Restored since the last cache clear: {count}").c_str());
+			ImGui::TextDisabled("%s", I18n::GetSingleton()->Format("menu.advanced.content_store_hits", { { "count", std::to_string(a_cache->GetContentStoreHitTasks()) } }, "Restored this session: {count}").c_str());
 
 		auto limitMB = static_cast<int>(globals::state->contentStoreMaxMB.load(std::memory_order_relaxed));
 		if (ImGui::SliderInt(T("menu.advanced.content_store_limit", "Store Size Limit"), &limitMB,
@@ -114,7 +109,6 @@ namespace
 			globals::state->contentStoreMaxMB.store(static_cast<uint32_t>(limitMB), std::memory_order_relaxed);
 		if (ImGui::IsItemDeactivatedAfterEdit()) {
 			a_cache->ApplyContentStoreLimit();
-			lastRefresh = -kStoreUsageRefreshSeconds;
 		}
 		Util::HoverTip(T("menu.advanced.content_store_limit_tooltip",
 			"Least recently used shaders are deleted once the store exceeds this. "
@@ -122,7 +116,6 @@ namespace
 			"so keep several builds' worth if you switch branches."));
 		if (Util::Button(T("menu.advanced.content_store_clear", "Clear Store"))) {
 			a_cache->ClearContentStore();
-			lastRefresh = -kStoreUsageRefreshSeconds;
 		}
 		Util::HoverTip(T("menu.advanced.content_store_clear_tooltip",
 			"Deletes every stored shader. Use this if a shader looks wrong after being restored; "
@@ -141,12 +134,27 @@ void AdvancedSettingsRenderer::RenderCompilerSection()
 	auto shaderCache = globals::shaderCache;
 	Util::SectionCard card("##ShaderCompiler", ICON_TI_SETTINGS, T("menu.settings.section_compiler", "Compiler"));
 
+	// hardware_concurrency() is permitted to return 0 if the implementation can't
+	// detect it. Fall back to the actual compile-pool thread count we ended up
+	// using at startup (which itself defaults to a sensible value when the OS
+	// query fails), then clamp to at least 1 so the slider range (min=1, max=N)
+	// stays valid and ImGui doesn't assert.
+	const uint32_t hwThreads = std::thread::hardware_concurrency();
+	const int32_t poolThreads = static_cast<int32_t>(shaderCache->compilationPool.get_thread_count());
+	const int32_t maxThreads = std::max({ 1, poolThreads, static_cast<int32_t>(hwThreads) });
+
+	// Snap the persisted values back into the valid range — a stale config can
+	// otherwise leave compilationThreadCount above maxThreads, which would
+	// render the slider in an out-of-range state.
+	shaderCache->compilationThreadCount = std::clamp(shaderCache->compilationThreadCount, 1, maxThreads);
+	shaderCache->backgroundCompilationThreadCount = std::clamp(shaderCache->backgroundCompilationThreadCount, 1, maxThreads);
+
 	// Startup and in-game thread counts side by side
 	{
 		Util::SettingColumns columns("##CompilerThreadColumns");
 		const char* threadsLabel = T("menu.advanced.compiler_threads", "Compiler Threads");
 		Util::FitNextItemWithLabel(threadsLabel);
-		ImGui::SliderInt(threadsLabel, &shaderCache->compilationThreadCount, 1, static_cast<int32_t>(std::thread::hardware_concurrency()), "%d", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderInt(threadsLabel, &shaderCache->compilationThreadCount, 1, maxThreads, "%d", ImGuiSliderFlags_AlwaysClamp);
 		Util::HoverTip(T("menu.advanced.compiler_threads_tooltip",
 			"Number of threads used to compile shaders at startup. "
 			"Defaults to all logical cores minus one for OS headroom (E-cores included). "
@@ -156,7 +164,7 @@ void AdvancedSettingsRenderer::RenderCompilerSection()
 		columns.Next();
 		const char* backgroundLabel = T("menu.advanced.background_compiler_threads", "Background Compiler Threads");
 		Util::FitNextItemWithLabel(backgroundLabel);
-		ImGui::SliderInt(backgroundLabel, &shaderCache->backgroundCompilationThreadCount, 1, static_cast<int32_t>(std::thread::hardware_concurrency()), "%d", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderInt(backgroundLabel, &shaderCache->backgroundCompilationThreadCount, 1, maxThreads, "%d", ImGuiSliderFlags_AlwaysClamp);
 		Util::HoverTip(T("menu.advanced.background_compiler_threads_tooltip",
 			"Number of threads used to compile shaders during gameplay. "
 			"Defaults to half of performance cores to avoid impacting the render thread. "
@@ -164,6 +172,26 @@ void AdvancedSettingsRenderer::RenderCompilerSection()
 		Util::SettingHint(T("menu.advanced.background_compiler_threads_hint", "Used while playing. More finishes sooner but can stutter."), false);
 	}
 
+	// Persisted in Menu::Settings (not ShaderCache); applied to backgroundCompilation at boot in Menu::Load.
+	auto& menuSettings = globals::menu->GetSettings();
+	ImGui::Checkbox(T("menu.advanced.background_compile_boot", "Background Compile on Boot"), &menuSettings.BackgroundShaderCompilationOnBoot);
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::TextUnformatted(T("menu.advanced.background_compile_boot_tooltip",
+			"Load the menu immediately and compile shaders as rendering requests them, "
+			"instead of precompiling every permutation (same as the Skip Compilation key). "
+			"Required feature setup still runs; shader jobs already started finish normally. "
+			"Takes effect on the next launch. Default off."));
+	}
+
+	if (globals::game::isVR) {
+		ImGui::Checkbox(T("menu.advanced.hide_compilation_hud_vr", "Hide Compilation HUD in VR"), &menuSettings.HideCompilationHUDInVR);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T("menu.advanced.hide_compilation_hud_vr_tooltip",
+								  "Suppresses the background-compilation progress overlay for immersion. "
+								  "The blocking foreground-compile warning still shows, since the game is "
+								  "genuinely paused then."));
+		}
+	}
 	ImGui::Spacing();
 	bool useDump = shaderCache->IsDump();
 	if (ImGui::Checkbox(T("menu.advanced.dump_shaders", "Dump Shaders"), &useDump)) {
@@ -180,13 +208,13 @@ void AdvancedSettingsRenderer::RenderLoggingSection()
 	spdlog::level::level_enum logLevel = globals::state->GetLogLevel();
 	// In spdlog level order; each entry explains what that level writes
 	const std::pair<const char*, const char*> levels[] = {
-		{ T("menu.advanced.log_level_trace", "Trace"), T("menu.advanced.log_level_trace_tooltip", "Everything, down to per-frame detail. Logs grow quickly and the game may slow down. Also turns on Developer Mode.") },
-		{ T("menu.advanced.log_level_debug", "Debug"), T("menu.advanced.log_level_debug_tooltip", "Extra detail for tracking down a problem. Also turns on Developer Mode.") },
-		{ T("menu.advanced.log_level_info", "Info"), T("menu.advanced.log_level_info_tooltip", "Normal startup and status messages, plus everything below. The default.") },
-		{ T("menu.advanced.log_level_warn", "Warn"), T("menu.advanced.log_level_warn_tooltip", "Problems Community Shaders worked around, plus errors.") },
-		{ T("menu.advanced.log_level_err", "Error"), T("menu.advanced.log_level_err_tooltip", "Only failures, such as a shader that did not compile.") },
-		{ T("menu.advanced.log_level_critical", "Critical"), T("menu.advanced.log_level_critical_tooltip", "Only failures that stop Community Shaders from working.") },
-		{ T("menu.advanced.log_level_off", "Off"), T("menu.advanced.log_level_off_tooltip", "Nothing is written to the log.") },
+		{ T("menu.advanced.log_level_trace", "trace"), T("menu.advanced.log_level_trace_tooltip", "Everything, down to per-frame detail. Logs grow quickly and the game may slow down. Also turns on Developer Mode.") },
+		{ T("menu.advanced.log_level_debug", "debug"), T("menu.advanced.log_level_debug_tooltip", "Extra detail for tracking down a problem. Also turns on Developer Mode.") },
+		{ T("menu.advanced.log_level_info", "info"), T("menu.advanced.log_level_info_tooltip", "Normal startup and status messages, plus everything below. The default.") },
+		{ T("menu.advanced.log_level_warn", "warn"), T("menu.advanced.log_level_warn_tooltip", "Problems {brand} worked around, plus errors.") },
+		{ T("menu.advanced.log_level_err", "err"), T("menu.advanced.log_level_err_tooltip", "Only failures, such as a shader that did not compile.") },
+		{ T("menu.advanced.log_level_critical", "critical"), T("menu.advanced.log_level_critical_tooltip", "Only failures that stop {brand} from working.") },
+		{ T("menu.advanced.log_level_off", "off"), T("menu.advanced.log_level_off_tooltip", "Nothing is written to the log.") },
 	};
 	const int currentLevel = std::clamp(static_cast<int>(logLevel), 0, static_cast<int>(std::size(levels)) - 1);
 	if (ImGui::BeginCombo(T("menu.advanced.log_level", "Log Level"), levels[currentLevel].first)) {
@@ -256,23 +284,17 @@ void AdvancedSettingsRenderer::RenderShaderDebugSection()
 		ImGui::TableNextColumn();
 		ImGui::Checkbox(T("menu.advanced.vertex", "Vertex"), &state->enableVShaders);
 		Util::HoverTip(T("menu.advanced.vertex_tooltip",
-			"Replace Vertex Shaders. "
-			"When false, will disable the custom Vertex Shaders for the types above. "
-			"For developers to test whether CS shaders match vanilla behavior. "));
+			"Replace Vertex Shaders. When false, will disable the custom Vertex Shaders for the types above. For developers to test whether custom shaders match vanilla behavior. "));
 
 		ImGui::TableNextColumn();
 		ImGui::Checkbox(T("menu.advanced.pixel", "Pixel"), &state->enablePShaders);
 		Util::HoverTip(T("menu.advanced.pixel_tooltip",
-			"Replace Pixel Shaders. "
-			"When false, will disable the custom Pixel Shaders for the types above. "
-			"For developers to test whether CS shaders match vanilla behavior. "));
+			"Replace Pixel Shaders. When false, will disable the custom Pixel Shaders for the types above. For developers to test whether custom shaders match vanilla behavior. "));
 
 		ImGui::TableNextColumn();
 		ImGui::Checkbox(T("menu.advanced.compute", "Compute"), &state->enableCShaders);
 		Util::HoverTip(T("menu.advanced.compute_tooltip",
-			"Replace Compute Shaders. "
-			"When false, will disable the custom Compute Shaders for the types above. "
-			"For developers to test whether CS shaders match vanilla behavior. "));
+			"Replace Compute Shaders. When false, will disable the custom Compute Shaders for the types above. For developers to test whether custom shaders match vanilla behavior. "));
 		ImGui::EndTable();
 	}
 
@@ -521,8 +543,7 @@ void AdvancedSettingsRenderer::RenderDeveloperSection()
 		shaderCache->SetFileWatcher(useFileWatcher);
 	}
 	Util::HoverTip(T("menu.advanced.enable_file_watcher_tooltip",
-		"Automatically recompile shaders on file change. "
-		"Intended for developing."));
+		"Automatically recompile shaders on file change. Intended for development."));
 
 	if (Util::LabeledButton("##DumpDefaults", Icons::TI(ICON_TI_FILE_EXPORT), T("menu.advanced.dump_feature_defaults", "Dump All Feature Defaults to JSON"))) {
 		if (const auto path = state->DumpFeatureDefaults(); !path.empty())
@@ -530,7 +551,7 @@ void AdvancedSettingsRenderer::RenderDeveloperSection()
 	}
 	Util::HoverTip(T("menu.advanced.dump_feature_defaults_tooltip",
 		"Writes every feature's built-in default settings to FeatureDefaults.json and opens it. "
-		"Defaults come from the running build; Baseline packs and your edits are not included."));
+		"Defaults come from the running build; Base Settings packs and your edits are not included."));
 
 	// Engine object addresses, for attaching a debugger; each button copies its address
 	ImGui::Spacing();
@@ -549,6 +570,23 @@ void AdvancedSettingsRenderer::RenderDeveloperSection()
 	if (BrowserUI::BeginCard("##CompilerFlags", ImVec2(0.0f, 0.0f), ImGuiChildFlags_AutoResizeY)) {
 		ImGui::SeparatorText(T("menu.advanced.compiler_flags", "Shader Compiler Flags"));
 		Util::CheckboxTip(T("menu.advanced.frame_annotations", "Frame Annotations"), &globals::state->frameAnnotations, T("menu.advanced.frame_annotations_tooltip", "Enable detailed frame annotations for debugging render passes and draw calls."));
+
+#ifdef TRACY_ENABLE
+		ImGui::Indent();
+		bool perDrawZones = TracyZones::PerDrawZonesEnabled();
+		if (ImGui::Checkbox(T("menu.advanced.tracy_per_draw_zones", "Tracy Per-Draw Zones"), &perDrawZones))
+			TracyZones::SetPerDrawZones(perDrawZones);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T("menu.advanced.tracy_per_draw_zones_tooltip", "Emit the high-volume per-draw Tracy zones (State::Draw, its nested draw zones, per-feature render-pass hooks). Off by default because they stream 100+ MB/s; call counts stay visible as zonecalls.* plots either way."));
+		}
+		ImGui::Unindent();
+#endif
+
+		// Heat-shimmer (ISRefraction.hlsl) strength. Live per-frame value, no recompile needed.
+		ImGui::SliderFloat(T("menu.advanced.refraction_scale", "Refraction Scale"), &globals::state->refractionScale, 0.0f, 2.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T("menu.advanced.refraction_scale_tooltip", "Scales the heat-shimmer/refraction distortion around fire and other heat sources. 1.0 is unmodified vanilla strength; 0 disables it."));
+		}
 
 		// Half-precision (partial precision) shader compile flag
 		bool partialPrecision = globals::state->enablePartialPrecision.load(std::memory_order_relaxed);
@@ -570,12 +608,7 @@ void AdvancedSettingsRenderer::RenderDeveloperSection()
 		if (ImGui::Checkbox(T("menu.advanced.content_store", "Persistent Shader Store (Developers/Testers)"), &contentStore))
 			globals::state->enableContentStore.store(contentStore, std::memory_order_relaxed);
 		Util::HoverTip(T("menu.advanced.content_store_tooltip",
-			"Keeps every compiled shader keyed by its preprocessed source and compiler flags. "
-			"After a cache wipe, a plugin update or a feature change, shaders already compiled "
-			"for the same code are restored instead of recompiled.\n"
-			"Costs one preprocess per shader (tens of milliseconds) and disk space in "
-			"Data/ShaderCache/ContentStore, trimmed to the least recently used. "
-			"Takes effect for shaders compiled from now on."));
+			"Keeps every compiled shader keyed by its preprocessed source and compiler flags. After a cache wipe, a branch or build switch, or a rollback, shaders already compiled for the same code are restored instead of recompiled.\nCosts one preprocess per shader (tens of milliseconds) and disk space in Data/ShaderCache/ContentStore, trimmed to the least recently used. Takes effect for shaders compiled from now on."));
 		DrawContentStoreDetails(globals::shaderCache, contentStore);
 
 		// Avoid flow control compiler flag (transient — not saved to config because the
@@ -598,105 +631,14 @@ void AdvancedSettingsRenderer::RenderDeveloperSection()
 	ImGui::EndChild();
 	ImGui::EndTable();
 
-	// Build statistics are niche, so they come last
-
-	if (ImGui::TreeNodeEx(T("menu.advanced.statistics", "Statistics"))) {
-		std::string shaderStatsString = shaderCache->GetShaderStatsString();
-		ImGui::Text("%s", std::vformat(T("menu.advanced.shader_compiler_stats", "Shader Compiler : {}"), std::make_format_args(shaderStatsString)).c_str());
-
-		// Derived parallelism metrics are computed lazily on demand and only shown
-		// once compilation has completed to avoid per-frame analysis while compiling.
-		if (!shaderCache->IsCompiling()) {
-			auto parallelism = shaderCache->GetParallelismStats();
-			if (parallelism.has_value()) {
-				const auto& p = parallelism.value();
-				ImGui::Spacing();
-				ImGui::TextDisabled(T("menu.advanced.parallelism_header", "Parallelism (derived from %zu compiled tasks)"), p.sampleCount);
-				Util::HoverTip(T("menu.advanced.parallelism_tooltip_1", "Computed lazily from the last completed build."));
-				ImGui::Text("%s", T("menu.advanced.parallelism_tooltip_2", "Only evaluated when this Statistics section is open."));
-				ImGui::Text(T("menu.advanced.work_metric", "Work (W, sum of task wall times): %s"), Util::FormatDuration(p.workMs).c_str());
-				Util::HoverTip(T("menu.advanced.work_tooltip_1", "Total compile work: sum of all per-shader wall-clock compile times."));
-				ImGui::Text("%s", T("menu.advanced.work_tooltip_2", "This is not CPU time; it is accumulated task elapsed time."));
-				ImGui::Text("%s", T("menu.advanced.work_tooltip_3", "Equivalent serial time on one worker if overhead stayed the same."));
-				ImGui::Text(T("menu.advanced.span_metric", "Span (S, longest): %s"), Util::FormatDuration(p.spanMs).c_str());
-				Util::HoverTip(T("menu.advanced.span_tooltip_1", "Critical-path lower bound, approximated by the single slowest shader."));
-				ImGui::Text("%s", T("menu.advanced.span_tooltip_2", "Even infinite cores cannot finish faster than this."));
-				ImGui::Text(T("menu.advanced.makespan_metric", "Makespan (T_p): %s"), Util::FormatDuration(p.makespanMs).c_str());
-				Util::HoverTip(T("menu.advanced.makespan_tooltip", "Observed wall-clock duration for the full shader build."));
-				ImGui::Text(T("menu.advanced.queue_wait_metric", "Queue wait (avg/max): %s / %s"),
-					Util::FormatDuration(p.avgQueueWaitMs).c_str(),
-					Util::FormatDuration(p.maxQueueWaitMs).c_str());
-				Util::HoverTip(T("menu.advanced.queue_wait_tooltip_1", "Time spent waiting in the ready queue before a worker started compilation."));
-				ImGui::Text("%s", T("menu.advanced.queue_wait_tooltip_2", "Useful for identifying scheduler-induced delay separate from compile cost."));
-				ImGui::Text(T("menu.advanced.avg_parallelism_metric", "Average parallelism (W/S): %.2fx"), p.avgParallelism);
-				Util::HoverTip(T("menu.advanced.avg_parallelism_tooltip_1", "Average useful concurrency in this workload."));
-				ImGui::Text("%s", T("menu.advanced.avg_parallelism_tooltip_2", "Roughly the worker count where adding more cores gives diminishing returns."));
-				ImGui::Text(T("menu.advanced.infinite_core_efficiency_metric", "Infinite-core efficiency (S/T_p): %.1f%%"), 100.0 * p.infiniteCoreEfficiency);
-				Util::HoverTip(T("menu.advanced.infinite_core_efficiency_tooltip_1", "How close runtime is to the infinite-core lower bound."));
-				// Passed as the format on purpose: the translated strings carry an escaped percent sign
-				ImGui::TextUnformatted(T("menu.advanced.infinite_core_efficiency_tooltip_2", "100% means T_p == S."));
-				ImGui::Text(T("menu.advanced.infinite_core_gap_metric", "Infinite-core gap: %.1f%%"), p.infiniteCoreGapPercent);
-				Util::HoverTip(T("menu.advanced.infinite_core_gap_tooltip_1", "Distance from ideal infinite-core time."));
-				ImGui::Text("%s", T("menu.advanced.infinite_core_gap_tooltip_2", "Defined as 100 * (1 - S / T_p). Lower is better."));
-
-				ImGui::Spacing();
-				ImGui::TextDisabled("%s", T("menu.advanced.infinite_core_efficiency", "Infinite-core efficiency"));
-				float efficiency = static_cast<float>(std::clamp(p.infiniteCoreEfficiency, 0.0, 1.0));
-				double efficiencyPercent = 100.0 * p.infiniteCoreEfficiency;
-				std::string efficiencyProgress = std::vformat(T("menu.advanced.efficiency_progress", "{:.1f}% efficient / {:.1f}% gap"), std::make_format_args(efficiencyPercent, p.infiniteCoreGapPercent));
-				ImGui::ProgressBar(efficiency, ImVec2(-1.0f, 0.0f), efficiencyProgress.c_str());
-
-				ImGui::Spacing();
-				ImGui::TextDisabled("%s", T("menu.advanced.relative_durations", "Relative durations (normalized)"));
-				double maxMs = std::max({ p.workMs, p.spanMs, p.makespanMs, 1.0 });
-				auto drawRelativeBar = [maxMs](const char* label, double value) {
-					float ratio = static_cast<float>(std::clamp(value / maxMs, 0.0, 1.0));
-					ImGui::TextUnformatted(label);
-					ImGui::SameLine();
-					std::string duration = Util::FormatDuration(value);
-					double percent = 100.0 * ratio;
-					std::string progressText = std::vformat(T("menu.advanced.relative_bar_format", "{} ({:.1f}%)"), std::make_format_args(duration, percent));
-					ImGui::ProgressBar(ratio, ImVec2(-1.0f, 0.0f), progressText.c_str());
-				};
-				drawRelativeBar(T("menu.advanced.span_label", "Span (S)"), p.spanMs);
-				drawRelativeBar(T("menu.advanced.makespan_label", "Makespan (T_p)"), p.makespanMs);
-				drawRelativeBar(T("menu.advanced.work_label", "Work (W)"), p.workMs);
-			}
-		}
-
-		// Top-3 slowest shaders from the last build
-		auto topSlow = shaderCache->GetTopSlowTasks(3);
-		if (!topSlow.empty()) {
-			ImGui::Spacing();
-			ImGui::TextDisabled(T("menu.advanced.top_slowest_shaders", "Top %zu Slowest Shaders (last build)"), topSlow.size());
-			for (size_t i = 0; i < topSlow.size(); ++i) {
-				const auto& rec = topSlow[i];
-				ImGui::Text(T("menu.advanced.shader_slow_entry", "#%zu  %s  (weight %d)"), i + 1,
-					Util::FormatDuration(rec.elapsedMs).c_str(), rec.priority);
-				ImGui::SameLine();
-				ImGui::TextDisabled("%s", rec.key.c_str());
-				if (ImGui::IsItemHovered()) {
-					Util::HoverTip(rec.key.c_str());
-				}
-				// Allow copying the full key with a right-click
-				if (ImGui::BeginPopupContextItem(std::format("##slowcopy{}", i).c_str())) {
-					if (ImGui::MenuItem(T("menu.advanced.copy_key", "Copy key"))) {
-						ImGui::SetClipboardText(rec.key.c_str());
-					}
-					ImGui::EndPopup();
-				}
-			}
-		}
-
-		ImGui::TreePop();
-	}
+	RenderShaderCompileStatistics();
 }
 
 /** @brief True while in a loaded game (not the main menu) with a menu open, the things the console needs. */
 static bool CanRunConsoleCommands()
 {
 	auto ui = RE::UI::GetSingleton();
-	auto player = RE::PlayerCharacter::GetSingleton();
+	auto player = globals::game::player;
 	return ui && !ui->menuStack.empty() && !ui->IsMenuOpen(RE::MainMenu::MENU_NAME) && player && player->GetParentCell();
 }
 
@@ -739,7 +681,7 @@ void AdvancedSettingsRenderer::ResetDevelopmentConditionsState()
 
 void AdvancedSettingsRenderer::RunDevelopmentConditions()
 {
-	auto player = RE::PlayerCharacter::GetSingleton();
+	auto player = globals::game::player;
 	if (!player || !player->GetParentCell())
 		freezeTogglesApplied = false;
 	if (!CanRunConsoleCommands())
@@ -795,5 +737,297 @@ void AdvancedSettingsRenderer::RenderTestingSection()
 		if (Util::LabeledButton("##DevelopmentConditions", Icons::TI(MenuIcons::kTestScene), T("menu.advanced.development_conditions", "Development Conditions")))
 			RunDevelopmentConditions();
 		Util::AddTooltip(GetDevelopmentConditionsTooltip());
+	}
+}
+
+void AdvancedSettingsRenderer::RenderShaderCompileStatistics()
+{
+	auto shaderCache = globals::shaderCache;
+
+	if (!ImGui::TreeNodeEx(T("menu.advanced.statistics", "Statistics"), ImGuiTreeNodeFlags_DefaultOpen)) {
+		return;
+	}
+
+	ImGui::Text(T("menu.advanced.shader_compiler_stats", "Shader Compiler : %s"), shaderCache->GetShaderStatsString().c_str());
+
+	// Derived parallelism metrics are computed lazily on demand and only shown
+	// once compilation has completed to avoid per-frame analysis while compiling.
+	if (!shaderCache->IsCompiling()) {
+		auto parallelism = shaderCache->GetParallelismStats();
+		if (parallelism.has_value()) {
+			const auto& p = parallelism.value();
+			ImGui::Spacing();
+			ImGui::TextDisabled(T("menu.advanced.parallelism_header", "Parallelism (derived from %zu compiled tasks)"), p.sampleCount);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T("menu.advanced.parallelism_tooltip_1", "Computed lazily from the last completed build."));
+				ImGui::Text("%s", T("menu.advanced.parallelism_tooltip_2", "Only evaluated when this Statistics section is open."));
+			}
+			ImGui::Text(T("menu.advanced.work_metric", "Work (W, sum of task wall times): %s"), Util::FormatDuration(p.workMs).c_str());
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T("menu.advanced.work_tooltip_1", "Total compile work: sum of all per-shader wall-clock compile times."));
+				ImGui::Text("%s", T("menu.advanced.work_tooltip_2", "This is not CPU time; it is accumulated task elapsed time."));
+				ImGui::Text("%s", T("menu.advanced.work_tooltip_3", "Equivalent serial time on one worker if overhead stayed the same."));
+			}
+			ImGui::Text(T("menu.advanced.span_metric", "Span (S, longest): %s"), Util::FormatDuration(p.spanMs).c_str());
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T("menu.advanced.span_tooltip_1", "Critical-path lower bound, approximated by the single slowest shader."));
+				ImGui::Text("%s", T("menu.advanced.span_tooltip_2", "Even infinite cores cannot finish faster than this."));
+			}
+			ImGui::Text(T("menu.advanced.makespan_metric", "Makespan (T_p): %s"), Util::FormatDuration(p.makespanMs).c_str());
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T("menu.advanced.makespan_tooltip", "Observed wall-clock duration for the full shader build."));
+			}
+			ImGui::Text(T("menu.advanced.queue_wait_metric", "Queue wait (avg/max): %s / %s"),
+				Util::FormatDuration(p.avgQueueWaitMs).c_str(),
+				Util::FormatDuration(p.maxQueueWaitMs).c_str());
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T("menu.advanced.queue_wait_tooltip_1", "Time spent waiting in the ready queue before a worker started compilation."));
+				ImGui::Text("%s", T("menu.advanced.queue_wait_tooltip_2", "Useful for identifying scheduler-induced delay separate from compile cost."));
+			}
+			ImGui::Text(T("menu.advanced.avg_parallelism_metric", "Average parallelism (W/S): %.2fx"), p.avgParallelism);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T("menu.advanced.avg_parallelism_tooltip_1", "Average useful concurrency in this workload."));
+				ImGui::Text("%s", T("menu.advanced.avg_parallelism_tooltip_2", "Roughly the worker count where adding more cores gives diminishing returns."));
+			}
+			ImGui::Text(T("menu.advanced.infinite_core_efficiency_metric", "Infinite-core efficiency (S/T_p): %.1f%%"), 100.0 * p.infiniteCoreEfficiency);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T("menu.advanced.infinite_core_efficiency_tooltip_1", "How close runtime is to the infinite-core lower bound."));
+				ImGui::TextUnformatted(T("menu.advanced.infinite_core_efficiency_tooltip_2", "100% means T_p == S."));
+			}
+			ImGui::Text(T("menu.advanced.infinite_core_gap_metric", "Infinite-core gap: %.1f%%"), p.infiniteCoreGapPercent);
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::Text("%s", T("menu.advanced.infinite_core_gap_tooltip_1", "Distance from ideal infinite-core time."));
+				ImGui::Text("%s", T("menu.advanced.infinite_core_gap_tooltip_2", "Defined as 100 * (1 - S / T_p). Lower is better."));
+			}
+
+			ImGui::Spacing();
+			ImGui::TextDisabled("%s", T("menu.advanced.infinite_core_efficiency", "Infinite-core efficiency"));
+			float efficiency = static_cast<float>(std::clamp(p.infiniteCoreEfficiency, 0.0, 1.0));
+			double effPct = 100.0 * p.infiniteCoreEfficiency;
+			double gapPct = p.infiniteCoreGapPercent;
+			ImGui::ProgressBar(efficiency, ImVec2(-1.0f, 0.0f), std::vformat(T("menu.advanced.efficiency_progress", "{:.1f}% efficient / {:.1f}% gap"), std::make_format_args(effPct, gapPct)).c_str());
+
+			ImGui::Spacing();
+			ImGui::TextDisabled("%s", T("menu.advanced.relative_durations", "Relative durations (normalized)"));
+			double maxMs = std::max({ p.workMs, p.spanMs, p.makespanMs, 1.0 });
+			auto drawRelativeBar = [maxMs](const char* label, double value) {
+				float ratio = static_cast<float>(std::clamp(value / maxMs, 0.0, 1.0));
+				ImGui::TextUnformatted(label);
+				ImGui::SameLine();
+				std::string durStr = Util::FormatDuration(value);
+				double pctVal = 100.0 * ratio;
+				ImGui::ProgressBar(ratio, ImVec2(-1.0f, 0.0f), std::vformat(T("menu.advanced.relative_bar_format", "{} ({:.1f}%)"), std::make_format_args(durStr, pctVal)).c_str());
+			};
+			drawRelativeBar(T("menu.advanced.span_label", "Span (S)"), p.spanMs);
+			drawRelativeBar(T("menu.advanced.makespan_label", "Makespan (T_p)"), p.makespanMs);
+			drawRelativeBar(T("menu.advanced.work_label", "Work (W)"), p.workMs);
+		} else {
+			ImGui::TextWrapped("%s", T("menu.advanced.parallelism_unavailable",
+										 "Parallelism unavailable: recorded tasks do not share a completed timing window.\n"
+										 "Task durations measure CPU-worker wall time, not GPU time."));
+		}
+	}
+
+	// Top-3 slowest shaders from the last build
+	auto topSlow = shaderCache->GetTopSlowTasks(3);
+	if (!topSlow.empty()) {
+		ImGui::Spacing();
+		ImGui::TextDisabled(T("menu.advanced.top_slowest_shaders", "Top %zu Slowest Shaders (last build)"), topSlow.size());
+		for (size_t i = 0; i < topSlow.size(); ++i) {
+			const auto& rec = topSlow[i];
+			ImGui::Text(T("menu.advanced.shader_slow_entry", "#%zu  %s  (weight %d)"), i + 1,
+				Util::FormatDuration(rec.elapsedMs).c_str(), rec.priority);
+			ImGui::SameLine();
+			ImGui::TextDisabled("%s", rec.key.c_str());
+			if (ImGui::IsItemHovered()) {
+				if (auto _tt = Util::HoverTooltipWrapper()) {
+					ImGui::Text("%s", rec.key.c_str());
+				}
+			}
+			// Allow copying the full key with a right-click
+			if (ImGui::BeginPopupContextItem(std::format("##slowcopy{}", i).c_str())) {
+				if (Util::RoundedMenuItem(T("menu.advanced.copy_key", "Copy key"))) {
+					ImGui::SetClipboardText(rec.key.c_str());
+				}
+				ImGui::EndPopup();
+			}
+		}
+	}
+
+	if (ImGui::TreeNodeEx(T("menu.advanced.all_compiled_tasks", "All Compiled Tasks"), ImGuiTreeNodeFlags_DefaultOpen)) {
+		using SlowTaskRecord = SIE::CompilationSet::SlowTaskRecord;
+
+		// Keyed on lastReset's QPC tick and record count -- two builds can compile the
+		// same task count. Also refreshed while compiling so it doesn't freeze mid-build.
+		static SIE::CompilationSet::TaskTimingSnapshot cachedTimings;
+		static int64_t cachedResetQpc = -1;
+		const int64_t resetQpc = shaderCache->GetLastResetQpc();
+		const uint64_t timedCount = shaderCache->GetTaskDurationStats().GetTotal();
+		if (resetQpc != cachedResetQpc || timedCount != cachedTimings.records.size() || shaderCache->IsCompiling()) {
+			cachedResetQpc = resetQpc;
+			cachedTimings = shaderCache->GetTaskTimingSnapshot();
+		}
+		const auto& cachedRows = cachedTimings.records;
+
+		static char taskFilterText[256] = "";
+		static int taskSearchColumn = 0;
+		static size_t taskSortColumn = 7;  // default sort by Completed, most recent first
+		static bool taskSortAscending = false;
+
+		auto queuePercent = [](const SlowTaskRecord& rec) {
+			const double total = rec.queueWaitMs + rec.elapsedMs;
+			return total > 0.0 ? 100.0 * rec.queueWaitMs / total : 0.0;
+		};
+
+		// Time from the captured phase start, for a completion-order sort/display.
+		auto completedSinceStartMs = [timings = &cachedTimings](const SlowTaskRecord& rec) {
+			return timings->GetCompletedMs(rec);
+		};
+		const char* unavailable = T("menu.advanced.completed_unavailable", "Unavailable");
+		auto completedText = [completedSinceStartMs, unavailable](const SlowTaskRecord& rec) {
+			const auto completedMs = completedSinceStartMs(rec);
+			return completedMs ? Util::FormatDuration(*completedMs) : std::string(unavailable);
+		};
+
+		std::vector<Util::TableColumnConfig<SlowTaskRecord>> columns = {
+			{ T("menu.advanced.column_task_key", "Key"), T("menu.advanced.column_task_key_tooltip", "Shader file, class, and active defines"), [](const SlowTaskRecord& rec) {
+				 return rec.key;
+			 },
+				/*truncate=*/true, /*widthWeight=*/4.0f },
+			{ T("menu.advanced.column_elapsed", "Elapsed"), T("menu.advanced.column_elapsed_tooltip", "Wall-clock compile time for this task"), [](const SlowTaskRecord& rec) {
+				 return Util::FormatDuration(rec.elapsedMs);
+			 } },
+			{ T("menu.advanced.column_queue_wait", "Queue Wait"), T("menu.advanced.column_queue_wait_tooltip", "Time spent waiting for a free worker before compilation started"), [](const SlowTaskRecord& rec) {
+				 return Util::FormatDuration(rec.queueWaitMs);
+			 } },
+			{ T("menu.advanced.column_queue_pct", "Queue %"), T("menu.advanced.column_queue_pct_tooltip", "queueWait / (queueWait + elapsed). High values mean this task waited on a busy scheduler rather than the shader itself being slow to compile."), [queuePercent](const SlowTaskRecord& rec) {
+				 return Util::FormatPercent(static_cast<float>(queuePercent(rec)));
+			 } },
+			{ T("menu.advanced.column_priority", "Weight"), T("menu.advanced.column_priority_tooltip", "Estimated compile-cost priority used for scheduling"), [](const SlowTaskRecord& rec) {
+				 return std::to_string(rec.priority);
+			 } },
+			{ T("menu.advanced.column_defines", "Defines"), T("menu.advanced.column_defines_tooltip", "Number of active define permutations for this task"), [](const SlowTaskRecord& rec) {
+				 return std::to_string(rec.defineCount);
+			 } },
+			{ T("menu.advanced.column_source_kb", "Source KB"), T("menu.advanced.column_source_kb_tooltip", "HLSL source file size at compile time"), [](const SlowTaskRecord& rec) {
+				 return std::format("{:.1f}", static_cast<double>(rec.sourceSizeBytes) / 1024.0);
+			 } },
+			{ T("menu.advanced.column_completed", "Completed"), T("menu.advanced.column_completed_tooltip", "Time from the current phase start to task completion; unavailable outside that timing window"), [completedText](const SlowTaskRecord& rec) {
+				 return completedText(rec);
+			 } }
+		};
+
+		std::vector<std::function<bool(const SlowTaskRecord&, const SlowTaskRecord&, bool)>> sorters = {
+			[](const SlowTaskRecord& a, const SlowTaskRecord& b, bool asc) { return asc ? (a.key < b.key) : (a.key > b.key); },
+			[](const SlowTaskRecord& a, const SlowTaskRecord& b, bool asc) { return asc ? (a.elapsedMs < b.elapsedMs) : (a.elapsedMs > b.elapsedMs); },
+			[](const SlowTaskRecord& a, const SlowTaskRecord& b, bool asc) { return asc ? (a.queueWaitMs < b.queueWaitMs) : (a.queueWaitMs > b.queueWaitMs); },
+			[queuePercent](const SlowTaskRecord& a, const SlowTaskRecord& b, bool asc) {
+				const double aPct = queuePercent(a);
+				const double bPct = queuePercent(b);
+				return asc ? (aPct < bPct) : (aPct > bPct);
+			},
+			[](const SlowTaskRecord& a, const SlowTaskRecord& b, bool asc) { return asc ? (a.priority < b.priority) : (a.priority > b.priority); },
+			[](const SlowTaskRecord& a, const SlowTaskRecord& b, bool asc) { return asc ? (a.defineCount < b.defineCount) : (a.defineCount > b.defineCount); },
+			[](const SlowTaskRecord& a, const SlowTaskRecord& b, bool asc) { return asc ? (a.sourceSizeBytes < b.sourceSizeBytes) : (a.sourceSizeBytes > b.sourceSizeBytes); },
+			[completedSinceStartMs](const SlowTaskRecord& a, const SlowTaskRecord& b, bool asc) {
+				const auto aVal = completedSinceStartMs(a);
+				const auto bVal = completedSinceStartMs(b);
+				return asc ? (aVal < bVal) : (aVal > bVal);
+			}
+		};
+
+		auto getFilterableFields = [queuePercent, completedText](const SlowTaskRecord& rec) -> std::vector<std::string> {
+			return {
+				rec.key,
+				Util::FormatDuration(rec.elapsedMs),
+				Util::FormatDuration(rec.queueWaitMs),
+				Util::FormatPercent(static_cast<float>(queuePercent(rec))),
+				std::to_string(rec.priority),
+				std::to_string(rec.defineCount),
+				std::format("{:.1f}", static_cast<double>(rec.sourceSizeBytes) / 1024.0),
+				completedText(rec)
+			};
+		};
+
+		auto onRowRightClick = [](const SlowTaskRecord& rec) {
+			ImGui::SetClipboardText(rec.key.c_str());
+		};
+
+		Util::TableFilterState<SlowTaskRecord> filterState(getFilterableFields);
+		filterState.filterText = std::string(taskFilterText);
+		filterState.searchColumn = taskSearchColumn;
+
+		std::vector<Util::TableInputEvent<SlowTaskRecord>> inputEvents = {
+			{ Util::TableInputEventType::ContextMenu, onRowRightClick, T("menu.advanced.copy_key", "Copy key"), 1 }
+		};
+
+		Util::ShowInteractiveTable<SlowTaskRecord>(
+			"##AllCompiledTasksTable",
+			columns,
+			cachedRows,
+			taskSortColumn,
+			taskSortAscending,
+			sorters,
+			filterState,
+			inputEvents);
+
+		strncpy_s(taskFilterText, filterState.filterText.c_str(), sizeof(taskFilterText) - 1);
+		taskFilterText[sizeof(taskFilterText) - 1] = '\0';
+		taskSearchColumn = filterState.searchColumn;
+
+		ImGui::TreePop();
+	}
+
+	ImGui::TreePop();
+
+	ImGui::Spacing();
+	ImGui::Separator();
+	ImGui::Spacing();
+
+	RenderCompileTraceExport();
+}
+
+// -----------------------------------------------------------------------------
+// Diagnostics tab
+// -----------------------------------------------------------------------------
+
+void AdvancedSettingsRenderer::RenderCompileTraceExport()
+{
+	Util::DrawSectionHeader(T("menu.advanced.compile_trace_header", "Compile Trace Export"));
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T("menu.advanced.compile_trace_tooltip_1",
+							  "Writes every compiled task from the current build to a Chrome Trace "
+							  "Event Format JSON file, importable at ui.perfetto.dev or chrome://tracing."));
+		ImGui::Text("%s", T("menu.advanced.compile_trace_tooltip_2",
+							  "A timeline view can distinguish genuine shader compile cost from "
+							  "external CPU contention during the build (e.g. another process "
+							  "stealing cores), which aggregate stats alone cannot localize in time."));
+	}
+
+	auto shaderCache = globals::shaderCache;
+	const bool canExport = !shaderCache->IsCompiling();
+	if (!canExport && ImGui::IsItemHovered()) {
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T("menu.advanced.compile_trace_busy", "Wait for the current build to finish before exporting."));
+		}
+	}
+
+	static bool lastExportOk = false;
+	static std::string lastExportPath;
+
+	ImGui::BeginDisabled(!canExport);
+	if (Util::Button(T("menu.advanced.export_compile_trace", "Export Trace (Perfetto)"), { -1, 0 })) {
+		const auto path = Util::PathHelpers::GetLogPath().parent_path() / "compile-trace.json";
+		lastExportOk = shaderCache->ExportCompileTrace(path);
+		lastExportPath = path.string();
+	}
+	ImGui::EndDisabled();
+
+	if (!lastExportPath.empty()) {
+		if (lastExportOk) {
+			ImGui::TextColored({ 0.4f, 0.9f, 0.4f, 1.0f }, T("menu.advanced.compile_trace_exported", "Exported: %s"), lastExportPath.c_str());
+		} else {
+			ImGui::TextColored({ 0.9f, 0.4f, 0.4f, 1.0f }, "%s", T("menu.advanced.compile_trace_export_failed", "Export failed; check OpenShaders.log for details."));
+		}
 	}
 }

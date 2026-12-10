@@ -109,7 +109,7 @@ struct THExtendedRendererState
 
 	void SetPSTexture(size_t textureIndex, RE::BSGraphics::Texture* newTexture)
 	{
-		auto* resourceView = newTexture ? REX::W32::AsReal(newTexture->resourceView) : nullptr;
+		ID3D11ShaderResourceView* resourceView = newTexture ? Util::AsReal(newTexture->resourceView) : nullptr;
 
 		PSTexture[textureIndex] = resourceView;
 		PSResourceModifiedBits |= (1 << textureIndex);
@@ -233,7 +233,8 @@ void TerrainHelper::Load()
 {
 	// Install TESObjectLAND hook early so TH is inner relative to TruePBR's PostPostLoad hook.
 	// This ensures TH reads the vanilla material hashKey before TruePBR replaces it with a PBR material.
-	// This intentionally matches TruePBR's REL::RelocationID(18368, 18791).
+	// This intentionally matches TruePBR's REL::RelocationID(18368, 18791), so no extra
+	// VR gate is needed unless those offsets diverge.
 	logger::info("[Terrain Helper] Hooking TESObjectLAND");
 	stl::detour_thunk<TH_TESObjectLAND_SetupMaterial>(REL::RelocationID(18368, 18791));
 }

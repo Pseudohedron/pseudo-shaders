@@ -4,16 +4,43 @@
 #include "Common/Math.hlsli"
 #include "Common/SharedData.hlsli"
 
+// Namespace constants change FXC code generation for VR clouds, so preserve these as named literals.
+#define SKY_SCATTERING_PLANET_RADIUS 6371e3
+#define SKY_SCATTERING_DIRECTION_LENGTH_SQ_EPSILON 1e-8
+#define SKY_SCATTERING_BILLBOARD_COS_EPSILON 1e-3
+#define SKY_SCATTERING_CLOUD_VISIBILITY_EPSILON 1e-6
+#define SKY_SCATTERING_HORIZON_CROP_SCALE 40.0
+#define SKY_SCATTERING_SKY_HORIZON_SCALE 10.0
+#define SKY_SCATTERING_MOON_GLOW_RADIUS_SCALE 12.0
+#define SKY_SCATTERING_MOON_GLOW_FLOOR 0.005
+#define SKY_SCATTERING_MOON_EDGE_RADIUS_SCALE 8.0
+#define SKY_SCATTERING_SUN_CLOUD_WEIGHT_SCALE 4.0
+#define SKY_SCATTERING_CLOUD_HORIZON_FLATTENING 8.0
+#define SKY_SCATTERING_TWILIGHT_HEIGHT 0.1
+#define SKY_SCATTERING_TWILIGHT_THRESHOLD_SCALE 5.0
+#define SKY_SCATTERING_TWILIGHT_SPREAD_SCALE 3.0
+#define SKY_SCATTERING_SHADOW_THRESHOLD_BASE 0.8
+#define SKY_SCATTERING_SHADOW_THRESHOLD_RANGE 0.3
+#define SKY_SCATTERING_SHADOW_FACING_THRESHOLD 0.95
+#define SKY_SCATTERING_SHADOW_SPREAD_SCALE 4.0
+#define SKY_SCATTERING_SHADOW_SPREAD_FLOOR 0.1
+#define SKY_SCATTERING_SHADOW_FACING_SCALE 4.0
+#define SKY_SCATTERING_CLOUD_PHASE_OFFSET 8.194068e-01
+#define SKY_SCATTERING_CLOUD_PHASE_EXPONENT float3(-6.5e+01, -8.370334e+01, 7.810083e+00)
+#define SKY_SCATTERING_CLOUD_PHASE_BIAS 5.5e+01
+#define SKY_SCATTERING_CLOUD_PHASE_WEIGHT float3(9.805233e-06, 1.388198e-01, 2.054747e-03)
+#define SKY_SCATTERING_CLOUD_PHASE_AMBIENT 2.600563e-02
+
 namespace SkyScattering
 {
 	static const float2 ScaleHeight = float2(8e3, 1.2e3);
-	static const float2 AirmassSlope = sqrt(0.5 * 6371e3 / ScaleHeight);
+	static const float2 AirmassSlope = sqrt(0.5 * SKY_SCATTERING_PLANET_RADIUS / ScaleHeight);
 	static const float3 RayleighExtinction = float3(6.6049e-6, 12.345e-6, 29.413e-6);
 	static const float AerosolExtinction = 4.44e-5;
 
 	float3 SafeNormalize(float3 v)
 	{
-		return v * rsqrt(max(dot(v, v), 1e-8));
+		return v * rsqrt(max(dot(v, v), SKY_SCATTERING_DIRECTION_LENGTH_SQ_EPSILON));
 	}
 
 	float4 GetCelestialExtinction(float3 viewDirection)
@@ -49,7 +76,7 @@ namespace SkyScattering
 
 	float GetHorizonCrop(float viewHeight)
 	{
-		float below = saturate(1.0 - viewHeight * 40.0);
+		float below = saturate(1.0 - viewHeight * SKY_SCATTERING_HORIZON_CROP_SCALE);
 		return 1.0 - below * below;
 	}
 
@@ -60,10 +87,10 @@ namespace SkyScattering
 
 	float GetEarthShadow(float elevation, float facing, float sunHeight)
 	{
-		float twilight = 0.1 - sunHeight;
-		float threshold = lerp(0.8 + 0.3 * saturate(twilight * 5.0), 0.95 + saturate(sunHeight * -0.5), facing);
-		float spread = saturate(1.0 - twilight * 3.0);
-		float shadow = saturate(1.0 + elevation - threshold) * (4.0 * (0.1 + spread * spread)) * (1.0 + facing * 4.0);
+		float twilight = SKY_SCATTERING_TWILIGHT_HEIGHT - sunHeight;
+		float threshold = lerp(SKY_SCATTERING_SHADOW_THRESHOLD_BASE + SKY_SCATTERING_SHADOW_THRESHOLD_RANGE * saturate(twilight * SKY_SCATTERING_TWILIGHT_THRESHOLD_SCALE), SKY_SCATTERING_SHADOW_FACING_THRESHOLD + saturate(sunHeight * -0.5), facing);
+		float spread = saturate(1.0 - twilight * SKY_SCATTERING_TWILIGHT_SPREAD_SCALE);
+		float shadow = saturate(1.0 + elevation - threshold) * (SKY_SCATTERING_SHADOW_SPREAD_SCALE * (SKY_SCATTERING_SHADOW_SPREAD_FLOOR + spread * spread)) * (1.0 + facing * SKY_SCATTERING_SHADOW_FACING_SCALE);
 		return smoothstep(0.0, 1.0, smoothstep(0.0, 1.0, shadow));
 	}
 
@@ -84,8 +111,8 @@ namespace SkyScattering
 		float away = 1.0 - facing;
 		float elevation = GetElevation(viewDirection, sunDirection.z);
 		float dustBand = GetDustBand(elevation);
-		float aboveHorizon = saturate(1.0 + viewDirection.z * 10.0);
-		float sunAboveHorizon = saturate(1.0 + viewDirection.z * 40.0);
+		float aboveHorizon = saturate(1.0 + viewDirection.z * SKY_SCATTERING_SKY_HORIZON_SCALE);
+		float sunAboveHorizon = saturate(1.0 + viewDirection.z * SKY_SCATTERING_HORIZON_CROP_SCALE);
 		aboveHorizon *= aboveHorizon;
 		sunAboveHorizon *= sunAboveHorizon;
 
@@ -102,7 +129,7 @@ namespace SkyScattering
 	float GetBillboardRadius(float3 viewDirection, float3 centerDirection, float halfTan)
 	{
 		float cosAngle = dot(viewDirection, centerDirection);
-		if (cosAngle <= 1e-3 || halfTan <= 0.0)
+		if (cosAngle <= SKY_SCATTERING_BILLBOARD_COS_EPSILON || halfTan <= 0.0)
 			return 2.0;
 		return (1.0 - cosAngle * cosAngle) / (cosAngle * cosAngle * halfTan * halfTan);
 	}
@@ -118,8 +145,8 @@ namespace SkyScattering
 
 	float3 GetMoonGlow(float3 viewDirection, float3 moonDirection, float3 moonColor, float moonHalfTan)
 	{
-		float radius = saturate(GetBillboardRadius(viewDirection, SafeNormalize(moonDirection), 12.0 * moonHalfTan));
-		return max(moonColor, 0.0) * (saturate(1.0 / (1.0 + radius * SharedData::enbSettings.SkyScatteringMoonGlowRange) - 0.005) * (1.0 - radius));
+		float radius = saturate(GetBillboardRadius(viewDirection, SafeNormalize(moonDirection), SKY_SCATTERING_MOON_GLOW_RADIUS_SCALE * moonHalfTan));
+		return max(moonColor, 0.0) * (saturate(1.0 / (1.0 + radius * SharedData::enbSettings.SkyScatteringMoonGlowRange) - SKY_SCATTERING_MOON_GLOW_FLOOR) * (1.0 - radius));
 	}
 
 	float3 GetMoonGlow(float3 viewDirection)
@@ -138,14 +165,14 @@ namespace SkyScattering
 	float GetCloudPhase(float3 viewDirection, float3 lightDirection, float cloudAlpha)
 	{
 		float cosTheta = dot(viewDirection, lightDirection);
-		float p1 = cosTheta + 8.194068e-01;
-		float phase = dot(exp(float3(-6.5e+01 * cosTheta - 5.5e+01, -8.370334e+01 * p1 * p1, 7.810083e+00 * cosTheta)), float3(9.805233e-06, 1.388198e-01, 2.054747e-03)) + 2.600563e-02;
+		float p1 = cosTheta + SKY_SCATTERING_CLOUD_PHASE_OFFSET;
+		float phase = dot(exp(float3(SKY_SCATTERING_CLOUD_PHASE_EXPONENT.x * cosTheta - SKY_SCATTERING_CLOUD_PHASE_BIAS, SKY_SCATTERING_CLOUD_PHASE_EXPONENT.y * p1 * p1, SKY_SCATTERING_CLOUD_PHASE_EXPONENT.z * cosTheta)), SKY_SCATTERING_CLOUD_PHASE_WEIGHT) + SKY_SCATTERING_CLOUD_PHASE_AMBIENT;
 		return max(0.0, 1.0 + SharedData::enbSettings.CloudsLightingForwardScattering * (1.0 - cloudAlpha) * (phase * Math::PI - 1.0));
 	}
 
 	float GetCloudLightVisibility(float textureBrightness)
 	{
-		return pow(max(textureBrightness, 1e-6), 6.0 * SharedData::enbSettings.CloudsLightingDensity);
+		return pow(max(textureBrightness, SKY_SCATTERING_CLOUD_VISIBILITY_EPSILON), 6.0 * SharedData::enbSettings.CloudsLightingDensity);
 	}
 
 	float3 DesaturateCloudLight(float3 color)
@@ -162,7 +189,7 @@ namespace SkyScattering
 	{
 		float3 direction = SafeNormalize(moonDirection);
 		float3 color = max(moonColor, 0.0);
-		float radius = GetBillboardRadius(viewDirection, direction, 8.0 * halfTan);
+		float radius = GetBillboardRadius(viewDirection, direction, SKY_SCATTERING_MOON_EDGE_RADIUS_SCALE * halfTan);
 		lit = lit && any(color > 0.0);
 		rim = rim && radius < 1.0;
 		[branch] if (lit || rim)
@@ -191,11 +218,11 @@ namespace SkyScattering
 
 			float sunVisibility = max(SharedData::enbSettings.SkyScatteringSunVisibility, 0.5);
 			if (sunVisibility < 1.0) {
-				float3 flattened = normalize(float3(viewDirection.xy, viewDirection.z * 8.0));
+				float3 flattened = normalize(float3(viewDirection.xy, viewDirection.z * SKY_SCATTERING_CLOUD_HORIZON_FLATTENING));
 				planetShadow *= saturate(dot(flattened.xy, sunDirection.xy) * 0.5 + 0.5 + sunVisibility * 2.0 - 1.0);
 			}
 
-			result *= lerp(1.0, lerp(1.0 - 0.5 * SharedData::enbSettings.SkyScatteringShadowAmount, 1.0, planetShadow), saturate(SharedData::SunColor.w * 4.0));
+			result *= lerp(1.0, lerp(1.0 - 0.5 * SharedData::enbSettings.SkyScatteringShadowAmount, 1.0, planetShadow), saturate(SharedData::SunColor.w * SKY_SCATTERING_SUN_CLOUD_WEIGHT_SCALE));
 
 			[branch] if (SharedData::enbSettings.CloudsLightingSunIntensity > 0.0)
 			{
@@ -233,5 +260,31 @@ namespace SkyScattering
 	}
 #endif
 }
+
+#undef SKY_SCATTERING_PLANET_RADIUS
+#undef SKY_SCATTERING_DIRECTION_LENGTH_SQ_EPSILON
+#undef SKY_SCATTERING_BILLBOARD_COS_EPSILON
+#undef SKY_SCATTERING_CLOUD_VISIBILITY_EPSILON
+#undef SKY_SCATTERING_HORIZON_CROP_SCALE
+#undef SKY_SCATTERING_SKY_HORIZON_SCALE
+#undef SKY_SCATTERING_MOON_GLOW_RADIUS_SCALE
+#undef SKY_SCATTERING_MOON_GLOW_FLOOR
+#undef SKY_SCATTERING_MOON_EDGE_RADIUS_SCALE
+#undef SKY_SCATTERING_SUN_CLOUD_WEIGHT_SCALE
+#undef SKY_SCATTERING_CLOUD_HORIZON_FLATTENING
+#undef SKY_SCATTERING_TWILIGHT_HEIGHT
+#undef SKY_SCATTERING_TWILIGHT_THRESHOLD_SCALE
+#undef SKY_SCATTERING_TWILIGHT_SPREAD_SCALE
+#undef SKY_SCATTERING_SHADOW_THRESHOLD_BASE
+#undef SKY_SCATTERING_SHADOW_THRESHOLD_RANGE
+#undef SKY_SCATTERING_SHADOW_FACING_THRESHOLD
+#undef SKY_SCATTERING_SHADOW_SPREAD_SCALE
+#undef SKY_SCATTERING_SHADOW_SPREAD_FLOOR
+#undef SKY_SCATTERING_SHADOW_FACING_SCALE
+#undef SKY_SCATTERING_CLOUD_PHASE_OFFSET
+#undef SKY_SCATTERING_CLOUD_PHASE_EXPONENT
+#undef SKY_SCATTERING_CLOUD_PHASE_BIAS
+#undef SKY_SCATTERING_CLOUD_PHASE_WEIGHT
+#undef SKY_SCATTERING_CLOUD_PHASE_AMBIENT
 
 #endif

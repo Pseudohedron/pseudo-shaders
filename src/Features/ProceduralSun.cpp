@@ -3,11 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-#include "Effects11.h"
-#include "Effects11/SettingManager.h"
-#include "Globals.h"
-#include "I18n/I18n.h"
-#include "PhysicalSky.h"
+#include "../I18n/I18n.h"
 #include "Utils/UI.h"
 
 #define I18N_KEY_PREFIX "feature.procedural_sun."
@@ -71,14 +67,10 @@ namespace
 
 void ProceduralSun::DrawSettings()
 {
-	const bool managedByENB = IsManagedByENB();
-	const Util::LockedSection ownerLock(managedByENB || IsManagedByPhysicalSky(), managedByENB ?
-																					  T("common.settings_managed_by_enb", "This setting is managed by Effects 11.") :
-																					  T(TKEY("managed_by_physical_sky"), "Procedural Sun is disabled while Physical Sky is enabled."));
+	const auto* lockReason = Feature::FindSettingsLockReason(GetShortName());
+	const Util::LockedSection settingsLock(lockReason != nullptr, lockReason);
 
-	bool enabled = settings.enabled != 0;
-	if (ImGui::Checkbox(T(TKEY("enabled"), "Enabled"), &enabled))
-		settings.enabled = enabled;
+	Util::CheckboxFlag(T(TKEY("enabled"), "Enabled"), settings.enabled);
 
 	ImGui::SliderAngle(T(TKEY("angular_radius"), "Angular Radius"), &settings.sunDiskAngularRadius, 0.05f, 5.0f, "%.2f deg", ImGuiSliderFlags_AlwaysClamp);
 	if (auto _tt = Util::HoverTooltipWrapper())
@@ -96,11 +88,9 @@ void ProceduralSun::DrawSettings()
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::TextWrapped("%s", T(TKEY("cloud_occlusion_strength_tooltip"), "Additional fading of the disc and halo behind clouds. 0 preserves normal cloud blending; higher values hide the sun more strongly. Clear sky is unchanged."));
 
-	bool haloEnabled = settings.haloEnabled != 0;
-	if (ImGui::Checkbox(T(TKEY("halo_enabled"), "Enable Halo"), &haloEnabled))
-		settings.haloEnabled = haloEnabled;
+	Util::CheckboxFlag(T(TKEY("halo_enabled"), "Enable Halo"), settings.haloEnabled);
 
-	ImGui::BeginDisabled(!haloEnabled);
+	ImGui::BeginDisabled(!settings.haloEnabled);
 	ImGui::SliderAngle(T(TKEY("halo_width"), "Halo Width"), &settings.haloAngularWidth, 0.05f, 5.0f, "%.2f deg", ImGuiSliderFlags_AlwaysClamp);
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::TextWrapped("%s", T(TKEY("halo_width_tooltip"), "Angular distance the halo extends beyond the edge of the sun disc."));
@@ -131,17 +121,6 @@ void ProceduralSun::SaveSettings(json& o_json)
 void ProceduralSun::RestoreDefaultSettings()
 {
 	settings = {};
-}
-
-bool ProceduralSun::IsManagedByENB() const
-{
-	const auto& effects11 = globals::features::effects11;
-	return effects11.loaded && effects11.enableEffect && SettingManager::GetSingleton().GetValue<bool>("EnableProceduralSun", "EFFECT");
-}
-
-bool ProceduralSun::IsManagedByPhysicalSky() const
-{
-	return globals::features::physicalSky.IsRendering();
 }
 
 ProceduralSun::PerFrameData ProceduralSun::GetCommonBufferData() const

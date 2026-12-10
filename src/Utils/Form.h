@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 namespace Util
 {
 	// --- SPID Helpers (load-order-portable FormID format) ---
@@ -47,6 +49,12 @@ namespace Util
 	 * @return A string in the format "EditorID (localFormId)", or a SPID fallback.
 	 */
 	std::string GetFormDisplayName(RE::FormID formId);
+
+	/** @brief Cell/worldspace editor ID or location full name, with a same-record fallback. */
+	std::string GetSpatialFormDisplayName(const RE::TESForm* form);
+
+	/** @brief Snapshot registered interior and exterior cells under the engine's form-map lock. */
+	std::vector<RE::TESObjectCELL*> GetLoadedCells();
 
 	/** @brief The form's editor ID, kept by the game or by EditorIDCache, or "" when neither has one. */
 	std::string GetFormEditorID(const RE::TESForm* form);

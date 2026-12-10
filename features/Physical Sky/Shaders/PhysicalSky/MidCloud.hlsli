@@ -13,18 +13,22 @@ Texture2D<float> TexMiddleCell : register(t103);
 float2 UpperSunGridCenter()
 {
 	const float spacing = VolumetricCloudBuffer[0].rayMarchRange / 128.0;
-	return floor(FrameBuffer::CameraPosAdjust.xy / spacing) * spacing;
+	return floor(FrameBuffer::CameraPosAdjust[0].xy / spacing) * spacing;
 }
 
 float UpperSunTransmission(float3 position)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	[branch] if (info.middleLayer.z <= 0.0 && info.cirrusEnabled == 0u) return 1.0;
-	const float2 uv = (position.xy - UpperSunGridCenter()) / (2.0 * info.rayMarchRange) + 0.5;
-	const float2 depth = TexUpperSunDepth.SampleLevel(TransmittanceSampler, uv, 0);
-	const float altitude = CloudProfileAltitude(position, FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius);
-	const float height = saturate((altitude - info.lowCloudTraceBottomAltitude) / max(info.lowCloudTraceTopAltitude - info.lowCloudTraceBottomAltitude, 1.0));
-	return exp(-lerp(depth.x, depth.y, height) * info.sunExtinction);
+	float transmission = 1.0;
+	[branch] if (info.middleLayer.z > 0.0 || info.cirrusEnabled != 0u)
+	{
+		const float2 uv = (position.xy - UpperSunGridCenter()) / (2.0 * info.rayMarchRange) + 0.5;
+		const float2 depth = TexUpperSunDepth.SampleLevel(TransmittanceSampler, uv, 0);
+		const float altitude = CloudProfileAltitude(position, FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius);
+		const float height = saturate((altitude - info.lowCloudTraceBottomAltitude) / max(info.lowCloudTraceTopAltitude - info.lowCloudTraceBottomAltitude, 1.0));
+		transmission = exp(-lerp(depth.x, depth.y, height) * info.sunExtinction);
+	}
+	return transmission;
 }
 
 // Integral of the same non-overlapping smoothstep edges used by density.
@@ -153,22 +157,27 @@ float4 MiddleShapeNoise(float3 position, float footprint, float dimensionalProfi
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	const float frequency = info.middleShape.z;
 	const float altitude = info.middleShape.w > 0.5 ?
-	                           CloudProfileAltitude(position, FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius) :
+	                           CloudProfileAltitude(position, FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius) :
 	                           0.5 * (info.middleLayer.x + info.middleLayer.y);
 	const float3 uv = float3(position.xy - info.cirrusWindOffset, altitude) * frequency;
 	// Low NDF clouds suppress fine interior noise with profile * 3. Interpolate
 	// the mip continuously here: discrete profile bands would mark thin decks.
 	const float profileMip = saturate(dimensionalProfile) * 3.0;
 	uint width, height, depth;
+	float4 noise;
 	[branch] if (info.useVoxelNoise != 0u)
 	{
 		NoiseVoxel.GetDimensions(width, height, depth);
 		const float mip = max(profileMip, log2(max(footprint * frequency * max(max(width, height), depth), 1.0)));
-		return NoiseVoxel.SampleLevel(TileableSampler, uv, mip);
+		noise = NoiseVoxel.SampleLevel(TileableSampler, uv, mip);
 	}
-	TexCloudShapeNoise.GetDimensions(width, height, depth);
-	const float mip = max(profileMip, log2(max(footprint * frequency * max(max(width, height), depth), 1.0)));
-	return TexCloudShapeNoise.SampleLevel(TileableSampler, uv, mip);
+	else
+	{
+		TexCloudShapeNoise.GetDimensions(width, height, depth);
+		const float mip = max(profileMip, log2(max(footprint * frequency * max(max(width, height), depth), 1.0)));
+		noise = TexCloudShapeNoise.SampleLevel(TileableSampler, uv, mip);
+	}
+	return noise;
 }
 
 // As/Ac is an authored fibrous/rounded morphology blend, not an ice fraction.
@@ -249,8 +258,8 @@ MiddleInterval MiddleDensityInterval(float4 column0, float4 column1, float3 star
 	if (column1.z <= 0.0)
 		column1.xyw = column0.xyw;
 	interval.heights = float2(
-		(CloudProfileAltitude(start, FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius) - column0.x) / max(column0.y - column0.x, 1e-5),
-		(CloudProfileAltitude(end, FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius) - column1.x) / max(column1.y - column1.x, 1e-5));
+		(CloudProfileAltitude(start, FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius) - column0.x) / max(column0.y - column0.x, 1e-5),
+		(CloudProfileAltitude(end, FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius) - column1.x) / max(column1.y - column1.x, 1e-5));
 	if (max(interval.heights.x, interval.heights.y) <= 0.0 || min(interval.heights.x, interval.heights.y) >= 1.0)
 		return interval;
 	interval.masses = float2(MiddleProfileIntegral(interval.heights.x, info.middleShape.x),
@@ -265,7 +274,7 @@ MiddleInterval MiddleDensityInterval(float4 column0, float4 column1, float3 star
 		const float4 column = 0.5 * (column0 + column1);
 		const float3 center = lerp(start, end, centerFraction);
 		const float4 noise = reuseNoise ? sharedNoise : MiddleShapeNoise(center, footprint, MiddleLocalProfile(column, centerHeight));
-		const float distance = length(center - (FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ))) * GAME_UNIT_TO_M;
+		const float distance = length(center - (FrameBuffer::CameraPosAdjust[0].xyz - float3(0, 0, info.bottomZ))) * GAME_UNIT_TO_M;
 		float2 ratio;
 		const float2 nodes = float2(0.2113248654, 0.7886751346);
 		// In the carrier interior the profile is constant. Above the billow's
@@ -336,7 +345,7 @@ float MiddleRatioMass(float2 samples, float fraction)
 float2 MiddleColumnDepths(float4 column, float3 position, float footprint = 0.0)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	const float curve = CloudCurvatureOffset(position.xy - FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius);
+	const float curve = CloudCurvatureOffset(position.xy - FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius);
 	const float width = max(column.y - column.x, 1e-5);
 	const float h = saturate((position.z + curve - column.x) / width);
 	const float soft = info.middleShape.x;
@@ -347,7 +356,7 @@ float2 MiddleColumnDepths(float4 column, float3 position, float footprint = 0.0)
 	{
 		const float3 center = float3(position.xy, 0.5 * (column.x + column.y) - curve);
 		const float4 noise = MiddleShapeNoise(center, max(footprint, width * 0.5), peak);
-		const float distance = length(center - (FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ))) * GAME_UNIT_TO_M;
+		const float distance = length(center - (FrameBuffer::CameraPosAdjust[0].xyz - float3(0, 0, info.bottomZ))) * GAME_UNIT_TO_M;
 		const float2 nodes = float2(0.5230296028, 0.8931839209);
 		float2 lower, upper;
 		[unroll] for (uint i = 0u; i < 2u; ++i)
@@ -374,14 +383,14 @@ float MiddleCloudDensity(float3 position, out float4 model, out float2 opticalDe
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
 	if (info.middleLayer.z <= 0.0)
 		return 0.0;
-	const float altitude = CloudProfileAltitude(position, FrameBuffer::CameraPosAdjust.xy, info.cloudCurvatureRadius);
+	const float altitude = CloudProfileAltitude(position, FrameBuffer::CameraPosAdjust[0].xy, info.cloudCurvatureRadius);
 	const float4 column = MiddleCloudColumn(position.xy, footprint, 0.0, true, altitude);
 	if (column.z <= 0.0 || altitude <= column.x || altitude >= column.y)
 		return 0.0;
 	const float h = (altitude - column.x) / max(column.y - column.x, 1e-5);
 	const float profile = MiddleLocalProfile(column, h);
 	const float4 noise = info.skipShapeNoise != 0u ? 0.0 : MiddleShapeNoise(position, footprint, profile);
-	const float shaped = MiddleShapedProfile(noise, profile, h, column.w, length(position - (FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ))) * GAME_UNIT_TO_M);
+	const float shaped = MiddleShapedProfile(noise, profile, h, column.w, length(position - (FrameBuffer::CameraPosAdjust[0].xyz - float3(0, 0, info.bottomZ))) * GAME_UNIT_TO_M);
 	model = float4(column.z / info.middleLayer.z, h, column.w, shaped);
 	opticalDepth = MiddleColumnDepths(column, position, footprint);
 	return info.middleLayer.z * shaped;
@@ -442,15 +451,9 @@ float MiddleCloudSegment(inout float3 position, float3 start, float3 end, inout 
 // interval integrates a carrier reconstructed between its endpoint columns,
 // so thin clouds do not fall between light probes. Distinct from the distant shadow
 // cast onto low clouds, which can start well below the middle layer.
-float MiddleSelfShadowDepth(float3 position, float3 direction)
+float IntegrateMiddleSelfShadowDepth(float3 position, float3 direction, float distance)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	[branch] if (info.middleLayer.z <= 0.0) return 0.0;
-	const float3 origin = float3(position.xy - FrameBuffer::CameraPosAdjust.xy, position.z);
-	const float2 interval = IntersectCloudBelow(origin, direction, info.middleLayer.y, info.cloudCurvatureRadius);
-	const float distance = clamp(interval.y, 0.0, 3000.0 * GAME_UNITS_PER_METER);
-	if (distance <= 0.0)
-		return 0.0;
 	const uint samples = 8u;
 	const float4 tailNoise = info.skipShapeNoise != 0u ? 0.0 : MiddleShapeNoise(position + direction * (0.5 * distance), distance, 0.0);
 	float4 column0 = MiddleCloudColumn(position.xy);
@@ -484,25 +487,44 @@ float MiddleSelfShadowDepth(float3 position, float3 direction)
 	return depth * GAME_UNIT_TO_M;
 }
 
+float MiddleSelfShadowDepth(float3 position, float3 direction)
+{
+	const VolumetricCloudData info = VolumetricCloudBuffer[0];
+	float depth = 0.0;
+	[branch] if (info.middleLayer.z > 0.0)
+	{
+		const float3 origin = float3(position.xy - FrameBuffer::CameraPosAdjust[0].xy, position.z);
+		const float2 interval = IntersectCloudBelow(origin, direction, info.middleLayer.y, info.cloudCurvatureRadius);
+		const float distance = clamp(interval.y, 0.0, 3000.0 * GAME_UNITS_PER_METER);
+		if (distance > 0.0)
+			depth = IntegrateMiddleSelfShadowDepth(position, direction, distance);
+	}
+	return depth;
+}
+
 // One weather column at the first layer crossing. Replace the soft edges by
 // equal-area inset bounds: the full vertical optical depth is unchanged.
 // Lighting is independent of the camera's finite view-march distance.
 float2 MiddleRayDepth(float3 position, float3 direction)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	[branch] if (info.middleLayer.z <= 0.0) return 0.0;
-	const float3 origin = float3(position.xy - FrameBuffer::CameraPosAdjust.xy, position.z);
-	const float2 center = IntersectCloudBelow(origin, direction, 0.5 * (info.middleLayer.x + info.middleLayer.y), info.cloudCurvatureRadius);
-	const float distance = max(center.x > 0.0 ? center.x : center.y, 0.0);
-	const float4 column = MiddleCloudColumn(position.xy + direction.xy * min(distance, 1e8), info.rayMarchRange / 128.0);
-	const float inset = 0.5 * info.middleShape.x * (column.y - column.x);
-	const float2 outer = max(IntersectCloudBelow(origin, direction, column.y - inset, info.cloudCurvatureRadius), 0.0);
-	const float2 inner = clamp(IntersectCloudBelow(origin, direction, column.x + inset, info.cloudCurvatureRadius), outer.x, outer.y);
-	const float length = max((inner.x - outer.x) + (outer.y - inner.y), 0.0);
-	const float3 hit = position + direction * min(distance, 1e8);
-	const float2 vertical = MiddleColumnDepths(column, hit, info.rayMarchRange / 128.0);
-	const float verticalDepth = vertical.x + vertical.y;
-	return float2(verticalDepth * length / max((column.y - column.x) * (1.0 - info.middleShape.x), 1e-5), verticalDepth);
+	float2 depth = 0.0;
+	[branch] if (info.middleLayer.z > 0.0)
+	{
+		const float3 origin = float3(position.xy - FrameBuffer::CameraPosAdjust[0].xy, position.z);
+		const float2 center = IntersectCloudBelow(origin, direction, 0.5 * (info.middleLayer.x + info.middleLayer.y), info.cloudCurvatureRadius);
+		const float distance = max(center.x > 0.0 ? center.x : center.y, 0.0);
+		const float4 column = MiddleCloudColumn(position.xy + direction.xy * min(distance, 1e8), info.rayMarchRange / 128.0);
+		const float inset = 0.5 * info.middleShape.x * (column.y - column.x);
+		const float2 outer = max(IntersectCloudBelow(origin, direction, column.y - inset, info.cloudCurvatureRadius), 0.0);
+		const float2 inner = clamp(IntersectCloudBelow(origin, direction, column.x + inset, info.cloudCurvatureRadius), outer.x, outer.y);
+		const float length = max((inner.x - outer.x) + (outer.y - inner.y), 0.0);
+		const float3 hit = position + direction * min(distance, 1e8);
+		const float2 vertical = MiddleColumnDepths(column, hit, info.rayMarchRange / 128.0);
+		const float verticalDepth = vertical.x + vertical.y;
+		depth = float2(verticalDepth * length / max((column.y - column.x) * (1.0 - info.middleShape.x), 1e-5), verticalDepth);
+	}
+	return depth;
 }
 
 // Hemispheric diffusion fit, not direct-beam Beer transmission. Transport
@@ -515,8 +537,8 @@ float2 MiddleAmbientResponse(float2 depth)
 float3 MiddleCloudDisplacement(float3 position)
 {
 	const VolumetricCloudData info = VolumetricCloudBuffer[0];
-	const float2 relative = position.xy - FrameBuffer::CameraPosAdjust.xy;
-	const float2 previous = relative + FrameBuffer::CameraPosAdjust.xy - info.previousCamera.xy - info.cirrusWindDelta;
+	const float2 relative = position.xy - FrameBuffer::CameraPosAdjust[0].xy;
+	const float2 previous = relative + FrameBuffer::CameraPosAdjust[0].xy - info.previousCamera[0].xy - info.cirrusWindDelta;
 	const float previousRadius = info.noisePadding.x > 0.0 ? info.noisePadding.x : info.cloudCurvatureRadius;
 	const float curveDelta = dot(previous - relative, previous + relative) / info.cloudCurvatureRadius +
 	                         dot(previous, previous) / previousRadius * ((info.cloudCurvatureRadius - previousRadius) / info.cloudCurvatureRadius);

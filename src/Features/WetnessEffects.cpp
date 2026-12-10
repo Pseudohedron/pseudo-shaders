@@ -1,8 +1,25 @@
 #include "WetnessEffects.h"
-#include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
+#include "CSEditor.h"
+#include "CharacterRainSurfaces.h"
+#include "Globals.h"
 #include "I18n/I18n.h"
 #include "Menu.h"
+#include "SceneSelector.h"
+#include "State.h"
 #include "Utils/DebugSection.h"
+#include "Utils/MathUtils.h"
+#include "Utils/RainWeather.h"
+#include "Utils/SettingsControl.h"
+#include "Utils/UI.h"
+
+#include <array>
+#include <cmath>
+
+#include <RE/T/TESClimate.h>
+#include <RE/T/TESDataHandler.h>
+#include <RE/T/TESRegion.h>
+#include <RE/T/TESRegionDataWeather.h>
+#include <RE/W/WeatherType.h>
 
 #define I18N_KEY_PREFIX "feature.wetness_effects."
 
@@ -12,12 +29,13 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	MaxRainWetness,
 	MaxPuddleWetness,
 	MaxShoreWetness,
+	GrassWetnessRoughness,
 	ShoreRange,
 	PuddleRadius,
 	PuddleMaxAngle,
 	PuddleMinWetness,
 	MinRainWetness,
-	SkinWetness,
+	HairWetness,
 	WeatherTransitionSpeed,
 	EnableRaindropFx,
 	EnableSplashes,
@@ -35,6 +53,18 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	RippleRadius,
 	RippleBreadth,
 	RippleLifetime,
+	EnableCharacterRainSpots,
+	CharacterSpotDensity,
+	CharacterSpotRadius,
+	CharacterSpotStrength,
+	CharacterSpotRoughness,
+	CharacterSpotNormalStrength,
+	CharacterSpotDebug,
+	CharacterCoatIntensity,
+	CharacterWetSheen,
+	CharacterRainActivityMultiplier,
+	CharacterDryTime,
+	EnableWeaponRainDrops,
 	WallRainDensity,
 	WallRainDropSize,
 	WallRainSpeed,
@@ -71,6 +101,31 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	WetnessOverride,
 	PuddleWetnessOverride,
 	RainOverride)
+
+namespace
+{
+	struct CharacterRainSettingLimits
+	{
+		static constexpr float kMinimumDensity = 0.0f;
+		static constexpr float kMaximumDensity = 1.0f;
+		static constexpr float kMinimumRadius = 0.2f;
+		static constexpr float kMaximumRadius = 3.0f;
+		static constexpr float kMinimumStrength = 0.0f;
+		static constexpr float kMaximumStrength = 1.0f;
+		static constexpr float kMinimumRoughness = 0.08f;
+		static constexpr float kMaximumRoughness = 0.6f;
+		static constexpr float kMinimumNormalStrength = 0.0f;
+		static constexpr float kMaximumNormalStrength = 1.0f;
+		static constexpr float kMinimumCoatIntensity = 0.0f;
+		static constexpr float kMaximumCoatIntensity = 8.0f;
+		static constexpr float kMinimumWetSheen = 0.0f;
+		static constexpr float kMaximumWetSheen = 1.0f;
+		static constexpr float kMinimumActivity = 0.25f;
+		static constexpr float kMaximumActivity = 8.0f;
+		static constexpr float kMinimumDryTime = 2.0f;
+		static constexpr float kMaximumDryTime = 60.0f;
+	};
+}
 
 // Climate preset data - defines regional weather characteristics
 // Precipitation rates calculated from actual shader mechanics: grid size, interval, and raindrop chance
@@ -260,13 +315,6 @@ static const char* GetClimatePresetShortDescription(size_t a_index)
 	}
 }
 
-static void DrawWeatherAnalysisLabel(const char* a_label)
-{
-	const auto& palette = Menu::GetSingleton()->GetTheme().Palette;
-	ImGui::TextColored(palette.Text, "%s", a_label);
-	ImGui::Spacing();
-}
-
 static std::vector<const char*> GetClimatePresetDetailedDescription(size_t a_index)
 {
 	switch (a_index) {
@@ -408,6 +456,7 @@ namespace Ripples
 
 void WetnessEffects::PostPostLoad()
 {
+	CharacterRainSurfaces::Install();
 	splashesOfStormsLoaded = static_cast<bool>(GetModuleHandle(L"po3_SplashesOfStorms.dll"));
 	if (splashesOfStormsLoaded) {
 		logger::info("[{}] Splashes of Storms detected, compatibility enabled", GetName());
@@ -418,10 +467,89 @@ void WetnessEffects::PostPostLoad()
 	Ripples::Install();
 }
 
+void WetnessEffects::DataLoaded()
+{
+	CalibrateRainDensity();
+	CharacterRainSurfaces::RegisterEvents();
+}
+
+void WetnessEffects::CalibrateRainDensity()
+{
+	regularRainDensity = {};
+	regularRainWeathers.clear();
+	auto* dataHandler = RE::TESDataHandler::GetSingleton();
+	if (!dataHandler)
+		return;
+
+	constexpr RE::FormID kMagicStormWeatherId = 0x0D4886;
+	const auto* magicStorm = dataHandler->LookupForm<RE::TESWeather>(kMagicStormWeatherId, "Skyrim.esm");
+	const auto includeWeather = [&](const RE::WeatherType* entry) {
+		if (!entry || (!entry->chance && !entry->global))
+			return;
+		const auto* weather = entry->weather;
+		if (!weather || weather == magicStorm || weather->IsDeleted() || weather->IsIgnored() ||
+			regularRainWeathers.contains(weather->GetFormID()))
+			return;
+
+		Util::Rain::RainObservation observation;
+		Util::Rain::ReadAuthoredPrecipitation(*weather, globals::game::isVR, observation);
+		if (observation.authoredDensity && Util::Rain::DetectWeather(observation).intensity > 0.0f &&
+			regularRainDensity.Include(*observation.authoredDensity))
+			regularRainWeathers.insert(weather->GetFormID());
+	};
+
+	for (auto* climate : dataHandler->GetFormArray<RE::TESClimate>()) {
+		if (!climate || climate->IsDeleted() || climate->IsIgnored())
+			continue;
+		for (const auto* entry : climate->weatherList)
+			includeWeather(entry);
+	}
+	for (const auto* region : dataHandler->GetFormArray<RE::TESRegion>()) {
+		if (!region || !region->dataList || region->IsDeleted() || region->IsIgnored())
+			continue;
+		for (auto* regionData : region->dataList->regionDataList) {
+			if (!regionData || regionData->GetType() != RE::TESRegionData::Type::kWeather)
+				continue;
+			auto* weatherData = static_cast<RE::TESRegionDataWeather*>(regionData);
+			for (const auto* entry : weatherData->weatherTypes)
+				includeWeather(entry);
+		}
+	}
+
+	if (regularRainDensity.HasSpread())
+		logger::info("[{}] Rain density calibrated from {:.2f} to {:.2f} across {} regular weathers",
+			GetName(), regularRainDensity.minimum, regularRainDensity.maximum, regularRainWeathers.size());
+}
+
+void WetnessEffects::GameLoaded()
+{
+	characterSurfaceWetness = 0.0f;
+	characterWetnessFrame.Reset();
+	CharacterRainSurfaces::QueueLoadedActors();
+}
+
 void WetnessEffects::DrawSettings()
 {
+	if (!Util::BeginPillTabBar("##WetnessEffectsTabs"))
+		return;
+
+	if (Util::BeginPillTabItem(T(TKEY("tab_environment_wetness"), "Environment Wetness"))) {
+		DrawEnvironmentWetnessSettings();
+		Util::EndPillTabItem();
+	}
+
+	if (Util::BeginPillTabItem(T(TKEY("tab_character_wet_effects"), "Character Wet Effects"))) {
+		DrawCharacterRainSettings();
+		Util::EndPillTabItem();
+	}
+
+	Util::EndPillTabBar();
+}
+
+void WetnessEffects::DrawEnvironmentWetnessSettings()
+{
 	// Climate Preset Selection - Always visible at the top
-	Util::DrawSectionHeader(T(TKEY("climate_presets"), "Climate Presets"), false, false);
+	ImGui::SeparatorText(T(TKEY("climate_presets"), "Climate Presets"));
 
 	ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.2f, 0.3f, 0.4f, 0.6f));    // Subtle blue background
 	ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.25f, 0.35f, 0.45f, 0.8f));  // Slightly darker for button
@@ -431,21 +559,14 @@ void WetnessEffects::DrawSettings()
 	for (size_t i = 0; i < CLIMATE_PRESET_INFO.size(); ++i) {
 		presetNames[i] = GetClimatePresetDisplayName(i);
 	}
-	// Map preset enum to combo index (Custom=0, Legacy=1, Nordic=2, Arctic=3, Coastal=4, Monsoon=5)
-	int currentComboIndex = static_cast<int>(climatePreset);
-
-	if (ImGui::Combo(T(TKEY("climate_preset"), "Climate Preset"), &currentComboIndex, presetNames, static_cast<int>(CLIMATE_PRESET_INFO.size()))) {  // Map combo index back to preset enum
-		// Simplified: map combo index directly to enum, with bounds check
-		ClimatePreset newPreset = (currentComboIndex >= 0 && currentComboIndex < static_cast<int>(CLIMATE_PRESET_INFO.size())) ? static_cast<ClimatePreset>(currentComboIndex) : defaultPreset;
-
-		// Update the preset selection
-		climatePreset = newPreset;
-
+	// The combo index is the preset enum value (Custom=0, Legacy=1, Nordic=2, Arctic=3, Coastal=4, Monsoon=5)
+	if (Util::Combo(T(TKEY("climate_preset"), "Climate Preset"), &climatePreset, presetNames)) {
 		// Apply preset settings (but not for Custom, which just means user-modified)
-		if (newPreset != ClimatePreset::Custom) {
-			ApplyClimatePreset(newPreset);
+		if (climatePreset != ClimatePreset::Custom) {
+			ApplyClimatePreset(climatePreset);
 		}
 	}
+	const int currentComboIndex = static_cast<int>(climatePreset);
 
 	ImGui::PopStyleColor(2);  // Pop both style colors
 	if (auto _tt = Util::HoverTooltipWrapper()) {
@@ -483,7 +604,7 @@ void WetnessEffects::DrawSettings()
 	ImGui::Spacing();
 
 	if (ImGui::TreeNodeEx(T(TKEY("wetness_effects"), "Wetness Effects"), ImGuiTreeNodeFlags_DefaultOpen)) {
-		if (ImGui::Checkbox(T(TKEY("enable_wetness"), "Enable Wetness"), (bool*)&settings.EnableWetnessEffects)) {
+		if (Util::CheckboxFlag(T(TKEY("enable_wetness"), "Enable Wetness"), settings.EnableWetnessEffects)) {
 			Ripples::UpdateSettings();  // Update cache when settings change
 		}
 		if (auto _tt = Util::HoverTooltipWrapper()) {
@@ -492,6 +613,7 @@ void WetnessEffects::DrawSettings()
 		ImGui::SliderFloat(T(TKEY("rain_wetness"), "Rain Wetness"), &settings.MaxRainWetness, 0.0f, 2.5f);
 		if (ImGui::IsItemDeactivatedAfterEdit())
 			DetectCurrentPreset();
+		ImGui::SliderFloat(T(TKEY("grass_wet_roughness"), "Grass Wet Roughness"), &settings.GrassWetnessRoughness, 0.05f, 0.5f, "%.2f");
 
 		ImGui::SliderFloat(T(TKEY("puddle_wetness"), "Puddle Wetness"), &settings.MaxPuddleWetness, 0.0f, 6.0f);
 		if (ImGui::IsItemDeactivatedAfterEdit())
@@ -505,14 +627,14 @@ void WetnessEffects::DrawSettings()
 	ImGui::Spacing();
 
 	if (ImGui::TreeNodeEx(T(TKEY("raindrop_effects"), "Raindrop Effects"), ImGuiTreeNodeFlags_DefaultOpen)) {
-		ImGui::Checkbox(T(TKEY("enable_raindrop_effects"), "Enable Raindrop Effects"), (bool*)&settings.EnableRaindropFx);
+		Util::CheckboxFlag(T(TKEY("enable_raindrop_effects"), "Enable Raindrop Effects"), settings.EnableRaindropFx);
 
 		ImGui::BeginDisabled(!settings.EnableRaindropFx);
 
-		ImGui::Checkbox(T(TKEY("enable_splashes"), "Enable Splashes"), (bool*)&settings.EnableSplashes);
+		Util::CheckboxFlag(T(TKEY("enable_splashes"), "Enable Splashes"), settings.EnableSplashes);
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::Text("%s", T(TKEY("enable_splashes_tooltip"), "Enables small splashes of wetness on dry surfaces."));
-		ImGui::Checkbox(T(TKEY("enable_ripples"), "Enable Ripples"), (bool*)&settings.EnableRipples);
+		Util::CheckboxFlag(T(TKEY("enable_ripples"), "Enable Ripples"), settings.EnableRipples);
 		if (auto _tt = Util::HoverTooltipWrapper())
 			ImGui::Text("%s", T(TKEY("enable_ripples_tooltip"), "Enables circular ripples on puddles, and to a less extent other wet surfaces"));
 
@@ -521,7 +643,7 @@ void WetnessEffects::DrawSettings()
 		                                T(TKEY("enable_vanilla_ripples_controlled"), "Enable Vanilla Ripples - Controlled by Splashes of Storms") :
 		                                T(TKEY("enable_vanilla_ripples"), "Enable Vanilla Ripples");
 
-		if (ImGui::Checkbox(checkboxLabel, (bool*)&settings.EnableVanillaRipples)) {
+		if (Util::CheckboxFlag(checkboxLabel, settings.EnableVanillaRipples)) {
 			Ripples::UpdateSettings();  // Update cache when settings change
 		}
 		if (auto _tt = Util::HoverTooltipWrapper()) {
@@ -587,9 +709,7 @@ void WetnessEffects::DrawSettings()
 		}
 
 		if (ImGui::TreeNodeEx(T(TKEY("wall_rain_flow"), "Surface Rain Flow"))) {
-			bool enableWallRain = settings.EnableWallRain != 0;
-			if (ImGui::Checkbox(T(TKEY("wall_rain_enabled"), "Enable Surface Rain Flow"), &enableWallRain))
-				settings.EnableWallRain = enableWallRain;
+			Util::CheckboxFlag(T(TKEY("wall_rain_enabled"), "Enable Surface Rain Flow"), settings.EnableWallRain);
 			if (auto _tt = Util::HoverTooltipWrapper())
 				ImGui::Text("%s", T(TKEY("wall_rain_enabled_tooltip"), "Raised water beads and narrow streams on exposed surfaces outside puddles. Beads rest on level surfaces and flow more on steeper slopes. Uses Enable Raindrop Effects and Effect Range; excludes grass."));
 
@@ -650,10 +770,6 @@ void WetnessEffects::DrawSettings()
 			ImGui::Text("%s", T(TKEY("min_rain_wetness_tooltip"), "The minimum amount an object gets wet from rain."));
 		}
 
-		ImGui::SliderFloat(T(TKEY("skin_wetness"), "Skin Wetness"), &settings.SkinWetness, 0.0f, 1.0f);
-		if (auto _tt = Util::HoverTooltipWrapper()) {
-			ImGui::Text("%s", T(TKEY("skin_wetness_tooltip"), "How wet character skin and hair get during rain."));
-		}
 		ImGui::SliderInt(T(TKEY("shore_range"), "Shore Range"), (int*)&settings.ShoreRange, 1, 64);
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			auto meters = Util::Units::GameUnitsToMeters(static_cast<float>(settings.ShoreRange));
@@ -687,13 +803,30 @@ void WetnessEffects::DrawSettings()
 
 		ImGui::TreePop();
 	}
+	// The weather picker has no scene-context meaning, so hide it while a Scene Manager replica is
+	// borrowing this panel to author overrides.
+	if (SettingsControl::IsReplicating())
+		return;
+
+	ImGui::Spacing();
+	ImGui::Spacing();
+	auto& csEditor = globals::features::csEditor;
+	if (csEditor.loaded) {
+		if (ImGui::SmallButton(T(TKEY("open_weather_picker"), "Open Weather Picker"))) {
+			globals::features::sceneSelector.OpenWeatherOverlay();
+			globals::state->MarkSettingsChanged();
+		}
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("open_weather_picker_tooltip"), "Open the Weather Picker widget, which stays open when the main menu is closed"));
+		}
+	}
 }
 
 void WetnessEffects::DrawDebugSection()
 {
 	// The debug overrides have no scene-context meaning, so hide them while a Scene Manager replica is
 	// borrowing this panel to author overrides.
-	if (SceneWidgetInterceptor::IsArmed())
+	if (SettingsControl::IsReplicating())
 		return;
 
 	Util::DebugSection section;
@@ -720,124 +853,138 @@ void WetnessEffects::DrawDebugSection()
 	if (debugSettings.EnableRainOverride) {
 		ImGui::SliderFloat2(T(TKEY("rain_in_exterior"), "Rain In/Exterior"), &debugSettings.RainOverride.x, 0.0f, 1.0f);
 	}
+
+	ImGui::BeginDisabled(!settings.EnableWetnessEffects || !settings.EnableCharacterRainSpots);
+	const char* debugModes[] = {
+		T(TKEY("character_debug_shading"), "Water Shading"),
+		T(TKEY("character_debug_combined"), "Combined Coverage"),
+		T(TKEY("character_debug_static"), "Settled Beads Only"),
+		T(TKEY("character_debug_impacts"), "Arriving Drops Only"),
+		T(TKEY("character_debug_flow"), "Flowing Rivulets Only"),
+		T(TKEY("character_debug_surfaces"), "Eligible Character Surfaces"),
+		T(TKEY("character_debug_weapons"), "Held Weapon Classification")
+	};
+	static_assert(std::size(debugModes) == static_cast<std::size_t>(CharacterDebugMode::Count));
+	Util::Combo(T(TKEY("character_spot_debug"), "Water Layer Debug"), &settings.CharacterSpotDebug, debugModes);
+	ImGui::EndDisabled();
 }
 
 // =====================
 // UI/ImGui Helper Functions
 // =====================
 
-// Helper for meteorological rain type classification
-static void DrawRainTypeLabel(const char* prefix, float rate)
+static const char* GetRainStrengthLabel(Util::Rain::RainStrength strength)
 {
-	// Meteorological categories (mm/hr):
-	// Light: <2.5, Moderate: 2.5-7.5, Heavy: 7.5-15, Extreme: >15
-	const char* label = "";
-	ImVec4 valueColor = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
-	Util::ColorCodedValueConfig config;
-	config.format = "%.2f mm/hr";
-	config.sameLine = true;
-	config.tooltipText = nullptr;
-	config.thresholds = {
-		{ 2.5f, ImVec4(0.5f, 0.7f, 1.0f, 1.0f) },    // Light (Blue)
-		{ 7.5f, ImVec4(0.2f, 0.8f, 0.2f, 1.0f) },    // Moderate (Green)
-		{ 15.0f, ImVec4(1.0f, 0.7f, 0.2f, 1.0f) },   // Heavy (Orange)
-		{ FLT_MAX, ImVec4(1.0f, 0.2f, 0.2f, 1.0f) }  // Extreme (Red)
-	};
-	if (rate < 2.5f) {
-		label = T(TKEY("rain_light"), "Light Rain");
-		valueColor = config.thresholds[0].color;
-	} else if (rate < 7.5f) {
-		label = T(TKEY("rain_moderate"), "Moderate Rain");
-		valueColor = config.thresholds[1].color;
-	} else if (rate < 15.0f) {
-		label = T(TKEY("rain_heavy"), "Heavy Rain");
-		valueColor = config.thresholds[2].color;
-	} else {
-		label = T(TKEY("rain_extreme"), "Extreme Rain");
-		valueColor = config.thresholds[3].color;
+	using Util::Rain::RainStrength;
+	switch (strength) {
+	case RainStrength::Light:
+		return T(TKEY("rain_type_light"), "Light Rain");
+	case RainStrength::Moderate:
+		return T(TKEY("rain_type_moderate"), "Moderate Rain");
+	case RainStrength::Heavy:
+		return T(TKEY("rain_type_heavy"), "Heavy Rain");
+	case RainStrength::Rain:
+		return T(TKEY("rain_type_generic"), "Rain");
+	case RainStrength::None:
+		return T(TKEY("rain_type_none"), "No Rain");
 	}
-	// Print prefix (uncolored), then value (colored), then meteorological label (colored, after value)
-	ImGui::Text("%s:", prefix);
-	ImGui::SameLine();
-	ImGui::TextColored(valueColor, config.format, rate);
-	ImGui::SameLine();
-	ImGui::TextColored(valueColor, "(%s)", label);
-	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("rain_types_header"), "Meteorological rain types:"));
-		ImGui::BulletText("%s", T(TKEY("rain_types_light"), "Light: <2.5 mm/hr"));
-		ImGui::BulletText("%s", T(TKEY("rain_types_moderate"), "Moderate: 2.5 - 7.5 mm/hr"));
-		ImGui::BulletText("%s", T(TKEY("rain_types_heavy"), "Heavy: 7.5 - 15 mm/hr"));
-		ImGui::BulletText("%s", T(TKEY("rain_types_extreme"), "Extreme: >15 mm/hr"));
-	}
+	return "";
 }
 
 // =====================
 // Weather/Precipitation Analysis Helpers
 // =====================
 
-static float linearstep(float edge0, float edge1, float x)
+void WetnessEffects::DrawCharacterRainSettings()
 {
-	if (edge0 >= edge1)
-		return x >= edge1 ? 1.0f : 0.0f;
-	return std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+	ImGui::SeparatorText(T(TKEY("character_activation_exposure"), "Activation & Exposure"));
+	if (Util::CheckboxFlag(T(TKEY("enable_wetness"), "Enable Wetness"), settings.EnableWetnessEffects)) {
+		Ripples::UpdateSettings();
+	}
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextUnformatted(T(TKEY("enable_wetness_tooltip"), "Enables a wetness effect near water and when it is raining."));
+
+	ImGui::BeginDisabled(!settings.EnableWetnessEffects);
+	Util::CheckboxFlag(T(TKEY("enable_character_rain_spots"), "Enable Character Wet Drops"), settings.EnableCharacterRainSpots);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextUnformatted(T(TKEY("character_rain_spots_tooltip"), "Three reflective water layers on compatible opaque skin, clothing and armor: tiny settled beads, fresh arriving drops, and long flowing rivulets. Activity follows Wetness rather than rain-particle visibility. Equipped weapons use stationary beads and a wet sheen instead of trails. All patterns remain attached to their model and require Enable Wetness."));
+	ImGui::EndDisabled();
+
+	const bool characterEffectsDisabled = !settings.EnableWetnessEffects || !settings.EnableCharacterRainSpots;
+	ImGui::BeginDisabled(characterEffectsDisabled);
+	ImGui::SliderFloat(T(TKEY("character_rain_activity"), "Drop Activity"), &settings.CharacterRainActivityMultiplier,
+		CharacterRainSettingLimits::kMinimumActivity, CharacterRainSettingLimits::kMaximumActivity, "%.2fx");
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextUnformatted(T(TKEY("character_rain_activity_tooltip"), "Multiplier for character-drop density and arrival rate. Reduce it for low wetness or raise it for saturated surfaces."));
+	ImGui::SliderFloat(T(TKEY("character_dry_time"), "Character Dry Time"), &settings.CharacterDryTime,
+		CharacterRainSettingLimits::kMinimumDryTime, CharacterRainSettingLimits::kMaximumDryTime, "%.0f sec");
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextUnformatted(T(TKEY("character_dry_time_tooltip"), "How long broad retained character sheen takes to fade after global weather wetness falls. Cover immediately suppresses localized beads, impacts, and rivulets; shelter does not start a separate per-character dry timer."));
+	ImGui::EndDisabled();
+
+	ImGui::Spacing();
+	ImGui::SeparatorText(T(TKEY("character_drops_trails"), "Drops & Trails"));
+
+	ImGui::BeginDisabled(characterEffectsDisabled);
+	ImGui::SliderFloat(T(TKEY("character_spot_density"), "Drop Density"), &settings.CharacterSpotDensity,
+		CharacterRainSettingLimits::kMinimumDensity, CharacterRainSettingLimits::kMaximumDensity, "%.2f");
+	ImGui::SliderFloat(T(TKEY("character_spot_radius"), "Drop Size"), &settings.CharacterSpotRadius,
+		CharacterRainSettingLimits::kMinimumRadius, CharacterRainSettingLimits::kMaximumRadius, "%.2f units");
+	ImGui::SliderFloat(T(TKEY("character_spot_strength"), "Drop & Trail Strength"), &settings.CharacterSpotStrength,
+		CharacterRainSettingLimits::kMinimumStrength, CharacterRainSettingLimits::kMaximumStrength, "%.2f");
+	ImGui::EndDisabled();
+
+	ImGui::Spacing();
+	ImGui::SeparatorText(T(TKEY("character_surface_lighting"), "Wet Surface Lighting"));
+	ImGui::BeginDisabled(!settings.EnableWetnessEffects);
+	ImGui::SliderFloat(T(TKEY("hair_wetness"), "Hair Wetness"), &settings.HairWetness, 0.0f, 1.0f);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextUnformatted(T(TKEY("hair_wetness_tooltip"), "Controls the existing uniform rain-wetness response on character hair. It is separate from model-attached drops and trails."));
+	ImGui::EndDisabled();
+	ImGui::BeginDisabled(characterEffectsDisabled);
+	ImGui::SliderFloat(T(TKEY("character_coat_intensity"), "Droplet Coat / Highlight Intensity"), &settings.CharacterCoatIntensity,
+		CharacterRainSettingLimits::kMinimumCoatIntensity, CharacterRainSettingLimits::kMaximumCoatIntensity, "%.2fx");
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextUnformatted(T(TKEY("character_coat_intensity_tooltip"), "Controls the independent water-reflection strength on skin, clothing and armor. Dynamic Cubemaps supplies environmental reflections; direct lights and the ambient fallback work without it."));
+	ImGui::SliderFloat(T(TKEY("character_wet_sheen"), "Character Surface Wet Sheen"), &settings.CharacterWetSheen,
+		CharacterRainSettingLimits::kMinimumWetSheen, CharacterRainSettingLimits::kMaximumWetSheen, "%.2f");
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextUnformatted(T(TKEY("character_wet_sheen_tooltip"), "Adds a clear wet sheen to eligible skin, clothing and armor from retained surface water; localized beads and rivulets remain stronger."));
+	ImGui::SliderFloat(T(TKEY("character_spot_roughness"), "Water Roughness"), &settings.CharacterSpotRoughness,
+		CharacterRainSettingLimits::kMinimumRoughness, CharacterRainSettingLimits::kMaximumRoughness, "%.2f");
+	ImGui::SliderFloat(T(TKEY("character_spot_normal"), "Droplet Normal Strength"), &settings.CharacterSpotNormalStrength,
+		CharacterRainSettingLimits::kMinimumNormalStrength, CharacterRainSettingLimits::kMaximumNormalStrength, "%.2f");
+	ImGui::EndDisabled();
+
+	ImGui::Spacing();
+	ImGui::SeparatorText(T(TKEY("character_equipped_weapons"), "Equipped Weapons"));
+	ImGui::BeginDisabled(characterEffectsDisabled);
+	Util::CheckboxFlag(T(TKEY("enable_weapon_rain_drops"), "Stationary Water Beads"), settings.EnableWeaponRainDrops);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::TextUnformatted(T(TKEY("weapon_rain_drops_tooltip"), "Adds model-attached droplets and a thin wet sheen to equipped weapons. Weapon droplets never slide or form vertical trails, so bows, staves and drawn weapons remain stable at any orientation."));
+	ImGui::EndDisabled();
+
+	ImGui::Spacing();
+	if (Util::Button(T(TKEY("character_restore_defaults"), "Restore Character Wet Defaults")))
+		RestoreCharacterRainDefaults();
 }
 
-float WetnessEffects::GetRainIntensity(RE::NiPointer<RE::BSGeometry> precipObject, RE::TESWeather* weather)
+void WetnessEffects::RestoreCharacterRainDefaults()
 {
-	if (!precipObject || !weather || !weather->precipitationData) {
-		return 0.0f;
-	}
-
-	auto& effect = precipObject->GetGeometryRuntimeData().shaderProperty;
-	auto shaderProp = effect.get();
-	auto particleShaderProperty = netimmerse_cast<RE::BSParticleShaderProperty*>(shaderProp);
-
-	if (!particleShaderProperty || !particleShaderProperty->particleEmitter) {
-		return 0.0f;
-	}
-
-	auto rain = (RE::BSParticleShaderRainEmitter*)(particleShaderProperty->particleEmitter);
-	if (!rain->emitterType.any(RE::BSParticleShaderEmitter::EMITTER_TYPE::kRain)) {
-		return 0.0f;
-	}
-
-	auto maxDensity = weather->precipitationData->GetSettingValue(RE::BGSShaderParticleGeometryData::DataID::kParticleDensity).f;
-	return (maxDensity > 0.0f) ? std::min(1.0f, maxDensity / MAX_RAIN_PARTICLE_DENSITY) : 0.0f;
-}
-
-WetnessEffects::WeatherWetnessResult WetnessEffects::CalculateWeatherWetness(RE::TESWeather* weather, float weatherPct, bool isCurrentWeather) const
-{
-	WeatherWetnessResult result{};
-
-	if (!weather || !weather->precipitationData || !weather->data.flags.any(RE::TESWeather::WeatherDataFlag::kRainy)) {
-		return result;
-	}
-
-	if (isCurrentWeather) {
-		// Current weather uses fade-in logic
-		float fadeValue = weather->data.precipitationBeginFadeIn;
-		float fadeNormalized = fadeValue / 255.0f;
-		float fadeThreshold = 255.0f * (1.0f - fadeNormalized);
-		float weatherProgress = weatherPct * 255.0f;
-
-		if (fadeNormalized == 0.0f) {
-			// No fade-in period, use immediate wetness
-			result.wetness = (weatherPct > 0.1f) ? 1.0f : 0.0f;
-		} else {
-			result.wetness = linearstep(fadeThreshold, 255.0f, weatherProgress);
-		}
-		result.puddleWetness = pow(result.wetness, 2.0f);
-	} else {
-		// Last weather uses fade-out logic
-		float fadeValue = weather->data.precipitationEndFadeOut;
-		float fadeNormalized = fadeValue / 255.0f;
-		float fadeThreshold = 255.0f * fadeNormalized;
-		float weatherProgress = weatherPct * 255.0f;
-
-		result.wetness = 1.0f - linearstep(fadeThreshold, 255.0f, weatherProgress);
-		result.puddleWetness = pow(std::max(result.wetness, 1.0f - weatherPct), 0.25f);
-	}
-	return result;
+	const Settings defaults{};
+	settings.HairWetness = defaults.HairWetness;
+	settings.EnableCharacterRainSpots = defaults.EnableCharacterRainSpots;
+	settings.CharacterSpotDensity = defaults.CharacterSpotDensity;
+	settings.CharacterSpotRadius = defaults.CharacterSpotRadius;
+	settings.CharacterSpotStrength = defaults.CharacterSpotStrength;
+	settings.CharacterSpotRoughness = defaults.CharacterSpotRoughness;
+	settings.CharacterSpotNormalStrength = defaults.CharacterSpotNormalStrength;
+	settings.CharacterSpotDebug = defaults.CharacterSpotDebug;
+	settings.CharacterCoatIntensity = defaults.CharacterCoatIntensity;
+	settings.CharacterWetSheen = defaults.CharacterWetSheen;
+	settings.CharacterRainActivityMultiplier = defaults.CharacterRainActivityMultiplier;
+	settings.CharacterDryTime = defaults.CharacterDryTime;
+	settings.EnableWeaponRainDrops = defaults.EnableWeaponRainDrops;
 }
 
 // Helper function to calculate precipitation rate from shader data and settings
@@ -862,11 +1009,7 @@ float WetnessEffects::CalculatePrecipitationRate(float raindropChance, float rai
 	// Calculate drops per second per grid cell
 	float dropsPerSecond = raindropChance / raindropIntervalSeconds;
 	float dropsPerSqMeterPerSec = dropsPerSecond / gridAreaSqMeters;
-	// Convert to equivalent mm/hr precipitation rate
-	// 1 mm/hr = 1 L/m^2/hr = 1 mL/cm^2/hr = 1 mm depth
-	const float SEC_PER_HOUR = 3600.0f;
-	const float SQ_M_TO_SQ_CM = 10000.0f;
-	return dropsPerSqMeterPerSec * mlPerDrop * SEC_PER_HOUR / SQ_M_TO_SQ_CM;
+	return Util::Rain::EstimateRainRateMmPerHour(dropsPerSqMeterPerSec, mlPerDrop);
 }
 
 // =====================
@@ -905,16 +1048,11 @@ void WetnessEffects::ApplyClimatePreset(ClimatePreset preset)
 	// Removed clamping for all settings to allow full preset range
 }
 
-void WetnessEffects::Reset()
-{
-	// Not in GetCommonBufferData: the feature buffer is rebuilt several times per frame (see Deferred).
-	if (globals::game::ui && !globals::game::ui->GameIsPaused())
-		rainTimer += (size_t)(RE::GetSecondsSinceLastFrame() * 1000000);  // BSTimer::delta is always 0 for some reason
-}
-
-WetnessEffects::PerFrame WetnessEffects::GetCommonBufferData() const
+WetnessEffects::PerFrame WetnessEffects::GetCommonBufferData(RainAnalysis* rainAnalysis) const
 {
 	PerFrame data{};
+	if (rainAnalysis)
+		*rainAnalysis = {};
 
 	data.Raining = 0.0f;
 	data.Wetness = 0.0f;
@@ -923,56 +1061,40 @@ WetnessEffects::PerFrame WetnessEffects::GetCommonBufferData() const
 	if (settings.EnableWetnessEffects) {
 		if (auto sky = globals::game::sky) {
 			if (sky->mode.get() == RE::Sky::Mode::kFull) {
-				if (auto precip = sky->precip) {
-					{
-						auto precipObject = precip->currentPrecip;
-						if (!precipObject) {
-							precipObject = precip->lastPrecip;
-						}
-						auto particleShaderProperty = precipObject ? netimmerse_cast<RE::BSParticleShaderProperty*>(precipObject->GetGeometryRuntimeData().shaderProperty.get()) : nullptr;
-						if (particleShaderProperty && particleShaderProperty->particleEmitter) {
-							auto rain = (RE::BSParticleShaderRainEmitter*)(particleShaderProperty->particleEmitter);
-							data.OcclusionViewProj = rain->occlusionProjection;
-						}
+				const auto* precip = sky->precip;
+				const auto current = Util::Rain::ReadWeatherRain(sky->currentWeather, precip ? precip->currentPrecip.get() : nullptr,
+					precip ? precip->currentParticleDensity : 0.0f, globals::game::isVR);
+				const auto previous = Util::Rain::ReadWeatherRain(sky->lastWeather, precip ? precip->lastPrecip.get() : nullptr,
+					precip ? precip->lastParticleDensity : 0.0f, globals::game::isVR);
+				const float blend = sky->currentWeatherPct;
+				if (const auto* rain = current.liveEmitter ? current.liveEmitter : previous.liveEmitter)
+					data.OcclusionViewProj = rain->occlusionProjection;
+				const float currentRain = current.rain.intensity * Util::Rain::IncomingRainWeight(current.fadeIn, blend);
+				const float previousRain = previous.rain.intensity * Util::Rain::OutgoingRainWeight(previous.fadeOut, blend);
+				data.Raining = std::min(1.0f, (current.liveEmitter ? currentRain : 0.0f) + (previous.liveEmitter ? previousRain : 0.0f));
+
+				const auto densityRangeFor = [this](const RE::TESWeather* weather) {
+					return weather && regularRainWeathers.contains(weather->GetFormID()) ? &regularRainDensity : nullptr;
+				};
+				const auto* currentRange = densityRangeFor(sky->currentWeather);
+				const auto* previousRange = densityRangeFor(sky->lastWeather);
+				if (rainAnalysis && (currentRain > 0.0f || previousRain > 0.0f)) {
+					const bool useCurrent = currentRain >= previousRain;
+					rainAnalysis->strength = Util::Rain::ClassifyRainStrength(
+						useCurrent ? current.rain : previous.rain, useCurrent ? currentRange : previousRange);
+					auto* weather = useCurrent ? sky->currentWeather : sky->lastWeather;
+					if (weather) {
+						rainAnalysis->thunderstorm = std::ranges::any_of(weather->sounds, [](const auto* sound) {
+							return sound && sound->type.get() == RE::TESWeather::SoundType::kThunder;
+						});
 					}
-
-					// Extract rain intensities using helper function to avoid code duplication
-					float currentRaining = 0.0f;
-					float lastRaining = 0.0f;
-
-					if (precip->currentPrecip && sky->currentWeather) {
-						currentRaining = GetRainIntensity(precip->currentPrecip, sky->currentWeather);
-					}
-
-					if (precip->lastPrecip && sky->lastWeather) {
-						lastRaining = GetRainIntensity(precip->lastPrecip, sky->lastWeather);
-					}
-
-					// Apply the same fade-in/fade-out thresholds the game uses in
-					// Sky::IsRaining() to prevent CS effects appearing before the
-					// game's own rain particles become visible, with a smooth ramp
-					// from the threshold to full intensity.
-					float currentWeight = 0.0f;
-					if (sky->currentWeather && sky->currentWeather->data.flags.any(RE::TESWeather::WeatherDataFlag::kRainy)) {
-						float fadeInThreshold = sky->currentWeather->data.precipitationBeginFadeIn * (1.0f / 255.0f);
-						currentWeight = linearstep(fadeInThreshold, 1.0f, sky->currentWeatherPct);
-					}
-
-					float lastWeight = 0.0f;
-					if (sky->lastWeather && sky->lastWeather->data.flags.any(RE::TESWeather::WeatherDataFlag::kRainy)) {
-						float fadeOutThreshold = sky->lastWeather->data.precipitationEndFadeOut * (1.0f / 255.0f);
-						lastWeight = 1.0f - linearstep(0.0f, fadeOutThreshold, sky->currentWeatherPct);
-					}
-
-					data.Raining = (currentRaining * currentWeight) + (lastRaining * lastWeight);
 				}
-
-				WeatherWetnessResult currentWeatherResult = CalculateWeatherWetness(sky->currentWeather, sky->currentWeatherPct, true);
-				WeatherWetnessResult lastWeatherResult = CalculateWeatherWetness(sky->lastWeather, sky->currentWeatherPct, false);
-				float combinedWetness = std::min(1.0f, currentWeatherResult.wetness + lastWeatherResult.wetness);
-				float combinedPuddleWetness = std::min(1.0f, currentWeatherResult.puddleWetness + lastWeatherResult.puddleWetness);
-				data.Wetness = combinedWetness;
-				data.PuddleWetness = combinedPuddleWetness;
+				const auto surface = Util::Rain::BlendSurfaceWetness(
+					Util::Rain::SurfaceTargets(previous.rain, previousRange),
+					Util::Rain::SurfaceTargets(current.rain, currentRange),
+					blend, current.fadeIn, previous.fadeOut);
+				data.Wetness = surface.wetness;
+				data.PuddleWetness = surface.puddles;
 				if (debugSettings.EnableWetnessOverride) {
 					data.Wetness = debugSettings.WetnessOverride.y;
 				}
@@ -996,6 +1118,11 @@ WetnessEffects::PerFrame WetnessEffects::GetCommonBufferData() const
 		}
 	}
 
+	static size_t rainTimer = 0;  // microseconds; size_t for precision
+	const std::uint32_t currentFrame = globals::state ? globals::state->frameCount : 0u;
+	const bool paused = globals::game::ui && globals::game::ui->GameIsPaused();
+	if (rainTimerFrame.TryAdvance(currentFrame, !paused))
+		rainTimer += (size_t)(RE::GetSecondsSinceLastFrame() * 1000000);  // BSTimer::delta is always 0 for some reason
 	data.Time = static_cast<float>(static_cast<double>(rainTimer) / 1000000.0);
 
 	data.settings = settings;
@@ -1005,23 +1132,86 @@ WetnessEffects::PerFrame WetnessEffects::GetCommonBufferData() const
 	data.settings.RaindropGridSize = 1.0f / settings.RaindropGridSize;
 	data.settings.RaindropInterval = 1.0f / settings.RaindropInterval;
 	data.settings.RippleLifetime = settings.RaindropInterval / settings.RippleLifetime;
+	UpdateCharacterRainData(data);
 
 	return data;
 }
 
+void WetnessEffects::UpdateCharacterRainData(PerFrame& a_data) const
+{
+	static constexpr auto kMaximumCharacterRainDebugMode =
+		static_cast<std::uint32_t>(CharacterDebugMode::Count) - 1u;
+	static constexpr float kMaximumCharacterFrameDeltaSeconds = 0.25f;
+
+	struct SettingRange
+	{
+		float Settings::* member;
+		float minimum;
+		float maximum;
+	};
+	static constexpr std::array<SettingRange, 9> characterRainSettingRanges{ {
+		{ &Settings::CharacterSpotDensity, CharacterRainSettingLimits::kMinimumDensity, CharacterRainSettingLimits::kMaximumDensity },
+		{ &Settings::CharacterSpotRadius, CharacterRainSettingLimits::kMinimumRadius, CharacterRainSettingLimits::kMaximumRadius },
+		{ &Settings::CharacterSpotStrength, CharacterRainSettingLimits::kMinimumStrength, CharacterRainSettingLimits::kMaximumStrength },
+		{ &Settings::CharacterSpotRoughness, CharacterRainSettingLimits::kMinimumRoughness, CharacterRainSettingLimits::kMaximumRoughness },
+		{ &Settings::CharacterSpotNormalStrength, CharacterRainSettingLimits::kMinimumNormalStrength, CharacterRainSettingLimits::kMaximumNormalStrength },
+		{ &Settings::CharacterCoatIntensity, CharacterRainSettingLimits::kMinimumCoatIntensity, CharacterRainSettingLimits::kMaximumCoatIntensity },
+		{ &Settings::CharacterWetSheen, CharacterRainSettingLimits::kMinimumWetSheen, CharacterRainSettingLimits::kMaximumWetSheen },
+		{ &Settings::CharacterRainActivityMultiplier, CharacterRainSettingLimits::kMinimumActivity, CharacterRainSettingLimits::kMaximumActivity },
+		{ &Settings::CharacterDryTime, CharacterRainSettingLimits::kMinimumDryTime, CharacterRainSettingLimits::kMaximumDryTime },
+	} };
+	const Settings defaults{};
+	for (const auto& range : characterRainSettingRanges) {
+		auto& value = a_data.settings.*range.member;
+		value = std::clamp(std::isfinite(value) ? value : defaults.*range.member, range.minimum, range.maximum);
+	}
+	a_data.settings.EnableCharacterRainSpots = settings.EnableWetnessEffects && settings.EnableCharacterRainSpots;
+	a_data.settings.EnableWeaponRainDrops = a_data.settings.EnableCharacterRainSpots &&
+	                                        settings.EnableWeaponRainDrops;
+	a_data.settings.CharacterSpotDebug = a_data.settings.EnableCharacterRainSpots ?
+	                                         std::min(settings.CharacterSpotDebug, kMaximumCharacterRainDebugMode) :
+	                                         0u;
+	float weatherIntensity = std::sqrt(std::clamp(a_data.Wetness, 0.0f, 1.0f));
+	weatherIntensity = Util::ClampFinite(weatherIntensity, 0.0f, 1.0f, 0.0f);
+
+	const std::uint32_t currentFrame = globals::state ? globals::state->frameCount : 0u;
+	const bool updateState = characterWetnessFrame.TryAdvance(currentFrame);
+
+	if (updateState && !a_data.settings.EnableCharacterRainSpots) {
+		characterSurfaceWetness = 0.0f;
+	} else if (updateState && weatherIntensity >= characterSurfaceWetness) {
+		characterSurfaceWetness = weatherIntensity;
+	} else if (updateState && (!globals::game::ui || !globals::game::ui->GameIsPaused())) {
+		const float deltaSeconds = std::clamp(RE::GetSecondsSinceLastFrame(), 0.0f, kMaximumCharacterFrameDeltaSeconds);
+		const float dryRate = 1.0f / a_data.settings.CharacterDryTime;
+		characterSurfaceWetness = std::max(weatherIntensity, characterSurfaceWetness - deltaSeconds * dryRate);
+	}
+
+	a_data.CharacterImpactIntensity = weatherIntensity;
+	a_data.CharacterRetainedWetness = characterSurfaceWetness;
+	classifyCharacterRainSurfaces = (a_data.settings.EnableCharacterRainSpots && (characterSurfaceWetness > 0.0f || a_data.settings.CharacterSpotDebug)) ||
+	                                (a_data.settings.EnableWetnessEffects && a_data.settings.EnableRaindropFx && a_data.Raining > 0.0f);
+	a_data.CharacterStatePadding = float2(0.0f, 0.0f);
+}
+
 void WetnessEffects::Prepass()
 {
+	CharacterRainSurfaces::RefreshPendingActors();
 	static auto renderer = globals::game::renderer;
 	static auto& precipOcclusionTexture = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPRECIPITATION_OCCLUSION_MAP];
 
 	auto context = globals::d3d::context;
 
-	context->PSSetShaderResources(70, 1, REX::W32::AsReal(&precipOcclusionTexture.depthSRV));
+	context->PSSetShaderResources(70, 1, Util::AsReal(&precipOcclusionTexture.depthSRV));
 }
 
 void WetnessEffects::LoadSettings(json& o_json)
 {
 	settings = o_json;
+	if (!o_json.contains("HairWetness") && o_json.contains("SkinWetness"))
+		settings.HairWetness = o_json["SkinWetness"].get<float>();
+	if (!o_json.contains("CharacterDryTime") && o_json.contains("CharacterShelterDryTime"))
+		settings.CharacterDryTime = o_json["CharacterShelterDryTime"].get<float>();
 	SanitizeWallRainSettings(settings);
 
 	// Auto-detect which preset matches the loaded settings
@@ -1044,6 +1234,8 @@ void WetnessEffects::SaveSettings(json& o_json)
 void WetnessEffects::RestoreDefaultSettings()
 {
 	settings = {};
+	characterSurfaceWetness = 0.0f;
+	characterWetnessFrame.Reset();
 	climatePreset = defaultPreset;
 
 	// Apply the default climate preset to ensure settings reflect the preset values
@@ -1052,100 +1244,110 @@ void WetnessEffects::RestoreDefaultSettings()
 	Ripples::UpdateSettings();  // Sync cached values after restoring defaults
 }
 
+Feature::WeatherAnalysisConfig WetnessEffects::GetWeatherAnalysisConfig() const
+{
+	return WeatherAnalysisConfig(T(TKEY("rain_wetness_analysis"), "Rain & Wetness Analysis"), [this]() {
+		DrawWeatherAnalysis();
+	});
+}
+
 void WetnessEffects::DrawWeatherAnalysis() const
 {
-	// Only show rain system analysis when it's raining and wetness effects are enabled
-	if (!settings.EnableWetnessEffects)
+	if (!settings.EnableWetnessEffects) {
+		ImGui::TextDisabled("%s", T(TKEY("analysis_wetness_disabled"), "Wetness Effects are disabled."));
 		return;
+	}
 
 	auto sky = globals::game::sky;
-	if (!sky || sky->mode.get() != RE::Sky::Mode::kFull || !sky->IsRaining())
+	if (!sky || sky->mode.get() != RE::Sky::Mode::kFull) {
+		ImGui::TextDisabled("%s", T(TKEY("analysis_weather_unavailable"), "Weather data is unavailable."));
 		return;
-
-	// Get the current frame data (reuses already calculated values)
-	auto frameData = GetCommonBufferData();
-
-	// Get weather particle density for precipitation calculations
-	float weatherMaxParticleDensity = 0.0f;
-	if (sky->currentWeather && sky->currentWeather->precipitationData) {
-		weatherMaxParticleDensity = sky->currentWeather->precipitationData->GetSettingValue(RE::BGSShaderParticleGeometryData::DataID::kParticleDensity).f;
+	}
+	RainAnalysis rainAnalysis;
+	const auto frameData = GetCommonBufferData(&rainAnalysis);
+	if (rainAnalysis.strength == Util::Rain::RainStrength::None && frameData.Raining <= 0.0f && frameData.Wetness <= 0.0f && frameData.PuddleWetness <= 0.0f) {
+		ImGui::TextDisabled("%s", T(TKEY("analysis_not_raining"), "Rain analysis is available while it is raining."));
+		return;
 	}
 
-	// Check last weather if transitioning
-	if (weatherMaxParticleDensity <= 0.0f && sky->lastWeather && sky->lastWeather->precipitationData) {
-		weatherMaxParticleDensity = sky->lastWeather->precipitationData->GetSettingValue(RE::BGSShaderParticleGeometryData::DataID::kParticleDensity).f;
-	}
-	// Consolidated Shader & Weather Analysis
-	{
-		// Climate Preset Information Section
-		DrawWeatherAnalysisLabel(T(TKEY("current_climate_preset"), "Current Climate Preset"));
-		{
-			// const auto& climate = GetClimateSettings(climatePreset); // Unused, remove to fix warning treated as error
-			const auto& presetInfo = CLIMATE_PRESET_INFO[static_cast<size_t>(climatePreset)];
+	const auto& presetInfo = CLIMATE_PRESET_INFO[static_cast<size_t>(climatePreset)];
+	Settings defaultSettings{};
 
-			ImGui::Text(T(TKEY("active_preset"), "Active Preset: %s"), presetInfo.name);
-			if (auto _tt = Util::HoverTooltipWrapper()) {
-				ImGui::Text("%s", presetInfo.shortDescription);
-			}
-
-			ImGui::Text("%s", T(TKEY("precipitation_rate_calculation"), "Precipitation Rate Calculation"));
-			if (auto _tt = Util::HoverTooltipWrapper()) {
-				Util::DrawMultiLineTooltip({ T(TKEY("precipitation_tooltip_intro"), "Precipitation rates are calculated using shader mechanics:"),
-					T(TKEY("precipitation_tooltip_chance"), "- Raindrop chance (probability per interval)"),
-					T(TKEY("precipitation_tooltip_grid"), "- Grid size (spatial density)"),
-					T(TKEY("precipitation_tooltip_interval"), "- Interval (time between attempts)"),
-					T(TKEY("precipitation_tooltip_shader"), "- All values reflect what is sent to the shader."),
-					T(TKEY("precipitation_tooltip_units"), "Rates are shown in mm/hr, based on drops/sec and grid size.") });
-			}
-
-			// Show current preset-applied values vs defaults
-			Settings defaultSettings{};
-			ImGui::Text("%s", T(TKEY("current_settings_applied"), "Current Settings (applied from preset):"));
-			ImGui::Indent();
-			ImGui::Text(T(TKEY("applied_rain_wetness"), "Rain Wetness: %.2f (default %.2f × %.1fx)"), settings.MaxRainWetness, defaultSettings.MaxRainWetness, presetInfo.settings.wetnessMultiplier);
-			ImGui::Text(T(TKEY("applied_puddle_wetness"), "Puddle Wetness: %.2f (default %.2f × %.1fx)"), settings.MaxPuddleWetness, defaultSettings.MaxPuddleWetness, presetInfo.settings.puddleMultiplier);
-			ImGui::Text(T(TKEY("applied_transition_speed"), "Transition Speed: %.2f (default %.2f × %.1fx)"), settings.WeatherTransitionSpeed, defaultSettings.WeatherTransitionSpeed, presetInfo.settings.transitionSpeed);
-			ImGui::Text(T(TKEY("applied_raindrop_chance"), "Raindrop Chance: %.1f%% (preset value)"), settings.RaindropChance * 100.0f);
-			ImGui::Unindent();
+	ImGui::SeparatorText(T(TKEY("current_climate_preset"), "Current Climate Preset"));
+	if (ImGui::BeginTable("ClimatePresetAnalysis", 1, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+		ImGui::TableSetupColumn(T(TKEY("current_settings_from_preset"), "Current Settings (applied from preset)"));
+		ImGui::TableHeadersRow();
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::Text(T(TKEY("active_preset_format"), "Active Preset: %s"), presetInfo.name);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", presetInfo.shortDescription);
 		}
-		ImGui::Spacing();
-		DrawWeatherAnalysisLabel(T(TKEY("rain_system_state"), "Rain System State"));
-		if (sky->currentWeather) {
-			float gridSizeGameUnits = 1.0f / frameData.settings.RaindropGridSize;
-			float gridSizeMeters = Util::Units::GameUnitsToMeters(gridSizeGameUnits);
-			float intervalSeconds = 1.0f / frameData.settings.RaindropInterval;
-			float weatherBasedRainRate = CalculatePrecipitationRate(frameData.settings.RaindropChance, gridSizeGameUnits, intervalSeconds);
-			float actualRainRate = weatherBasedRainRate;
 
-			// Theoretical max using preset values and intensity = 1.0
-			const auto& presetSettings = GetClimateSettings(climatePreset);
-			float theoreticalMaxRainRate = CalculatePrecipitationRate(
-				presetSettings.raindropChance, presetSettings.raindropGridSize, presetSettings.raindropInterval);
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::Text(T(TKEY("rain_wetness_default_format"), "Rain Wetness: %.2f (default %.2f × %.1fx)"), settings.MaxRainWetness, defaultSettings.MaxRainWetness, presetInfo.settings.wetnessMultiplier);
 
-			if (ImGui::BeginTable("RainAnalysis", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_Borders)) {
-				ImGui::TableSetupColumn(T(TKEY("column_current_shader_state"), "Current Shader State"), ImGuiTableColumnFlags_WidthStretch, 0.5f);
-				ImGui::TableSetupColumn(T(TKEY("column_precipitation_analysis"), "Precipitation Analysis"), ImGuiTableColumnFlags_WidthStretch, 0.5f);
-				ImGui::TableHeadersRow();
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::Text(T(TKEY("puddle_wetness_default_format"), "Puddle Wetness: %.2f (default %.2f × %.1fx)"), settings.MaxPuddleWetness, defaultSettings.MaxPuddleWetness, presetInfo.settings.puddleMultiplier);
 
-				ImGui::TableNextRow();
-				ImGui::TableNextColumn();
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::Text(T(TKEY("transition_speed_default_format"), "Transition Speed: %.2f (default %.2f × %.1fx)"), settings.WeatherTransitionSpeed, defaultSettings.WeatherTransitionSpeed, presetInfo.settings.transitionSpeed);
 
-				Util::DrawColorCodedValue(T(TKEY("rain_intensity"), "Rain Intensity"), frameData.Raining * 100.0f, std::format("{:.1f}%", frameData.Raining * 100.0f), Util::ColorCodedValueConfig::HighIsGood(10.0f, 50.0f, 80.0f));
-				Util::DrawColorCodedValue(T(TKEY("wetness"), "Wetness"), frameData.Wetness * 100.0f, std::format("{:.1f}%", frameData.Wetness * 100.0f), Util::ColorCodedValueConfig::HighIsGood(25.0f, 60.0f, 85.0f));
-				Util::DrawColorCodedValue(T(TKEY("puddle_wetness"), "Puddle Wetness"), frameData.PuddleWetness * 100.0f, std::format("{:.1f}%", frameData.PuddleWetness * 100.0f), Util::ColorCodedValueConfig::HighIsGood(15.0f, 40.0f, 70.0f));
-				ImGui::Text(T(TKEY("puddle_formation"), "Puddle Formation: %.1f%% min wetness"), frameData.settings.PuddleMinWetness * 100.0f);
-				ImGui::Text(T(TKEY("weather_transition"), "Weather Transition: %.1f%%"), sky->currentWeatherPct * 100.0f);
-				ImGui::Text(T(TKEY("raindrop_chance"), "Raindrop Chance: %.1f%%"), frameData.settings.RaindropChance * 100.0f);
-				ImGui::Text(T(TKEY("grid_size_readout"), "Grid Size: %.2f m (%.1f units)"), gridSizeMeters, gridSizeGameUnits);
-				ImGui::Text(T(TKEY("interval_readout"), "Interval: %.1f sec"), intervalSeconds);
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::Text(T(TKEY("raindrop_chance_preset_format"), "Raindrop Chance: %.1f%% (preset value)"), settings.RaindropChance * 100.0f);
+		ImGui::EndTable();
+	}
 
-				ImGui::TableNextColumn();
-				// Live (Current):
-				DrawRainTypeLabel(T(TKEY("rain_label_current"), "Current"), actualRainRate);
-				// Max (in Heavy Rain):
-				DrawRainTypeLabel(T(TKEY("rain_label_max"), "Max (in Heavy Rain)"), theoreticalMaxRainRate);
-				ImGui::EndTable();
+	ImGui::Spacing();
+	ImGui::SeparatorText(T(TKEY("rain_system_state"), "Rain System State"));
+	if (auto _tt = Util::HoverTooltipWrapper()) {
+		ImGui::Text("%s", T(TKEY("precip_calc_tooltip"), "Rates use the raindrop chance, grid size, and interval sent to the shader, and are shown in mm/hr."));
+	}
+
+	if (sky->currentWeather) {
+		float gridSizeGameUnits = 1.0f / frameData.settings.RaindropGridSize;
+		float gridSizeMeters = Util::Units::GameUnitsToMeters(gridSizeGameUnits);
+		float intervalSeconds = 1.0f / frameData.settings.RaindropInterval;
+		const float estimatedRainRate = CalculatePrecipitationRate(frameData.settings.RaindropChance, gridSizeGameUnits, intervalSeconds);
+
+		// Theoretical max using preset values and intensity = 1.0
+		const auto& presetSettings = GetClimateSettings(climatePreset);
+		float theoreticalMaxRainRate = CalculatePrecipitationRate(
+			presetSettings.raindropChance, presetSettings.raindropGridSize, presetSettings.raindropInterval);
+
+		if (ImGui::BeginTable("RainAnalysis", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+			ImGui::TableSetupColumn(T(TKEY("current_shader_state"), "Current Shader State"), ImGuiTableColumnFlags_WidthStretch, 0.5f);
+			ImGui::TableSetupColumn(T(TKEY("precipitation_analysis"), "Precipitation Analysis"), ImGuiTableColumnFlags_WidthStretch, 0.5f);
+			ImGui::TableHeadersRow();
+
+			ImGui::TableNextRow();
+			ImGui::TableNextColumn();
+
+			Util::DrawColorCodedValue(T(TKEY("rain_intensity"), "Rain Intensity"), frameData.Raining * 100.0f, std::format("{:.1f}%", frameData.Raining * 100.0f), Util::ColorCodedValueConfig::HighIsGood(10.0f, 50.0f, 80.0f));
+			Util::DrawColorCodedValue(T(TKEY("wetness"), "Wetness"), frameData.Wetness * 100.0f, std::format("{:.1f}%", frameData.Wetness * 100.0f), Util::ColorCodedValueConfig::HighIsGood(25.0f, 60.0f, 85.0f));
+			Util::DrawColorCodedValue(T(TKEY("puddle_wetness"), "Puddle Wetness"), frameData.PuddleWetness * 100.0f, std::format("{:.1f}%", frameData.PuddleWetness * 100.0f), Util::ColorCodedValueConfig::HighIsGood(15.0f, 40.0f, 70.0f));
+			ImGui::Text(T(TKEY("puddle_formation_format"), "Puddle Formation: %.1f%% min wetness"), frameData.settings.PuddleMinWetness * 100.0f);
+			ImGui::Text(T(TKEY("weather_transition_format"), "Weather Transition: %.1f%%"), sky->currentWeatherPct * 100.0f);
+			ImGui::Text(T(TKEY("raindrop_chance_format"), "Raindrop Chance: %.1f%%"), frameData.settings.RaindropChance * 100.0f);
+			ImGui::Text(T(TKEY("grid_size_format"), "Grid Size: %.2f m (%.1f units)"), gridSizeMeters, gridSizeGameUnits);
+			ImGui::Text(T(TKEY("interval_format"), "Interval: %.1f sec"), intervalSeconds);
+
+			ImGui::TableNextColumn();
+			if (regularRainDensity.HasSpread())
+				ImGui::Text(T(TKEY("regular_rain_density_range"), "Regular Rain Density: %.2f to %.2f"), regularRainDensity.minimum, regularRainDensity.maximum);
+			ImGui::Text(T(TKEY("weather_rain_strength_format"), "Weather Strength: %s"), GetRainStrengthLabel(rainAnalysis.strength));
+			if (auto _tt = Util::HoverTooltipWrapper()) {
+				ImGui::TextUnformatted(T(TKEY("weather_rain_strength_tooltip"), "Rain strength is relative to the regular rain densities in your load order."));
 			}
+			if (rainAnalysis.thunderstorm)
+				ImGui::TextUnformatted(T(TKEY("weather_thunderstorm"), "Thunderstorm"));
+			ImGui::Text(T(TKEY("estimated_rain_effect_rate_format"), "Estimated Effect Rate: %.2f mm/hr"), estimatedRainRate);
+			ImGui::Text(T(TKEY("estimated_preset_rain_rate_format"), "Preset Maximum Estimate: %.2f mm/hr"), theoreticalMaxRainRate);
+			ImGui::EndTable();
 		}
 	}
 }

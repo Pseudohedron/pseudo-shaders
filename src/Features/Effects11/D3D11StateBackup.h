@@ -2,6 +2,8 @@
 
 #include <d3d11.h>
 
+#include "Utils/D3D.h"
+
 namespace Effects11Util
 {
 	static constexpr UINT kMaxSRVs = D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT;
@@ -12,30 +14,19 @@ namespace Effects11Util
 	static constexpr UINT kMaxRTVs = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
 	static constexpr UINT kMaxViewports = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
 
-	template <typename T>
-	inline void SafeRelease(T*& ptr)
-	{
-		if (ptr) {
-			ptr->Release();
-			ptr = nullptr;
-		}
-	}
+	using Util::SafeRelease;
+	using Util::SafeReleaseArray;
 
-	template <typename T, size_t N>
-	inline void SafeReleaseArray(T* (&arr)[N])
-	{
-		for (size_t i = 0; i < N; ++i)
-			SafeRelease(arr[i]);
-	}
-
-	// Saves/restores the D3D11 pipeline state around the post-processing chain. Post-processing
-	// only uses VS/PS/CS full-screen passes, so the HS/DS/GS/SO stages are not captured.
+	// Saves/restores the D3D11 pipeline state around the post-processing chain (VS/PS/CS only;
+	// HS/DS/GS/SO aren't used here). The destructor covers a throw between Save() and Restore().
 	struct D3D11FullStateBackup
 	{
 		D3D11FullStateBackup() = default;
 		D3D11FullStateBackup(const D3D11FullStateBackup&) = delete;
 		D3D11FullStateBackup& operator=(const D3D11FullStateBackup&) = delete;
-		~D3D11FullStateBackup() { Release(); }
+
+		ID3D11DeviceContext* savedCtx = nullptr;
+		bool released = false;
 
 		// Input Assembler
 		ID3D11InputLayout* iaInputLayout = nullptr;
@@ -84,6 +75,7 @@ namespace Effects11Util
 
 		void Save(ID3D11DeviceContext* ctx)
 		{
+			savedCtx = ctx;
 			ctx->IAGetInputLayout(&iaInputLayout);
 			ctx->IAGetPrimitiveTopology(&iaTopology);
 			ctx->IAGetVertexBuffers(0, kMaxVBs, iaVertexBuffers, iaVBStrides, iaVBOffsets);
@@ -150,6 +142,10 @@ namespace Effects11Util
 
 		void Release()
 		{
+			if (released)
+				return;
+			released = true;
+
 			SafeRelease(iaInputLayout);
 			SafeReleaseArray(iaVertexBuffers);
 			SafeRelease(iaIndexBuffer);
@@ -176,6 +172,14 @@ namespace Effects11Util
 			SafeReleaseArray(csSRVs);
 			SafeReleaseArray(csSamplers);
 			SafeReleaseArray(csUAVs);
+		}
+
+		~D3D11FullStateBackup()
+		{
+			if (savedCtx && !released) {
+				Restore(savedCtx);
+				Release();
+			}
 		}
 	};
 

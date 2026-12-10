@@ -7,7 +7,6 @@ Texture2D<float4> MaskTexture : register(t2);
 #endif
 
 #include "Common/Color.hlsli"
-#include "Common/ColorManagement.hlsli"
 #include "Common/SharedData.hlsli"
 #include "SubsurfaceScattering/SSSCommon.hlsli"
 
@@ -22,7 +21,7 @@ Texture2D<float4> MaskTexture : register(t2);
 #endif
 
 	float4 color = ColorTexture[DTid.xy];
-	float3 linearColor = ColorManagement::SceneToLinear(color.rgb);
+	float3 linearColor = Color::SceneGammaToLinear(color.rgb);
 	float3 albedo = SSSDecodeAlbedo(AlbedoTexture[DTid.xy].rgb);
 	color.rgb = SSSRemoveAlbedo(linearColor, albedo, ScatterMode);
 	OutputRW[DTid.xy] = color;

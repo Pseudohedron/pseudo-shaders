@@ -102,7 +102,7 @@ CloudReflectionRay MakeCloudReflectionRay(uint3 pixel, uint3 dimensions, uint la
 	const uint2 fullPixel = pixel.xy * 4u + CloudPhaseOffset();
 	CloudReflectionRay ray;
 	ray.direction = CloudCubeDirection(fullPixel, pixel.z, dimensions.x * 4u);
-	ray.eye = FrameBuffer::CameraPosAdjust.xyz - float3(0, 0, info.bottomZ);
+	ray.eye = FrameBuffer::CameraPosAdjust[0].xyz - float3(0, 0, info.bottomZ);
 	const uint2 seed = fullPixel + uint2(pixel.z * dimensions.x * 4u, 0);
 	ray.jitter = float2(CloudTemporalMarchHash(seed, info.cloudFrameIndex), CloudSpatialMarchHash(seed));
 	const float cosine = max(max(abs(ray.direction.x), abs(ray.direction.y)), abs(ray.direction.z));
@@ -120,7 +120,8 @@ CloudReflectionRay MakeCloudReflectionRay(uint3 pixel, uint3 dimensions, uint la
 	if (any(pixel >= dimensions))
 		return;
 	const CloudReflectionRay ray = MakeCloudReflectionRay(pixel, dimensions, lane);
-	const VolumetricCloudResult value = RenderVolumetricCloudRay(ray.direction, ray.eye, 0.0, ray.jitter, 0.0, 0.0, ray.footprint, ray.stratum);
+	VolumetricCloudResult value;
+	RenderVolumetricCloudRay(value, ray.direction, ray.eye, 0.0, ray.jitter, 0.0, 0.0, ray.footprint, ray.stratum);
 	ReduceCloudReflection(value, lane);
 	if (lane != 0u)
 		return;

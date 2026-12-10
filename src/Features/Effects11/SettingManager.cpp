@@ -1,8 +1,11 @@
 #include "SettingManager.h"
+#include "SettingValueParser.h"
 
 #include "IniSerialization.h"
 #include "Overlays/PresetOverlays.h"
 #include "PresetManager.h"
+#include "Utils/FileSystem.h"
+#include "Utils/StringUtils.h"
 #include "WeatherManager.h"
 #include <Windows.h>
 #include <algorithm>
@@ -14,10 +17,7 @@
 
 static bool TryParseBool(const std::string& a_value, bool& a_out)
 {
-	std::string s = a_value;
-	s.erase(0, s.find_first_not_of(" \t\r\n"));
-	s.erase(s.find_last_not_of(" \t\r\n") + 1);
-	std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+	const std::string s = Util::ToLowerAscii(Util::TrimAscii(a_value));
 	if (s == "true" || s == "1") {
 		a_out = true;
 		return true;
@@ -27,25 +27,6 @@ static bool TryParseBool(const std::string& a_value, bool& a_out)
 		return true;
 	}
 	return false;
-}
-
-static bool TryParseFloat(const std::string& a_value, float& a_out)
-{
-	if (a_value.empty())
-		return false;
-	try {
-		size_t pos;
-		a_out = std::stof(a_value, &pos);
-		for (size_t i = pos; i < a_value.size(); ++i) {
-			if (!std::isspace(static_cast<unsigned char>(a_value[i]))) {
-				return false;
-			}
-		}
-		// stof accepts "nan"/"inf", and std::clamp lets NaN through
-		return std::isfinite(a_out);
-	} catch (...) {
-		return false;
-	}
 }
 
 static bool TryParseWeatherID(const std::string& a_key, uint32_t& a_out)
@@ -88,7 +69,8 @@ void SettingManager::RegisterSettingInternal(Setting& setting)
 		cat.settingOrder.push_back(setting.key);
 		allSettings.push_back(setting);
 	} else {
-		// Update existing setting info but keep the same ID and values
+		// Preserve currentValue too (not just lastSavedValue) -- re-registration must not
+		// silently discard an unsaved UI edit by resetting it to the fresh default.
 		uint32_t existingID = it->second;
 		const auto& existing = allSettings[existingID];
 		setting.id = existingID;
@@ -100,8 +82,8 @@ void SettingManager::RegisterSettingInternal(Setting& setting)
 		} else {
 			logger::warn("[SettingManager] Setting {}:{} re-registered with a different type, resetting to default", setting.category, setting.key);
 			setting.lastSavedValue = setting.currentValue;
-			// Cached weather buckets would otherwise keep the old-typed variant at this ID, and
-			// safeGet<T>() would silently return T{} instead of falling back to the new default.
+			// Cached weather buckets keep a stale-typed variant at existingID otherwise; safeGet<T>()
+			// would then silently return T{} instead of falling back to the new default.
 			for (auto& [weatherID, data] : weatherData) {
 				if (existingID < data.size())
 					data[existingID] = setting.currentValue;
@@ -630,7 +612,7 @@ void SettingManager::SetWeatherBlendFactors(uint32_t newCurrentWeatherID, uint32
 
 void SettingManager::LoadWeatherSettings(const std::vector<uint32_t>& weatherIDs, const std::string& filePath)
 {
-	if (!std::filesystem::exists(filePath)) {
+	if (!Util::PathHelpers::SafeExists(filePath)) {
 		logger::warn("[SettingManager] Weather file not found: {}", filePath);
 		return;
 	}
@@ -681,7 +663,7 @@ bool SettingManager::SaveWeatherSettings(const std::string& weatherKey, const st
 		return false;
 	}
 
-	std::filesystem::path absPath = std::filesystem::absolute(filePath);
+	std::filesystem::path absPath = Util::PathHelpers::SafeAbsolute(filePath);
 	std::string absPathStr = absPath.string();
 
 	std::vector<std::tuple<std::string, std::string, Setting, uint8_t>> settingsToWrite;
@@ -786,9 +768,9 @@ void SettingManager::SetTimeOfDayData(const float newTimeOfDay1[4], const float 
 
 void SettingManager::LoadFromFile(const std::string& filePath)
 {
-	std::filesystem::path absPath = std::filesystem::absolute(filePath);
+	std::filesystem::path absPath = Util::PathHelpers::SafeAbsolute(filePath);
 
-	if (!std::filesystem::exists(absPath)) {
+	if (!Util::PathHelpers::SafeExists(absPath)) {
 		logger::warn("[SettingManager] Settings file not found: {}, using defaults", absPath.string());
 		return;
 	}
@@ -871,7 +853,7 @@ void SettingManager::LoadFromFile(const std::string& filePath)
 bool SettingManager::SaveToFile(const std::string& filePath)
 {
 	assert(!Overlays::Manager::GetSingleton().IsApplied() && "save inside Overlays::Manager::RemovedScope");
-	std::filesystem::path absPath = std::filesystem::absolute(filePath);
+	std::filesystem::path absPath = Util::PathHelpers::SafeAbsolute(filePath);
 	std::string absPathStr = absPath.string();
 
 	std::vector<std::tuple<std::string, std::string, Setting>> settingsToWrite;
@@ -1022,7 +1004,7 @@ static bool TryParseColor(const std::string& a_value, float a_min, float a_max, 
 
 	while (std::getline(ss, item, ',')) {
 		float parsed;
-		if (count >= 3 || !TryParseFloat(item, parsed))
+		if (count >= 3 || !Effects11Settings::TryParseFloat(item, parsed))
 			return false;
 		components[count++] = std::clamp(parsed, a_min, a_max);
 	}
@@ -1030,7 +1012,7 @@ static bool TryParseColor(const std::string& a_value, float a_min, float a_max, 
 	if (count != 3)
 		return false;
 
-	a_out = { components[0], components[1], components[2] };
+	a_out = float3{ components[0], components[1], components[2] };
 	return true;
 }
 
@@ -1062,7 +1044,7 @@ uint8_t SettingManager::LoadSettingFromFile(const std::string& filePath, const s
 			for (const auto& k : keys) {
 				std::string str;
 				float parsed;
-				if (ReadIniValue(filePath, section, k, str) && TryParseFloat(str, parsed)) {
+				if (ReadIniValue(filePath, section, k, str) && Effects11Settings::TryParseFloat(str, parsed)) {
 					value = std::clamp(parsed, setting.minValue, setting.maxValue);
 					foundMask = AllPeriodsMask;
 				}
@@ -1077,13 +1059,13 @@ uint8_t SettingManager::LoadSettingFromFile(const std::string& filePath, const s
 			for (const auto& k : keys) {
 				std::string str;
 				float parsed;
-				if (ReadIniValue(filePath, section, k, str) && TryParseFloat(str, parsed)) {
+				if (ReadIniValue(filePath, section, k, str) && Effects11Settings::TryParseFloat(str, parsed)) {
 					std::fill(std::begin(timeOfDayValue.values), std::end(timeOfDayValue.values), std::clamp(parsed, setting.minValue, setting.maxValue));
 					foundMask = AllPeriodsMask;
 				}
 
 				for (int i = 0; i < 8; ++i) {
-					if (ReadIniValue(filePath, section, k + kTimeOfDayNames[i], str) && TryParseFloat(str, parsed)) {
+					if (ReadIniValue(filePath, section, k + kTimeOfDayNames[i], str) && Effects11Settings::TryParseFloat(str, parsed)) {
 						timeOfDayValue.values[i] = std::clamp(parsed, setting.minValue, setting.maxValue);
 						foundMask |= PeriodBit(i);
 					}

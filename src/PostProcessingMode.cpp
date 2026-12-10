@@ -1,7 +1,9 @@
 #include "PostProcessingMode.h"
 
-#include "Features/Effects11.h"
-#include "Features/Effects11/EffectManager.h"
+#if defined(ENABLE_EFFECTS11)
+#	include "Features/Effects11.h"
+#	include "Features/Effects11/EffectManager.h"
+#endif
 #include "Features/PostProcessing.h"
 #include "Globals.h"
 #include "I18n/I18n.h"
@@ -33,24 +35,30 @@ namespace PostProcessingMode
 		/** @brief Startup applied a mode, so the pipeline flags reflect a choice and later loads apply right away. */
 		bool resolved = false;
 
+#if defined(ENABLE_EFFECTS11)
 		/** @brief Effects 11 is initialized, so its UseEffect setting can be written. */
 		bool IsEffects11Ready()
 		{
 			return globals::features::effects11.loaded && EffectManager::GetSingleton().IsInitialized();
 		}
+#endif
 
 		/** @brief Effects 11 has a compiled preset to run, so it can claim the pipeline slot. */
 		bool CanUseEffects11()
 		{
+#if defined(ENABLE_EFFECTS11)
 			return IsEffects11Ready() && EffectManager::GetSingleton().IsPresetLoaded();
+#else
+			return false;
+#endif
 		}
 
-		/** @brief Effects 11 with a loaded preset, else Post Processing if installed, else Vanilla. */
+		/** @brief Without a pack choice, only a loaded Effects 11 preset replaces Vanilla. */
 		Mode ResolveDefaultMode()
 		{
 			if (CanUseEffects11())
 				return Mode::Effects11;
-			return globals::features::postProcessing.loaded ? Mode::PostProcessing : Mode::Vanilla;
+			return kDefaultMode;
 		}
 
 		/** @brief Whether the mode's pipeline can run now; Vanilla always can. */
@@ -69,18 +77,31 @@ namespace PostProcessingMode
 		/** @brief Switches the pipeline flags without the user-facing side effects of Set(). */
 		void Apply(Mode mode)
 		{
+#if defined(ENABLE_EFFECTS11)
 			if (IsEffects11Ready())
 				globals::features::effects11.SetUseEffect(mode == Mode::Effects11);
+#endif
 			globals::features::postProcessing.bypass = mode != Mode::PostProcessing;
 		}
 	}
 
 	Mode Get()
 	{
+#if defined(ENABLE_EFFECTS11)
 		if (globals::features::effects11.IsPresetEnabled())
 			return Mode::Effects11;
+#endif
 		const auto& postProcessing = globals::features::postProcessing;
 		return postProcessing.loaded && !postProcessing.bypass ? Mode::PostProcessing : Mode::Vanilla;
+	}
+
+	bool IsEffects11Rendering()
+	{
+#if defined(ENABLE_EFFECTS11)
+		return globals::features::effects11.loaded && globals::features::effects11.enableEffect;
+#else
+		return false;
+#endif
 	}
 
 	bool Set(Mode mode)
@@ -127,6 +148,16 @@ namespace PostProcessingMode
 		a_general[kPackRevisionKey] = UnifiedPresetCatalog::GetSingleton().GetPipelineRevision();
 	}
 
+	json PresetSelectionFields()
+	{
+		json fields = { { "General", { { kPackRevisionKey, true } } } };
+		const auto mode = Get();
+		if (UnifiedPresetCatalog::GetSingleton().GetActivePipeline() != mode)
+			return fields;
+		fields["General"][kSettingKey] = true;
+		return fields;
+	}
+
 	bool IsVanillaPending()
 	{
 		return pendingMode == Mode::Vanilla && !detectPreset;
@@ -150,7 +181,7 @@ namespace PostProcessingMode
 			ApplyPending();
 	}
 
-	void DrawSelector(std::span<const SelectorAction> actions)
+	void DrawSelector()
 	{
 		std::array<Mode, kModeCount> modes{};
 		std::array<const char*, kModeCount> labels{};
@@ -170,54 +201,14 @@ namespace PostProcessingMode
 		if (CanUseEffects11())
 			addSegment(Mode::Effects11, T("ui.post_processing_mode.effects11", "Effects 11"));
 
-		const float rowTop = ImGui::GetCursorPosY();
-		if (Util::SegmentedControl("PostProcessingMode", labels.data(), count, selected) && modes[selected] != current) {
+		const bool changed = Util::SegmentedControl("##Pipeline", labels.data(), count, selected, -1, false,
+			T("ui.post_processing_mode.label", "Rendering Pipeline"));
+		// Re-clicking the active mode must not undo a manual Linear Lighting opt-out.
+		if (changed && modes[selected] != current) {
 			Set(modes[selected]);
-			// Every pipeline change reloads the shader cache.
-			globals::shaderCache->SetRecachePending(true);
-			// The segmented control does not flag an ImGui edit, so the overlay's check never sees this change.
 			globals::state->CheckCoreSettingsChanged();
 		}
-
 		Util::AddTooltip(T("ui.post_processing_mode.tooltip",
 			"Only one pipeline runs at a time. Vanilla uses the game's original post processing."));
-
-		// Wider than a plain button's padding, so the buttons read as balanced beside the taller selector
-		const auto measure = [](const SelectorAction& action) {
-			const float padding = ImGui::GetStyle().FramePadding.x * 2.0f;
-			return padding + (action.icon ? Util::MeasureLabeledButton(Icons::TI(action.icon), action.label) :
-											ImGui::CalcTextSize(action.label).x + padding);
-		};
-		const float spacing = ImGui::GetStyle().ItemSpacing.x;
-		float totalWidth = 0.0f;
-		for (const auto& action : actions) {
-			if (action.label)
-				totalWidth += measure(action) + (totalWidth > 0.0f ? spacing : 0.0f);
-		}
-		if (totalWidth <= 0.0f)
-			return;
-
-		// The page's actions sit on the selector's row, flush right and as tall as the selector
-		const float rowBottom = ImGui::GetCursorPosY();
-		const float stripHeight = rowBottom - rowTop - ImGui::GetStyle().ItemSpacing.y;
-		float x = ImGui::GetContentRegionMax().x - totalWidth;
-		for (size_t i = 0; i < actions.size(); ++i) {
-			const auto& action = actions[i];
-			if (!action.label)
-				continue;
-			const float width = measure(action);
-			ImGui::SetCursorPos(ImVec2(x, rowTop));
-			ImGui::PushID(static_cast<int>(i));
-			const bool clicked = action.icon ?
-			                         Util::LabeledButton("##SelectorAction", Icons::TI(action.icon), action.label, ImVec2(width, stripHeight)) :
-			                         Util::Button(action.label, ImVec2(width, stripHeight));
-			ImGui::PopID();
-			if (clicked && action.onClick)
-				action.onClick();
-			if (action.tooltip)
-				Util::AddTooltip(action.tooltip);
-			x += width + spacing;
-		}
-		ImGui::SetCursorPosY(rowBottom);
 	}
 }

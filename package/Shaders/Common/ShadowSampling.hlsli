@@ -1,7 +1,7 @@
 #ifndef __SHADOW_SAMPLING_DEPENDENCY_HLSL__
 #define __SHADOW_SAMPLING_DEPENDENCY_HLSL__
 
-#include "Common/ColorManagement.hlsli"
+#include "Common/Color.hlsli"
 #include "Common/Math.hlsli"
 #include "Common/Random.hlsli"
 #include "Common/SharedData.hlsli"
@@ -12,6 +12,10 @@
 
 #if defined(CLOUD_SHADOWS)
 #	include "CloudShadows/CloudShadows.hlsli"
+#endif
+
+#if defined(LOD_SHADOWS)
+#	include "LODShadows/LODShadows.hlsli"
 #endif
 
 #if defined(IBL)
@@ -29,6 +33,14 @@ struct DirectionalShadowLightData
 	column_major float4x4 InvShadowProj[2];
 	float2 EndSplitDistances;
 	float2 StartSplitDistances;
+	// Focus shadow projections (per FocusShadowActor, max 4). Sample at
+	// kSHADOWMAPS slice (4 + i) using FocusShadowProj[i]; only entries with
+	// index < FocusShadowCount are valid.
+	column_major float4x4 FocusShadowProj[4];
+	uint FocusShadowCount;
+	float DistantEndSplit;
+	uint2 _pad0;
+	column_major float4x4 DistantShadowProj;
 };
 
 StructuredBuffer<DirectionalShadowLightData> DirectionalShadowLights : register(t98);
@@ -39,6 +51,7 @@ StructuredBuffer<DirectionalShadowLightData> DirectionalShadowLights : register(
 
 namespace ShadowSampling
 {
+	static const float MinDirectionalLightMultiplier = 1e-5;
 	static const float3 LightingSampleNormal = float3(0, 0, 1);
 	static const float3 ImageBasedLightingNormal = float3(0, 0, -1);
 
@@ -47,14 +60,17 @@ namespace ShadowSampling
 		return SharedData::HasDirectionalShadows;
 	}
 
-	float GetWorldShadow(float3 positionWS, float3 offset)
+	float GetTerrainCloudShadow(float3 positionWS, float3 offset, uint eyeIndex, bool sampleDistantShadow = true)
 	{
 		if (SharedData::InInterior || SharedData::HideSky || SharedData::InMapMenu)
 			return 1.0;
 
 		float worldShadow = 1.0;
 #if defined(TERRAIN_SHADOWS)
-		worldShadow = TerrainShadows::GetTerrainShadow(positionWS + offset, LinearSampler);
+#	if defined(LOD_SHADOWS)
+		[branch] if (!sampleDistantShadow || !LODShadows::ReplacesTerrainShadows())
+#	endif
+			worldShadow = TerrainShadows::GetTerrainShadow(positionWS + offset, LinearSampler);
 #endif
 
 #if defined(CLOUD_SHADOWS)
@@ -64,7 +80,34 @@ namespace ShadowSampling
 		return worldShadow;
 	}
 
-	float Get3DFilteredShadow(float3 positionWS, float3 viewDirection, float2 screenPosition, out float surfaceShadow)
+	bool HasDistantShadows()
+	{
+#if defined(LOD_SHADOWS)
+		return !SharedData::InInterior && !SharedData::HideSky && !SharedData::InMapMenu && LODShadows::ReplacesTerrainShadows();
+#else
+		return false;
+#endif
+	}
+
+	float GetDistantShadow(float3 positionWS, uint eyeIndex, bool surface = true)
+	{
+		float shadow = 1.0;
+#if defined(LOD_SHADOWS)
+		[branch] if (HasDistantShadows())
+		{
+			float coverage = 0.0;
+			shadow = LODShadows::GetShadow(positionWS, LinearSampler, eyeIndex, surface, coverage);
+		}
+#endif
+		return shadow;
+	}
+
+	float GetWorldShadow(float3 positionWS, float3 offset, uint eyeIndex, bool surface = false, bool sampleDistantShadow = true)
+	{
+		return GetTerrainCloudShadow(positionWS, offset, eyeIndex, sampleDistantShadow) * (sampleDistantShadow ? GetDistantShadow(positionWS + offset, eyeIndex, surface) : 1.0);
+	}
+
+	float Get3DFilteredShadow(float3 positionWS, float3 viewDirection, float2 screenPosition, uint eyeIndex, out float surfaceShadow, bool sampleDistantShadow = true)
 	{
 #if defined(EFFECT)
 		float viewRayLength = min(Permutation::EffectRadius * 0.2, 256);
@@ -87,13 +130,13 @@ namespace ShadowSampling
 		uint sampleCount = clamp(uint(totalRayLength / stepSize + 0.5), 1, 4);
 		float rcpSampleCount = rcp(sampleCount);
 
-		float noise = Random::InterleavedGradientNoise(screenPosition, SharedData::FrameCount);
+		float noise = Random::InterleavedGradientNoise(Stereo::EyeStableNoiseCoord(screenPosition, SharedData::BufferDim.xy), SharedData::FrameCount);
 
 		float worldShadow = 0.0;
 		for (uint i = 0; i < sampleCount; i++) {
 			float t = (float(i) + noise) * rcpSampleCount;
 			float3 sampledPositionWS = lerp(endPosition, startPosition, t);
-			float worldShadowSample = ShadowSampling::GetWorldShadow(sampledPositionWS, FrameBuffer::CameraPosAdjust.xyz);
+			float worldShadowSample = ShadowSampling::GetWorldShadow(sampledPositionWS, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, eyeIndex, false, sampleDistantShadow);
 			surfaceShadow = worldShadowSample;
 			worldShadow += worldShadowSample;
 		}
@@ -106,18 +149,15 @@ namespace ShadowSampling
 #if defined(VOLUMETRIC_SHADOWS)
 		if (HasDirectionalShadows()) {
 			float vsmSurfaceShadow;
-			float shadow = VolumetricShadows::GetVSMShadow3D(startPosition, endPosition, noise, sampleCount, vsmSurfaceShadow);
+			float shadow = VolumetricShadows::GetVSMShadow3D(startPosition, endPosition, noise, sampleCount, eyeIndex, vsmSurfaceShadow);
 			surfaceShadow *= vsmSurfaceShadow;
 			return worldShadow * shadow;
 		}
-#else
-		return worldShadow;
 #endif
-
 		return worldShadow;
 	}
 
-	float GetLightingShadow(float3 worldPosition, out float detailedShadow)
+	float GetLightingShadow(float3 worldPosition, uint eyeIndex, out float detailedShadow)
 	{
 		if (!HasDirectionalShadows()) {
 			detailedShadow = 1.0;
@@ -125,7 +165,7 @@ namespace ShadowSampling
 		}
 
 #if defined(VOLUMETRIC_SHADOWS)
-		float shadow = VolumetricShadows::GetVSMShadow2D(worldPosition, detailedShadow);
+		float shadow = VolumetricShadows::GetVSMShadow2D(worldPosition, worldPosition + FrameBuffer::CameraPosAdjust[eyeIndex].xyz, eyeIndex, detailedShadow);
 		return shadow;
 #else
 		detailedShadow = 1.0;
@@ -135,12 +175,12 @@ namespace ShadowSampling
 
 	float3 GetRawAmbientLighting()
 	{
-		return Color::Ambient(max(0, SharedData::GetAmbient(LightingSampleNormal)));
+		return max(0, SharedData::GetAmbient(LightingSampleNormal));
 	}
 
 	float3 GetAmbientLighting(float3 positionMS)
 	{
-		float3 ambientColor = GetRawAmbientLighting();
+		float3 ambientColor = Color::Ambient(GetRawAmbientLighting());
 
 #if defined(IBL)
 		if (SharedData::iblSettings.EnableIBL) {
@@ -151,9 +191,25 @@ namespace ShadowSampling
 		return ambientColor;
 	}
 
+#if defined(SKYLIGHTING) && !defined(INTERIOR)
+	float3 GetAmbientLightingOccluded(float skylightingDiffuse, float3 positionMS)
+	{
+		float3 ambientColor = Color::Ambient(GetRawAmbientLighting());
+
+#	if defined(IBL)
+		if (SharedData::iblSettings.EnableIBL) {
+			ambientColor = ImageBasedLighting::GetDiffuseIBLOccluded(ambientColor, ImageBasedLightingNormal, skylightingDiffuse, positionMS);
+		}
+#	endif
+
+		return ambientColor;
+	}
+#endif
+
 	float3 GetDirectionalLighting()
 	{
-		return Color::DirectionalLight(SharedData::DirLightColor.xyz);
+		float llDirLightMult = (SharedData::linearLightingSettings.enableLinearLighting && !SharedData::linearLightingSettings.isDirLightLinear) ? SharedData::linearLightingSettings.dirLightMult : 1.0f;
+		return Color::DirectionalLight(SharedData::DirLightColor.xyz / max(llDirLightMult, MinDirectionalLightMultiplier), SharedData::linearLightingSettings.isDirLightLinear) * llDirLightMult;
 	}
 
 	float3 GetSceneLightingColor(float3 positionMS)
@@ -168,17 +224,21 @@ namespace ShadowSampling
 		float inputLuma = Color::RGBToLuminance(inputColor);
 		float ambientLuma = Color::RGBToLuminance(ambientColorAmb);
 		float dirLightLuma = Color::RGBToLuminance(dirLightColorDir);
-
 		float totalLuma = ambientLuma + dirLightLuma;
 
 		if (totalLuma > 0.0 && ambientLuma > 0.0)
 			ambientColorAmb *= inputLuma / totalLuma;
 
-		float3 dirLightColorAmb = max(0.0, inputColor - ambientColorAmb);
-
-		dirColor = dirLightColorAmb;
 		ambientColor = ambientColorAmb;
+		dirColor = max(0.0, inputColor - ambientColor);
 	}
+
+#if defined(SKYLIGHTING) && !defined(INTERIOR)
+	void ExtractLighting(float3 inputColor, float3 positionMS, out float3 dirColor, out float3 ambientColor, float skylightingDiffuse)
+	{
+		ExtractLightingWithAmbient(inputColor, GetAmbientLightingOccluded(skylightingDiffuse, positionMS), dirColor, ambientColor);
+	}
+#endif
 
 	void ExtractLighting(float3 inputColor, float3 positionMS, out float3 dirColor, out float3 ambientColor)
 	{

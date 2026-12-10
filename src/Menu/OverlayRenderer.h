@@ -5,12 +5,21 @@
 #include <vector>
 
 class Menu;
+struct ImDrawData;
+struct IDXGISwapChain;
 
 /**
  * @brief Specialized renderer component for overlay and frame management
  *
- * Handles shader compilation status, feature overlays, A/B testing and the ImGui frame
- * lifecycle. A stateless utility: Menu functionality is reached through callbacks.
+ * This class was extracted from Menu.cpp to handle all overlay-related rendering
+ * responsibilities including VR setup, shader compilation status, feature overlays,
+ * A/B testing, and ImGui frame lifecycle management.
+ *
+ * The renderer uses a callback-based architecture to maintain separation of concerns
+ * while accessing necessary Menu functionality through provided function objects.
+ *
+ * @note This class is designed as a stateless utility with static methods to avoid
+ *       coupling to Menu's internal state while providing clean separation of concerns.
  */
 class OverlayRenderer
 {
@@ -18,7 +27,7 @@ public:
 	/**
 	 * @brief Main overlay rendering entry point
 	 *
-	 * Coordinates all overlay rendering activities including input processing,
+	 * Coordinates all overlay rendering activities including VR setup, input processing,
 	 * shader compilation status display, feature overlays, A/B testing, and ImGui frame
 	 * management. Uses callback functions to access Menu functionality while maintaining
 	 * architectural separation.
@@ -38,14 +47,22 @@ public:
 		float& cachedFontSize,
 		float currentFontSize);
 
+	// Always-on status overlays, exposed so the VR status HUD renders the exact
+	// same code path (with CS's fonts/style) into its own panel. See
+	// VR::RenderStatusHud (Features/VR/HelperClient.cpp).
+	static void RenderShaderCompilationStatus(const std::function<const char*(std::vector<InputCombo>)>& keyIdToString);
+	static void RenderShaderBlockingStatus();
+	static void RenderFeatureOverlays();
+	/** Draws a queued VR desktop mirror to the swap-chain back buffer before Present. */
+	static void RenderDesktopMirrorAtPresent(IDXGISwapChain* swapChain, bool hdrReady, bool frameGenActive);
+
 private:
 	static bool ShouldSkipRendering();
 	static void HandleFontReload(Menu& menu, float& cachedFontSize, float currentFontSize);
+	static bool ApplyVRPanelDisplaySize();
 	static void InitializeImGuiFrame(Menu& menu);
-	static void RenderShaderCompilationStatus(const std::function<const char*(std::vector<InputCombo>)>& keyIdToString);
-	static void RenderShaderBlockingStatus();
 	static void RenderFirstTimeSetupOverlay();
-	static void RenderFeatureOverlays();
 	static void HandleABTesting();
 	static void FinalizeImGuiFrame();
+	static bool RenderDesktopMirror(ImDrawData* drawData);
 };

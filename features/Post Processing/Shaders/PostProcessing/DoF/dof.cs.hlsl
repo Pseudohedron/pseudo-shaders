@@ -115,6 +115,7 @@
 #include "Common/Game.hlsli"
 #include "Common/Math.hlsli"
 #include "Common/SharedData.hlsli"
+#include "Common/VR.hlsli"
 
 #if defined(GATHER_RING_COUNT)
 #	include "PostProcessing/DoF/dof_gather_kernel.hlsli"
@@ -182,11 +183,11 @@ cbuffer DoFCB : register(b1)
 	float BokehBladeRoundness;
 	float ProceduralBokehAreaScale;
 	float SensorWidthMM;
+	float4 BufferDim;
 };
 
-// One CoC tile covers exactly one gather thread group: 8x8 half res pixels == 16x16 full res pixels.
-// Because of that a gather group can take a *group uniform* (scalar) early out branch from a single
-// tile fetch indexed by SV_GroupID, which is where most of the win comes from.
+// One CoC tile covers 8x8 half res pixels == 16x16 full res pixels. A packed VR group can straddle
+// the eye seam when the per-eye width is not divisible by 8, so tile lookup uses the output pixel.
 #define COC_TILE_SIZE_HALFRES 8
 #define COC_TILE_SIZE_FULLRES 16
 
@@ -198,11 +199,12 @@ cbuffer DoFCB : register(b1)
 // Keeping the radius in horizontal viewport units makes every threshold below expressible in
 // pixels, which is what the gather kernel actually operates in.
 // --------------------------------------------------------------------------------------------
-static const float cocToPixels = SharedData::BufferDim.x;    // CoC fraction -> full-res pixels
-static const float onePixelInCoC = SharedData::BufferDim.z;  // "less than a pixel of blur" == in focus
+static const float cocToPixels = BufferDim.x;    // CoC fraction -> full-res pixels
+static const float onePixelInCoC = BufferDim.z;  // "less than a pixel of blur" == in focus
 
 // Near CoC radius (in pixels) at which the near field layer becomes fully opaque.
 static const float nearFullOpacityPixels = 8.0f;
+static const float3 bokehLuminanceWeights = float3(0.2126f, 0.7152f, 0.0722f);
 // A tile whose CoC spread is below this fraction of its max needs no depth layer resolving, so the
 // compatibility gather can drop a ring.
 static const float fastGatherCoCError = 0.05f;
@@ -247,7 +249,7 @@ float4 GetShapeTap(float angle, float shapeRingDistance)
 	pointOffsetForShape.y *= -1.0f;
 	float2 shapeTapCoords = float2((shapeRingDistance * pointOffsetForShape) + 0.5f);  // shapeRingDistance is [0, 0.5] so no need to multiply with 0.5 again
 	float4 shapeTap = TexBokehShape.SampleLevel(LinearSampler, shapeTapCoords, 0);
-	shapeTap.a = Color::RGBToLuminance(shapeTap.rgb);
+	shapeTap.a = Color::RGBToLuminance(shapeTap.rgb, bokehLuminanceWeights);
 	return shapeTap;
 }
 
@@ -287,7 +289,8 @@ float3 AccentuateWhites(float3 fragment)
 // In: pixelVector which is the current pixel converted into a vector where (0,0) is the center of the screen.
 float2 ApplyPetzvalMorph(float2 pointOffset, float2 texcoord)
 {
-	float2 centeredUV = texcoord;
+	uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(texcoord);
+	float2 centeredUV = Stereo::ConvertFromStereoUV(texcoord, eyeIndex);
 	float2 fromCenter = centeredUV - 0.5f;
 	float distanceFromCenter = length(fromCenter);
 	float radius = saturate(distanceFromCenter * 2.0f);
@@ -312,22 +315,68 @@ float CalculateSampleWeight(float sampleRadiusInPixels, float ringDistanceInPixe
 	return saturate(sampleRadiusInPixels - (ringDistanceInPixels * NearFarDistanceCompensation) + 0.5);
 }
 
-// Clamps a texel coordinate to the buffer.
-int2 ClampToBuffer(int2 coord)
+// Clamps a texel coordinate to the source buffer without crossing the VR eye seam.
+int2 ClampToBuffer(int2 coord, uint eyeIndex)
 {
-	return clamp(coord, int2(0, 0), int2(SharedData::BufferDim.xy) - 1);
+	return Stereo::ClampToEyeBounds(coord, eyeIndex, BufferDim.xy);
 }
 
-int2 ClampToHalfRes(int2 coord)
+int2 ClampToHalfRes(int2 coord, uint eyeIndex)
 {
-	return clamp(coord, int2(0, 0), int2(HalfResDim) - 1);
+	return Stereo::ClampToEyeBounds(coord, eyeIndex, HalfResDim);
 }
 
-// Fetches the (min, max) signed CoC of the tile a gather group lives in. `Gid` is SV_GroupID, which
-// maps 1:1 onto the tile grid, so the result is group uniform and the branches using it are scalar.
-float2 LoadTileCoCMinMax(Texture2D<float4> tiles, uint2 Gid)
+uint2 GetReducedOutputDim(uint2 sourceDim)
 {
-	return tiles[min(Gid, CoCTileDim - 1)].xy;
+	uint2 outputDim = max(uint2(1, 1), (sourceDim + 1u) / 2u);
+#if defined(VR)
+	outputDim.x = 2u * max(1u, ((sourceDim.x / 2u) + 1u) / 2u);
+#endif
+	return outputDim;
+}
+
+int2 GetReductionBase(uint2 outputCoord, uint eyeIndex, uint2 sourceDim, uint2 outputDim)
+{
+	int2 base = int2(outputCoord) * 2;
+#if defined(VR)
+	const uint sourceEyeWidth = sourceDim.x / 2u;
+	const uint outputEyeWidth = outputDim.x / 2u;
+	base.x = int((outputCoord.x - eyeIndex * outputEyeWidth) * 2u + eyeIndex * sourceEyeWidth);
+#endif
+	return base;
+}
+
+int2 GetCoCTileBase(uint2 tileCoord, uint eyeIndex)
+{
+	int2 base = int2(tileCoord) * COC_TILE_SIZE_FULLRES;
+#if defined(VR)
+	const uint tileEyeWidth = CoCTileDim.x / 2u;
+	const uint fullEyeWidth = (uint)BufferDim.x / 2u;
+	base.x = int((tileCoord.x - eyeIndex * tileEyeWidth) * COC_TILE_SIZE_FULLRES + eyeIndex * fullEyeWidth);
+#endif
+	return base;
+}
+
+uint2 GetGatherTileCoord(uint2 pixel)
+{
+	uint2 tileCoord = pixel / COC_TILE_SIZE_HALFRES;
+#if defined(VR)
+	const uint eyeIndex = Stereo::GetEyeIndexFromPixel(pixel, HalfResDim);
+	const uint halfResEyeWidth = HalfResDim.x / 2u;
+	const uint tileEyeWidth = CoCTileDim.x / 2u;
+	tileCoord.x = eyeIndex * tileEyeWidth + (pixel.x - eyeIndex * halfResEyeWidth) / COC_TILE_SIZE_HALFRES;
+#endif
+	return min(tileCoord, CoCTileDim - 1u);
+}
+
+float2 LoadTileCoCMinMax(Texture2D<float4> tiles, uint2 pixel)
+{
+	return tiles[GetGatherTileCoord(pixel)].xy;
+}
+
+float LoadTileNearReachPixels(Texture2D<float4> tiles, uint2 pixel)
+{
+	return tiles[GetGatherTileCoord(pixel)].z;
 }
 
 float4 PerformFullFragmentGaussianBlur(Texture2D source, float2 texcoord, uint2 DTid, float2 offsetWeight)
@@ -348,21 +397,24 @@ float4 PerformFullFragmentGaussianBlur(Texture2D source, float2 texcoord, uint2 
 
 	fragment *= weight[0];
 	float2 factorToUse = offsetWeight * PostBlurSmoothing;
+	uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(texcoord);
 
 	for (int i = 1; i < 6; ++i) {
 		float2 coordOffset = factorToUse * offset[i];
 		float weightSample = weight[i];
-		float sampleCoC = TexCoCInput.SampleLevel(LinearSampler, texcoord + coordOffset, 0).r;
+		float2 uvPos = Stereo::ClampToEyeUV(texcoord + coordOffset, eyeIndex, uint2(BufferDim.xy));
+		float2 uvNeg = Stereo::ClampToEyeUV(texcoord - coordOffset, eyeIndex, uint2(BufferDim.xy));
+		float sampleCoC = TexCoCInput.SampleLevel(LinearSampler, uvPos, 0).r;
 		float maskFactor = abs(sampleCoC) < onePixelInCoC;
 
 		fragment += (originalFragment * maskFactor * weightSample) +
-		            (source.SampleLevel(LinearSampler, texcoord + coordOffset, 0) * (1 - maskFactor) * weightSample);
+		            (source.SampleLevel(LinearSampler, uvPos, 0) * (1 - maskFactor) * weightSample);
 
-		sampleCoC = TexCoCInput.SampleLevel(LinearSampler, texcoord - coordOffset, 0).r;
+		sampleCoC = TexCoCInput.SampleLevel(LinearSampler, uvNeg, 0).r;
 		maskFactor = abs(sampleCoC) < onePixelInCoC;
 
 		fragment += (originalFragment * maskFactor * weightSample) +
-		            (source.SampleLevel(LinearSampler, texcoord - coordOffset, 0) * (1 - maskFactor) * weightSample);
+		            (source.SampleLevel(LinearSampler, uvNeg, 0) * (1 - maskFactor) * weightSample);
 	}
 	return fragment;
 }
@@ -375,10 +427,10 @@ float4 PerformFullFragmentGaussianBlur(Texture2D source, float2 texcoord, uint2 
 
 	[numthreads(8, 8, 1)] void CS_CalculateCoC(uint2 DTid : SV_DispatchThreadID)
 {
-	if (DTid.x >= (uint)SharedData::BufferDim.x || DTid.y >= (uint)SharedData::BufferDim.y)
+	if (DTid.x >= (uint)BufferDim.x || DTid.y >= (uint)BufferDim.y)
 		return;
 
-	float2 uv = (DTid.xy + 0.5f) * SharedData::BufferDim.zw;
+	float2 uv = (DTid.xy + 0.5f) * BufferDim.zw;
 
 	FocusInfo focusInfo;
 	focusInfo.texcoord = uv;
@@ -394,13 +446,15 @@ float4 PerformFullFragmentGaussianBlur(Texture2D source, float2 texcoord, uint2 
 	if (any(DTid >= CoCTileDim))
 		return;
 
-	int2 base = int2(DTid) * COC_TILE_SIZE_FULLRES;
+	uint eyeIndex = Stereo::GetEyeIndexFromPixel(DTid, CoCTileDim);
+	int2 base = GetCoCTileBase(DTid, eyeIndex);
 	float2 minMax = float2(1e4f, -1e4f);
 	[loop] for (int y = 0; y < COC_TILE_SIZE_FULLRES; y += 2)
 	{
 		[loop] for (int x = 0; x < COC_TILE_SIZE_FULLRES; x += 2)
 		{
-			float2 uv = (float2(base + int2(x, y)) + 1.0f) * SharedData::BufferDim.zw;
+			float2 uv = (float2(base + int2(x, y)) + 1.0f) * BufferDim.zw;
+			uv = Stereo::ClampToEyeUV(uv, eyeIndex, uint2(BufferDim.xy));
 			float4 g = TexCoCInput.GatherRed(LinearSampler, uv);
 			minMax.x = min(minMax.x, min(min(g.x, g.y), min(g.z, g.w)));
 			minMax.y = max(minMax.y, max(max(g.x, g.y), max(g.z, g.w)));
@@ -420,12 +474,13 @@ float4 PerformFullFragmentGaussianBlur(Texture2D source, float2 texcoord, uint2 
 		return;
 
 	int radius = (int)TileDilateRadius;
-	int maxX = (int)CoCTileDim.x - 1;
+	uint eyeIndex = Stereo::GetEyeIndexFromPixel(DTid, CoCTileDim);
 	float2 minMax = float2(1e4f, -1e4f);
 	float nearReachPx = 0.0f;
 	[loop] for (int i = -radius; i <= radius; ++i)
 	{
-		float4 s = TexCoCTile[uint2(clamp((int)DTid.x + i, 0, maxX), DTid.y)];
+		int2 sampleCoord = Stereo::ClampToEyeBounds(int2(DTid) + int2(i, 0), eyeIndex, CoCTileDim);
+		float4 s = TexCoCTile[sampleCoord];
 		minMax.x = min(minMax.x, s.x);
 		minMax.y = max(minMax.y, s.y);
 		nearReachPx = max(nearReachPx, s.z - abs((float)i) * COC_TILE_SIZE_FULLRES * 0.70710678f);
@@ -496,12 +551,13 @@ float3 ReduceColorWithCoC(float3 tapColor[4], float tapCoC[4], float outCoC, flo
 	if (any(DTid >= HalfResDim))
 		return;
 
-	int2 base = int2(DTid) * 2;
+	uint eyeIndex = Stereo::GetEyeIndexFromPixel(DTid, HalfResDim);
+	int2 base = GetReductionBase(DTid, eyeIndex, uint2(BufferDim.xy), HalfResDim);
 	float3 tapColor[4];
 	float tapCoC[4];
 	[unroll] for (int i = 0; i < 4; ++i)
 	{
-		int2 p = ClampToBuffer(base + int2(i & 1, i >> 1));
+		int2 p = ClampToBuffer(base + int2(i & 1, i >> 1), eyeIndex);
 		tapColor[i] = TexColor[p].rgb;
 		tapCoC[i] = TexCoCInput[p].r;
 	}
@@ -518,12 +574,13 @@ float3 ReduceColorWithCoC(float3 tapColor[4], float tapCoC[4], float outCoC, flo
 	if (any(DTid >= HalfResDim))
 		return;
 
-	int2 base = int2(DTid) * 2;
+	uint eyeIndex = Stereo::GetEyeIndexFromPixel(DTid, HalfResDim);
+	int2 base = GetReductionBase(DTid, eyeIndex, uint2(BufferDim.xy), HalfResDim);
 	float3 tapColor[4];
 	float tapCoC[4];
 	[unroll] for (int i = 0; i < 4; ++i)
 	{
-		int2 p = ClampToBuffer(base + int2(i & 1, i >> 1));
+		int2 p = ClampToBuffer(base + int2(i & 1, i >> 1), eyeIndex);
 		tapColor[i] = TexColor[p].rgb;
 		tapCoC[i] = TexCoCInput[p].r;
 	}
@@ -548,23 +605,24 @@ float3 ReduceColorWithCoC(float3 tapColor[4], float tapCoC[4], float outCoC, flo
 	uint sourceWidth;
 	uint sourceHeight;
 	TexColor.GetDimensions(sourceWidth, sourceHeight);
-	uint2 outputDim = max(uint2(1, 1), (uint2(sourceWidth, sourceHeight) + 1u) / 2u);
+	uint2 sourceDim = uint2(sourceWidth, sourceHeight);
+	uint2 outputDim = GetReducedOutputDim(sourceDim);
 	if (any(DTid >= outputDim))
 		return;
 
-	int2 base = int2(DTid) * 2;
-	int2 sourceMax = int2(sourceWidth, sourceHeight) - 1;
+	uint eyeIndex = Stereo::GetEyeIndexFromPixel(DTid, outputDim);
+	int2 base = GetReductionBase(DTid, eyeIndex, sourceDim, outputDim);
 	float3 tapColor[4];
 	float tapCoC[4];
 	[unroll] for (int i = 0; i < 4; ++i)
 	{
-		int2 p = clamp(base + int2(i & 1, i >> 1), int2(0, 0), sourceMax);
+		int2 p = Stereo::ClampToEyeBounds(base + int2(i & 1, i >> 1), eyeIndex, float2(sourceWidth, sourceHeight));
 		tapColor[i] = TexColor[p].rgb;
 		tapCoC[i] = TexReduceCoCInput[p].r;
 	}
 
 	float outCoC = SelectReducedCoC(tapCoC);
-	float mipScale = max((float)sourceWidth / max(SharedData::BufferDim.x * 0.5f, 1.0f), 0.125f);
+	float mipScale = max((float)sourceWidth / max(BufferDim.x * 0.5f, 1.0f), 0.125f);
 	// 0.5*mipScale yields 0.25 / 0.125 / 0.0625 at the three reduce stages, keeping
 	// the signed-CoC rejection threshold resolution independent.
 	float3 outColor = ReduceColorWithCoC(tapColor, tapCoC, outCoC, 0.5f * mipScale);
@@ -579,15 +637,16 @@ float3 ReduceColorWithCoC(float3 tapColor[4], float tapCoC[4], float outCoC, flo
 	uint sourceWidth;
 	uint sourceHeight;
 	TexColor.GetDimensions(sourceWidth, sourceHeight);
-	uint2 outputDim = max(uint2(1, 1), (uint2(sourceWidth, sourceHeight) + 1u) / 2u);
+	uint2 sourceDim = uint2(sourceWidth, sourceHeight);
+	uint2 outputDim = GetReducedOutputDim(sourceDim);
 	if (any(DTid >= outputDim))
 		return;
 
-	int2 base = int2(DTid) * 2;
-	int2 sourceMax = int2(sourceWidth, sourceHeight) - 1;
+	uint eyeIndex = Stereo::GetEyeIndexFromPixel(DTid, outputDim);
+	int2 base = GetReductionBase(DTid, eyeIndex, sourceDim, outputDim);
 	float3 color = 0.0f;
 	[unroll] for (int i = 0; i < 4; ++i)
-		color += TexColor[clamp(base + int2(i & 1, i >> 1), int2(0, 0), sourceMax)].rgb;
+		color += TexColor[Stereo::ClampToEyeBounds(base + int2(i & 1, i >> 1), eyeIndex, float2(sourceWidth, sourceHeight))].rgb;
 	RWTexOut[DTid] = float4(color * 0.25f, 1.0f);
 }
 
@@ -599,6 +658,18 @@ float GetGatherMip(float kernelRadiusInPixels)
 	float kernelRadiusInHalfResPixels = kernelRadiusInPixels * 0.5f;
 	float sampleSpacing = kernelRadiusInHalfResPixels / (GATHER_RING_COUNT + 0.5f);
 	return clamp(floor(0.5f + log2(max(sampleSpacing, 1.0f))), 0.0f, 3.0f);
+}
+
+uint2 GetGatherSampleDim(float mip)
+{
+	uint2 sampleDim = HalfResDim;
+	if (mip >= 0.5f)
+		sampleDim = GetReducedOutputDim(sampleDim);
+	if (mip >= 1.5f)
+		sampleDim = GetReducedOutputDim(sampleDim);
+	if (mip >= 2.5f)
+		sampleDim = GetReducedOutputDim(sampleDim);
+	return sampleDim;
 }
 
 float3 SampleGatherColor(float2 uv, float mip)
@@ -674,7 +745,7 @@ AdaptiveBokehSample GetAdaptiveBokehSample(uint sampleIndex, float2 rotation)
 	[branch] if (BokehMode == 1)
 	{
 		float4 aperture = TexBokehShape.SampleLevel(LinearSampler, data.xy * 0.5f + 0.5f, 0);
-		float luma = max(Color::RGBToLuminance(aperture.rgb), 0.0f);
+		float luma = max(Color::RGBToLuminance(aperture.rgb, bokehLuminanceWeights), 0.0f);
 		sample.coverage = sqrt(saturate(luma * aperture.a));
 		sample.tint = min(aperture.rgb / max(luma, 1e-4f), 4.0f);
 		sample.offset *= CustomShapeRadiusScale;
@@ -711,28 +782,36 @@ void GetAdaptiveBokehCenter(out float coverage, out float3 tint)
 	[branch] if (BokehMode == 1)
 	{
 		float4 aperture = TexBokehShape.SampleLevel(LinearSampler, (0.5f).xx, 0);
-		float luma = max(Color::RGBToLuminance(aperture.rgb), 0.0f);
+		float luma = max(Color::RGBToLuminance(aperture.rgb, bokehLuminanceWeights), 0.0f);
 		coverage = sqrt(saturate(luma * aperture.a));
 		tint = min(aperture.rgb / max(luma, 1e-4f), 4.0f);
 	}
 }
 
-float LoadTileNearReachPixels(Texture2D<float4> tiles, uint2 Gid)
+float SampleNearReachPixels(float2 texcoord, uint eyeIndex, float pixelCoC)
 {
-	return tiles[min(Gid, CoCTileDim - 1)].z;
-}
-
-float SampleNearReachPixels(float2 texcoord, float pixelCoC)
-{
-	float propagated = TexCoCTileDilated.SampleLevel(LinearSampler, texcoord, 0).z / max(BokehMaxRadius, 1.0f);
+	float2 tileUV = Stereo::ClampToEyeUV(texcoord, eyeIndex, CoCTileDim);
+	float propagated = TexCoCTileDilated.SampleLevel(LinearSampler, tileUV, 0).z / max(BokehMaxRadius, 1.0f);
 	float local = max(-pixelCoC, 0.0f) * NearPlaneMaxBlur * cocToPixels;
 	return max(propagated, local);
+}
+
+float3 ApplyBokehTint(float3 color, float3 tint)
+{
+	float3 tintedColor = color;
+	[branch] if (BokehMode == 1)
+	{
+		tintedColor = Color::ApplyLinearSrgbTint(color, tint);
+	}
+	return tintedColor;
 }
 
 void AccumulateFarGatherSample(
 	uint sampleIndex,
 	float2 rotation,
 	float2 texcoord,
+	uint eyeIndex,
+	uint2 gatherDim,
 	float kernelRadiusInPixels,
 	float mip,
 	float colorRadius,
@@ -743,7 +822,7 @@ void AccumulateFarGatherSample(
 	AdaptiveBokehSample bokeh = GetAdaptiveBokehSample(sampleIndex, rotation);
 	float ringDistanceInPixels = bokeh.normalizedDistance * kernelRadiusInPixels;
 	float2 unitOffset = ApplyPetzvalMorph(bokeh.offset, texcoord);
-	float2 tapCoords = texcoord + unitOffset * kernelRadiusInPixels * SharedData::BufferDim.zw;
+	float2 tapCoords = Stereo::ClampToEyeUV(texcoord + unitOffset * kernelRadiusInPixels * BufferDim.zw, eyeIndex, gatherDim);
 	float sampleRadius = SampleGatherCoC(tapCoords, mip);
 	float ringWeight = lerp(bokeh.radialWeight, 1.0f, centerWeight);
 	float weight = (sampleRadius >= 0.0f) * ringWeight *
@@ -751,7 +830,7 @@ void AccumulateFarGatherSample(
 	weight *= 1.0f + min(FarPlaneMaxBlur, 3.0f) * saturate((colorRadius - sampleRadius) * cocToPixels);
 	[branch] if (weight > 0.0f)
 	{
-		colorSum += SampleGatherColor(tapCoords, mip) * bokeh.tint * weight;
+		colorSum += ApplyBokehTint(SampleGatherColor(tapCoords, mip), bokeh.tint) * weight;
 		weightSum += weight;
 	}
 }
@@ -760,6 +839,8 @@ void AccumulateNearGatherSample(
 	uint sampleIndex,
 	float2 rotation,
 	float2 texcoord,
+	uint eyeIndex,
+	uint2 gatherDim,
 	float kernelRadiusInPixels,
 	float mip,
 	float centerWeight,
@@ -768,18 +849,18 @@ void AccumulateNearGatherSample(
 {
 	AdaptiveBokehSample bokeh = GetAdaptiveBokehSample(sampleIndex, rotation);
 	float2 unitOffset = ApplyPetzvalMorph(bokeh.offset, texcoord);
-	float2 tapCoords = texcoord + unitOffset * kernelRadiusInPixels * SharedData::BufferDim.zw;
+	float2 tapCoords = Stereo::ClampToEyeUV(texcoord + unitOffset * kernelRadiusInPixels * BufferDim.zw, eyeIndex, gatherDim);
 	float weight = lerp(bokeh.radialWeight, 1.0f, smoothstep(0.0f, 1.0f, centerWeight)) * bokeh.coverage;
-	colorSum += SampleGatherColor(tapCoords, mip) * bokeh.tint * weight;
+	colorSum += ApplyBokehTint(SampleGatherColor(tapCoords, mip), bokeh.tint) * weight;
 	weightSum += weight;
 }
 
-[numthreads(8, 8, 1)] void CS_FarGather(uint2 DTid : SV_DispatchThreadID, uint2 Gid : SV_GroupID) {
+[numthreads(8, 8, 1)] void CS_FarGather(uint2 DTid : SV_DispatchThreadID) {
 	if (any(DTid >= HalfResDim))
 		return;
 
 	float4 color = TexColor[DTid];
-	float2 tileCoC = LoadTileCoCMinMax(TexCoCTile, Gid);
+	float2 tileCoC = LoadTileCoCMinMax(TexCoCTile, DTid);
 	if (tileCoC.y < onePixelInCoC || FarPlaneMaxBlur <= 0.0f) {
 		RWTexOut[DTid] = color;
 		return;
@@ -791,14 +872,16 @@ void AccumulateNearGatherSample(
 		return;
 	}
 
-	float2 texcoord = 2.0f * (DTid.xy + 0.5f) * SharedData::BufferDim.zw;
+	float2 texcoord = 2.0f * (DTid.xy + 0.5f) * BufferDim.zw;
+	uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(texcoord);
 	float kernelRadiusInPixels = colorRadius * FarPlaneMaxBlur * cocToPixels;
 	float mip = GetGatherMip(kernelRadiusInPixels);
+	uint2 gatherDim = GetGatherSampleDim(mip);
 	float centerWeight = saturate(1.0f - BokehBusyFactor);
 	float centerCoverage;
 	float3 centerTint;
 	GetAdaptiveBokehCenter(centerCoverage, centerTint);
-	float3 colorSum = color.rgb * centerTint * centerWeight * centerCoverage;
+	float3 colorSum = ApplyBokehTint(color.rgb, centerTint) * centerWeight * centerCoverage;
 	float weightSum = centerWeight * centerCoverage;
 	float rotationAngle = -Math::TAU * HighlightShapeRotationAngle;
 	float2 rotation;
@@ -807,21 +890,21 @@ void AccumulateNearGatherSample(
 	[unroll] for (int i = 0; i < GATHER_SAMPLE_PAIR_COUNT; ++i)
 	{
 		uint2 pair = GatherSamplePairs[i];
-		AccumulateFarGatherSample(pair.x, rotation, texcoord, kernelRadiusInPixels, mip, colorRadius, centerWeight, colorSum, weightSum);
-		AccumulateFarGatherSample(pair.y, rotation, texcoord, kernelRadiusInPixels, mip, colorRadius, centerWeight, colorSum, weightSum);
+		AccumulateFarGatherSample(pair.x, rotation, texcoord, eyeIndex, gatherDim, kernelRadiusInPixels, mip, colorRadius, centerWeight, colorSum, weightSum);
+		AccumulateFarGatherSample(pair.y, rotation, texcoord, eyeIndex, gatherDim, kernelRadiusInPixels, mip, colorRadius, centerWeight, colorSum, weightSum);
 	}
 
 	color.rgb = colorSum / max(weightSum, 1e-4f);
 	RWTexOut[DTid] = color;
 }
 
-	[numthreads(8, 8, 1)] void CS_NearGather(uint2 DTid : SV_DispatchThreadID, uint2 Gid : SV_GroupID)
+	[numthreads(8, 8, 1)] void CS_NearGather(uint2 DTid : SV_DispatchThreadID)
 {
 	if (any(DTid >= HalfResDim))
 		return;
 
 	float4 color = TexColor[DTid];
-	float tileNearReachPx = LoadTileNearReachPixels(TexCoCTileDilated, Gid);
+	float tileNearReachPx = LoadTileNearReachPixels(TexCoCTileDilated, DTid);
 	if (tileNearReachPx <= 1.0f || NearPlaneMaxBlur <= 0.0f) {
 		color.a = 0.0f;
 		RWTexOut[DTid] = color;
@@ -829,8 +912,9 @@ void AccumulateNearGatherSample(
 	}
 
 	float pixelCoC = TexCoCHalf[DTid];
-	float2 texcoord = 2.0f * (DTid.xy + 0.5f) * SharedData::BufferDim.zw;
-	float kernelRadiusInPixels = SampleNearReachPixels(texcoord, pixelCoC);
+	float2 texcoord = 2.0f * (DTid.xy + 0.5f) * BufferDim.zw;
+	uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(texcoord);
+	float kernelRadiusInPixels = SampleNearReachPixels(texcoord, eyeIndex, pixelCoC);
 	if (kernelRadiusInPixels <= 1.0f) {
 		color.a = 0.0f;
 		RWTexOut[DTid] = color;
@@ -838,11 +922,12 @@ void AccumulateNearGatherSample(
 	}
 
 	float mip = GetGatherMip(kernelRadiusInPixels);
+	uint2 gatherDim = GetGatherSampleDim(mip);
 	float centerWeight = saturate(1.0f - BokehBusyFactor);
 	float centerCoverage;
 	float3 centerTint;
 	GetAdaptiveBokehCenter(centerCoverage, centerTint);
-	float3 colorSum = color.rgb * centerTint * centerWeight * centerCoverage;
+	float3 colorSum = ApplyBokehTint(color.rgb, centerTint) * centerWeight * centerCoverage;
 	float weightSum = centerWeight * centerCoverage;
 	float rotationAngle = -Math::TAU * HighlightShapeRotationAngle;
 	float2 rotation;
@@ -851,8 +936,8 @@ void AccumulateNearGatherSample(
 	[unroll] for (int i = 0; i < GATHER_SAMPLE_PAIR_COUNT; ++i)
 	{
 		uint2 pair = GatherSamplePairs[i];
-		AccumulateNearGatherSample(pair.x, rotation, texcoord, kernelRadiusInPixels, mip, centerWeight, colorSum, weightSum);
-		AccumulateNearGatherSample(pair.y, rotation, texcoord, kernelRadiusInPixels, mip, centerWeight, colorSum, weightSum);
+		AccumulateNearGatherSample(pair.x, rotation, texcoord, eyeIndex, gatherDim, kernelRadiusInPixels, mip, centerWeight, colorSum, weightSum);
+		AccumulateNearGatherSample(pair.y, rotation, texcoord, eyeIndex, gatherDim, kernelRadiusInPixels, mip, centerWeight, colorSum, weightSum);
 	}
 
 	float blurredCoCInPixels = kernelRadiusInPixels / max(NearPlaneMaxBlur, 1e-4f);
@@ -865,11 +950,11 @@ void AccumulateNearGatherSample(
 }
 #endif
 
-[numthreads(8, 8, 1)] void CS_FarBlur(uint2 DTid : SV_DispatchThreadID, uint2 Gid : SV_GroupID) {
+[numthreads(8, 8, 1)] void CS_FarBlur(uint2 DTid : SV_DispatchThreadID) {
 	float4 color = TexColor[DTid];
 
-	// Group uniform early out: nothing in this tile has a far field blur disc worth gathering.
-	float2 tileCoC = LoadTileCoCMinMax(TexCoCTile, Gid);
+	// Tile early out: nothing around this pixel has a far field blur disc worth gathering.
+	float2 tileCoC = LoadTileCoCMinMax(TexCoCTile, DTid);
 	if (tileCoC.y < onePixelInCoC || FarPlaneMaxBlur <= 0) {
 		RWTexOut[DTid] = color;
 		return;
@@ -881,7 +966,8 @@ void AccumulateNearGatherSample(
 	if ((tileCoC.y - max(tileCoC.x, 0.0f)) < tileCoC.y * fastGatherCoCError)
 		numberOfRings = max(numberOfRings - 1.0f, 2.0f);
 
-	float2 texcoord = 2.0f * (DTid.xy + 0.5f) * SharedData::BufferDim.zw;
+	float2 texcoord = 2.0f * (DTid.xy + 0.5f) * BufferDim.zw;
+	uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(texcoord);
 
 	const float pointsFirstRing = 7;  // each ring has a multiple of this value of sample points.
 	float colorRadius = TexCoCHalf[DTid].r;
@@ -898,7 +984,7 @@ void AccumulateNearGatherSample(
 	float bokehBusyFactorToUse = saturate(1.0 - BokehBusyFactor);  // use the busy factor as an edge bias on the blur, not the highlights
 	float4 average = float4(color.rgb * bokehBusyFactorToUse, bokehBusyFactorToUse);
 	float2 pointOffset = float2(0, 0);
-	float2 ringRadiusDeltaCoords = (SharedData::BufferDim.zw * kernelRadiusInPixels) / numberOfRings;
+	float2 ringRadiusDeltaCoords = (BufferDim.zw * kernelRadiusInPixels) / numberOfRings;
 	float2 currentRingRadiusCoords = ringRadiusDeltaCoords;
 	float pixelsPerRing = kernelRadiusInPixels / numberOfRings;
 	float ringDistanceInPixels = 0;
@@ -917,7 +1003,7 @@ void AccumulateNearGatherSample(
 			if (useShape)
 				shapeTap = GetShapeTap(angle, shapeRingDistance);
 			pointOffset = ApplyPetzvalMorph(pointOffset, texcoord);
-			float2 tapCoords = float2(texcoord + (pointOffset * currentRingRadiusCoords));
+			float2 tapCoords = Stereo::ClampToEyeUV(texcoord + (pointOffset * currentRingRadiusCoords), eyeIndex, HalfResDim);
 			float sampleRadius = TexCoCHalf.SampleLevel(LinearSampler, tapCoords, 0).r;
 			float4 tap = 0;
 			float weight = (sampleRadius >= 0) * ringWeight * CalculateSampleWeight(sampleRadius * FarPlaneMaxBlur * cocToPixels, ringDistanceInPixels) * (shapeTap.a > 0.01 ? 1.0f : 0.0f);
@@ -937,23 +1023,24 @@ void AccumulateNearGatherSample(
 	RWTexOut[DTid] = color;
 }
 
-	[numthreads(8, 8, 1)] void CS_NearBlur(uint2 DTid : SV_DispatchThreadID, uint2 Gid : SV_GroupID)
+	[numthreads(8, 8, 1)] void CS_NearBlur(uint2 DTid : SV_DispatchThreadID)
 {
 	float4 color = TexColor[DTid];
 
 	// The tile buffer carries the remaining foreground reach in full-resolution pixels.
-	float tileNearReachPx = TexCoCTileDilated[min(Gid, CoCTileDim - 1)].z;
+	float tileNearReachPx = LoadTileNearReachPixels(TexCoCTileDilated, DTid);
 	if (tileNearReachPx <= 1.0f || NearPlaneMaxBlur <= 0) {
 		color.a = 0;
 		RWTexOut[DTid] = color;
 		return;
 	}
 
-	float2 texcoord = 2.0f * (DTid.xy + 0.5f) * SharedData::BufferDim.zw;
+	float2 texcoord = 2.0f * (DTid.xy + 0.5f) * BufferDim.zw;
+	uint eyeIndex = Stereo::GetEyeIndexFromTexCoord(texcoord);
 
 	float pixelCoC = TexCoCHalf[DTid];
 	float kernelRadiusInPixels = max(
-		TexCoCTileDilated.SampleLevel(LinearSampler, texcoord, 0).z / max(BokehMaxRadius, 1.0f),
+		TexCoCTileDilated.SampleLevel(LinearSampler, Stereo::ClampToEyeUV(texcoord, eyeIndex, CoCTileDim), 0).z / max(BokehMaxRadius, 1.0f),
 		max(-pixelCoC, 0.0f) * NearPlaneMaxBlur * cocToPixels);
 
 	if (kernelRadiusInPixels <= 1.0f) {
@@ -968,7 +1055,7 @@ void AccumulateNearGatherSample(
 	float bokehBusyFactorToUse = saturate(1.0 - BokehBusyFactor);  // use the busy factor as an edge bias on the blur, not the highlights
 	float4 average = float4(color.rgb * bokehBusyFactorToUse, bokehBusyFactorToUse);
 	float2 pointOffset = float2(0, 0);
-	float2 ringRadiusDeltaCoords = SharedData::BufferDim.zw * (kernelRadiusInPixels / (numberOfRings - 1));
+	float2 ringRadiusDeltaCoords = BufferDim.zw * (kernelRadiusInPixels / (numberOfRings - 1));
 	float pointsOnRing = pointsFirstRing;
 	float2 currentRingRadiusCoords = ringRadiusDeltaCoords;
 	bool useShape = HighlightShape > 0;
@@ -985,7 +1072,7 @@ void AccumulateNearGatherSample(
 			if (useShape)
 				shapeTap = GetShapeTap(angle, shapeRingDistance);
 			pointOffset = ApplyPetzvalMorph(pointOffset, texcoord);
-			float2 tapCoords = float2(texcoord + (pointOffset * currentRingRadiusCoords));
+			float2 tapCoords = Stereo::ClampToEyeUV(texcoord + (pointOffset * currentRingRadiusCoords), eyeIndex, HalfResDim);
 			float sampleWeight = weight * (shapeTap.a > 0.01 ? 1.0f : 0.0f);
 			if (sampleWeight > 0) {
 				float4 tap = TexColor.SampleLevel(LinearSampler, tapCoords, 0);
@@ -1039,10 +1126,11 @@ float4 Median9(float4 samples[9])
 float4 GatherMedianAt(Texture2D<float4> inputTexture, uint2 pixel)
 {
 	float4 samples[9];
+	uint eyeIndex = Stereo::GetEyeIndexFromPixel(pixel, HalfResDim);
 	[unroll] for (int i = 0; i < 9; ++i)
 	{
 		int2 offset = int2(i % 3, i / 3) - 1;
-		samples[i] = inputTexture[ClampToHalfRes(int2(pixel) + offset)];
+		samples[i] = inputTexture[ClampToHalfRes(int2(pixel) + offset, eyeIndex)];
 	}
 	return Median9(samples);
 }
@@ -1059,7 +1147,7 @@ float4 GatherMedianAt(Texture2D<float4> inputTexture, uint2 pixel)
 
 	[numthreads(8, 8, 1)] void CS_Combiner(uint2 DTid : SV_DispatchThreadID)
 {
-	float2 uv = (DTid.xy + 0.5f) * SharedData::BufferDim.zw;
+	float2 uv = (DTid.xy + 0.5f) * BufferDim.zw;
 	// first blend far plane with original buffer, then near plane on top of that.
 	float4 originalFragment = TexColor[DTid];
 	originalFragment.rgb = AccentuateWhites(originalFragment.rgb);
@@ -1079,16 +1167,16 @@ float4 GatherMedianAt(Texture2D<float4> inputTexture, uint2 pixel)
 }
 
 [numthreads(8, 8, 1)] void CS_PostSmoothing1(uint2 DTid : SV_DispatchThreadID) {
-	float2 uv = (DTid.xy + 0.5f) * SharedData::BufferDim.zw;
+	float2 uv = (DTid.xy + 0.5f) * BufferDim.zw;
 
-	RWTexOut[DTid] = PerformFullFragmentGaussianBlur(TexColor, uv, DTid, float2((SharedData::BufferDim.z), 0.0));
+	RWTexOut[DTid] = PerformFullFragmentGaussianBlur(TexColor, uv, DTid, float2((BufferDim.z), 0.0));
 }
 
 	[numthreads(8, 8, 1)] void CS_PostSmoothing2AndFocusing(uint2 DTid : SV_DispatchThreadID)
 {
-	float2 uv = (DTid.xy + 0.5f) * SharedData::BufferDim.zw;
+	float2 uv = (DTid.xy + 0.5f) * BufferDim.zw;
 
-	float4 color = PerformFullFragmentGaussianBlur(TexPostSmoothInput, uv, DTid, float2(0.0, (SharedData::BufferDim.w)));
+	float4 color = PerformFullFragmentGaussianBlur(TexPostSmoothInput, uv, DTid, float2(0.0, (BufferDim.w)));
 	float4 originalColor = TexColor[DTid];
 
 	// Ramp the smoothed result back in over the first few pixels of blur so in-focus geometry is untouched.

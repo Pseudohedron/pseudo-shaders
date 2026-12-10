@@ -5,7 +5,8 @@
 #include <cstdint>
 #include <unordered_map>
 
-// Pure decision logic for skipping redundant per-frame light attach walks, kept free of engine types.
+// Pure decision logic for skipping redundant per-frame light attach walks. Kept free of engine types so it can be
+// unit-tested without the game runtime.
 namespace LightAttachGate
 {
 	/** @brief Everything that decides what an attach walk produces for one light. */
@@ -45,7 +46,7 @@ namespace LightAttachGate
 			entries[a_light].signature = a_signature;
 		}
 
-		/** @brief Drops a_light, so its next visit is walked. For a light the gate stops handling, such as one that becomes a shadow light. */
+		/** @brief Drops a_light, so its next visit is walked. For a light the gate stops handling, such as one SCM converts to a shadow caster. */
 		void Forget(const void* a_light) { entries.erase(a_light); }
 
 		void Clear() noexcept { entries.clear(); }

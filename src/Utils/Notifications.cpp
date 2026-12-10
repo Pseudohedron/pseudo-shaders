@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <format>
+#include <imgui_internal.h>
 #include <vector>
 
 namespace
@@ -105,7 +106,8 @@ namespace Util::Notifications
 			if (ImGui::Begin(std::format("##Notification{}", (void*)&notif).c_str(), nullptr,
 					ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
 						ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDocking |
-						ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoScrollbar)) {
+						ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_Tooltip)) {
+				ImGui::BringWindowToDisplayBack(ImGui::GetCurrentWindow());
 				ImDrawList* draw = ImGui::GetWindowDrawList();
 				const ImVec2 p0 = ImGui::GetWindowPos();
 				const ImVec2 p1{ p0.x + cardSize.x, p0.y + cardSize.y };
@@ -113,11 +115,11 @@ namespace Util::Notifications
 				Util::Surface::Options surface;
 				surface.rounding = rounding;
 				surface.alpha = alpha;
-				Util::Surface::Draw(draw, p0, p1, Util::Surface::Role::Toast, surface);
+				surface.minFillAlpha = Constants::OVERLAP_MIN_ALPHA;
 				const ImU32 accent = ImGui::ColorConvertFloat4ToU32(
 					ImVec4(notif.color.x, notif.color.y, notif.color.z, Constants::TOAST_ACCENT_ALPHA * alpha));
-				Util::Surface::DrawAccentFrame(draw, p0, p1, accent, rounding, Constants::TOAST_BORDER_THICKNESS * scale,
-					Constants::TOAST_STRIPE_WIDTH * scale);
+				surface.borderColor = accent;
+				Util::Surface::Draw(draw, p0, p1, Util::Surface::Role::Toast, surface);
 
 				ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + maxTextWidth);
 				ImVec4 colorWithAlpha = notif.color;

@@ -65,7 +65,7 @@ public:
 	ID3D11BlendState* cloudShadowBlendState = nullptr;
 
 	/** @brief Faces the reflections camera captures per frame and frames per full cube. */
-	static constexpr uint32_t kCaptureFacesPerFrame = 2;
+	static constexpr uint32_t kCaptureFacesPerFrame = 1;
 	static constexpr uint32_t kCaptureFramesPerCube = 6 / kCaptureFacesPerFrame;
 
 	/** @brief The occlusion is bound at t25 only while this reports it current. */
@@ -83,6 +83,8 @@ private:
 public:
 	/** @brief Creates cubemap textures, SRVs, RTVs, and blend state for cloud shadow rendering. */
 	virtual void SetupResources() override;
+	/** @brief Discard cloud occlusion from the previous scene on loading transitions. */
+	void OnSceneTransitionReset(bool) override { captureWindow = { .framesPerCube = kCaptureFramesPerCube }; }
 
 	/** @brief Draws the ImGui settings UI for cloud shadow opacity. */
 	virtual void DrawSettings() override;
@@ -128,4 +130,5 @@ public:
 			logger::info("[Cloud Shadows] Installed hooks");
 		}
 	};
+	virtual bool SupportsVR() override { return true; };
 };

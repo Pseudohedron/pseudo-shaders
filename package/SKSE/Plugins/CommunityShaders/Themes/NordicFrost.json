@@ -2,7 +2,7 @@
     "DisplayName": "Nordic Frost",
     "Description": "Cool blue-white theme reflecting the harsh Nordic climate and icy mountain peaks",
     "Version": "1.1.0",
-    "Author": "Community Shaders Team",
+    "Author": "Open Shaders Team",
     "Theme": {
         "FontSize": 0.0,
         "FontName": "CrimsonPro/CrimsonPro-Light.ttf",
@@ -16,8 +16,8 @@
             },
             {
                 "Family": "Sovngarde",
-                "Style": "Bold",
-                "File": "Sovngarde/SovngardeBold.ttf",
+                "Style": "Light",
+                "File": "Sovngarde/SovngardeLight.ttf",
                 "SizeScale": 1.3
             },
             {
@@ -49,7 +49,7 @@
         "Palette": {
             "Background": [0.055, 0.08, 0.105, 0.76],
             "Text": [0.92, 0.96, 0.99, 1.0],
-            "WindowBorder": [0.56, 0.68, 0.78, 0.0],
+            "WindowBorder": [0.56, 0.68, 0.78, 0.28],
             "FrameBorder": [0.105, 0.145, 0.185, 0.95],
             "Separator": [0.56, 0.68, 0.78, 0.22],
             "ResizeGrip": [0.56, 0.68, 0.78, 0.45]
@@ -75,7 +75,7 @@
             "ThumbActive": 0.8
         },
         "Style": {
-            "WindowBorderSize": 0.0,
+            "WindowBorderSize": 1.0,
             "ChildBorderSize": 0.0,
             "FrameBorderSize": 0.0,
             "WindowPadding": [10.0, 10.0],

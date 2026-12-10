@@ -10,6 +10,8 @@ public:
 	virtual void Execute() override;
 	virtual void UpdateEffectVariables() override;
 
+	/** @brief Returns the last completed exposure, shared by both eyes, or null when adaptation is unavailable. */
+	ID3D11ShaderResourceView* GetHistorySRV() const;
 	/** @brief Releases the sun mask shader so it recompiles on the next frame it is needed. */
 	void ClearShaderCache();
 
@@ -23,6 +25,10 @@ protected:
 	void CreateEffectTextures() override;
 
 private:
+	TextureManager::Texture* adaptationTextures[2] = {};
+	uint32_t historyIndex = 0;
+	bool historyValid = false;
+	bool outputWritten = false;
 	struct alignas(16) SunMaskCB
 	{
 		Matrix CameraViewProj;
@@ -32,9 +38,6 @@ private:
 		float4 MaskParams;
 	};
 
-	/** @brief Names of the adaptation ping-pong pair for this frame: (previous, output). */
-	static std::pair<const char*, const char*> GetTextureNames();
-
 	/** @brief Compiles the sun mask shader and creates its constant buffer and sampler on first use. */
 	bool EnsureSunMaskResources();
 	/**
@@ -43,9 +46,8 @@ private:
 	 */
 	ID3D11ShaderResourceView* MaskProceduralSun(ID3D11ShaderResourceView* a_source);
 
-	ID3D11PixelShader* sunMaskPS = nullptr;
+	winrt::com_ptr<ID3D11PixelShader> sunMaskPS;
 	bool sunMaskPSFailed = false;
-	const char* outputTextureName = nullptr;  // literal from GetTextureNames, stable across the swap increment
 	winrt::com_ptr<ID3D11Buffer> sunMaskCB;
 	winrt::com_ptr<ID3D11SamplerState> sunMaskSampler;
 

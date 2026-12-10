@@ -10,10 +10,7 @@
 namespace CloudShadows
 {
 	TextureCube<float> CloudShadowsTexture : register(CLOUD_SHADOW_REGISTER);
-#if defined(CLOUDS)
-	// Cloud occlusion of the layers drawn up to the current one, for cloud self shadowing
 	TextureCube<float> CloudSelfShadowTexture : register(t26);
-#endif
 
 	const static float CloudHeight = (2e3f / GAME_UNIT_TO_M);
 	const static float PlanetRadius = (6371e3f / GAME_UNIT_TO_M);

@@ -1,6 +1,7 @@
 #include "CODBloom.h"
 
 #include "Features/PostProcessing.h"
+#include "GpuPass.h"
 #include "I18n/I18n.h"
 #include "Menu/MenuIcons.h"
 #include "RasterPass.h"
@@ -8,6 +9,7 @@
 #include "State.h"
 #include "Util.h"
 #include "Utils/DebugView.h"
+#include "Utils/RenderExtent.h"
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	CODBloom::Settings,
@@ -33,22 +35,27 @@ void CODBloom::DrawSettings()
 	Util::SettingHint(T("feature.post_processing.codbloom.levels_hint", "Pick a level, then set its intensity. Higher levels control wider, softer bloom."), false);
 
 	static int mipLevel = 1;
-	ImGui::SliderInt(T("feature.post_processing.codbloom.mip_level", "Mip Level"), &mipLevel, 1, (int)settings.MipBlendFactor.size(), "%d", ImGuiSliderFlags_AlwaysClamp);
+	const int maxMipLevel = static_cast<int>(settings.MipBlendFactor.size());
+	if (mipLevel > maxMipLevel)
+		mipLevel = maxMipLevel;
+	ImGui::SliderInt(T("feature.post_processing.codbloom.mip_level", "Mip Level"), &mipLevel, 1, maxMipLevel, "%d", ImGuiSliderFlags_AlwaysClamp);
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::TextUnformatted(T("feature.post_processing.codbloom.the_greater_the_level_the_blurrier_the_part", "The greater the level, the blurrier the part it controls"));
 	{
-		ImGui::SliderFloat(T("feature.post_processing.codbloom.intensity", "Intensity"), &settings.MipBlendFactor[mipLevel - 1], 0.f, 1.f, "%.2f");
+		ImGui::SliderFloat(T("feature.post_processing.codbloom.mip_level_intensity", "Mip Level Intensity"), &settings.MipBlendFactor[mipLevel - 1], 0.f, 1.f, "%.2f");
 	}
 }
 
 void CODBloom::DrawDebugSection()
 {
 	Util::SectionCard card("##CODBloomMips", ICON_TI_SPARKLES, T("feature.post_processing.codbloom.debug_card_mips", "Bloom Mips"));
+	constexpr float kDebugMipPreviewScale = 0.2f;
+	const float previewScale = kDebugMipPreviewScale * Util::GetUIScale();
 	static int mip = 0;
 	ImGui::SliderInt(T("feature.post_processing.codbloom.debug_mip_level", "Debug Mip Level"), &mip, 0, (int)mipCount - 1, "%d", ImGuiSliderFlags_NoInput | ImGuiSliderFlags_AlwaysClamp);
 	Util::SettingHint(T("feature.post_processing.codbloom.debug_mip_hint", "Shows one mip of the bloom texture, from full size down to the smallest."), false);
 	if (texBloomMipSRVs[mip] && texBloom)
-		ImGui::Image(texBloomMipSRVs[mip].get(), { texBloom->desc.Width * .2f, texBloom->desc.Height * .2f });
+		ImGui::Image(texBloomMipSRVs[mip].get(), { texBloom->desc.Width * previewScale, texBloom->desc.Height * previewScale });
 }
 
 void CODBloom::RestoreDefaultSettings()
@@ -68,21 +75,17 @@ void CODBloom::SaveSettings(json& o_json)
 
 void CODBloom::SetupResources()
 {
-	auto renderer = globals::game::renderer;
 	auto device = globals::d3d::device;
 
 	logger::debug("Creating buffers...");
 	{
-		bloomCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<BloomCB>());
+		bloomCB = std::make_unique<ConstantBuffer>(ConstantBufferDesc<BloomCB>(), "Post Processing COD Bloom CB");
 	}
 
 	logger::debug("Creating 2D textures...");
 	{
 		// texBloom for bloom mip chain
-		auto gameTexMainCopy = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN_COPY];
-
-		D3D11_TEXTURE2D_DESC texDesc;
-		REX::W32::AsReal(gameTexMainCopy.texture)->GetDesc(&texDesc);
+		auto texDesc = owner->GetPipelineTextureDesc();
 
 		D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {
 			.Format = texDesc.Format,
@@ -97,7 +100,7 @@ void CODBloom::SetupResources()
 		texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
 		texDesc.MiscFlags = 0;
 
-		texBloom = std::make_unique<Texture2D>(texDesc);
+		texBloom = std::make_unique<Texture2D>(texDesc, "Post Processing COD Bloom");
 		texBloom->CreateSRV(srvDesc);
 
 		// SRV for each mip
@@ -108,6 +111,7 @@ void CODBloom::SetupResources()
 				.Texture2D = { .MostDetailedMip = i, .MipLevels = 1 }
 			};
 			DX::ThrowIfFailed(device->CreateShaderResourceView(texBloom->resource.get(), &mipSrvDesc, texBloomMipSRVs[i].put()));
+			Util::SetResourceName(texBloomMipSRVs[i].get(), "Post Processing COD Bloom SRV mip%u", i);
 		}
 
 		// RTV for each mip
@@ -118,6 +122,7 @@ void CODBloom::SetupResources()
 				.Texture2D = { .MipSlice = i }
 			};
 			DX::ThrowIfFailed(device->CreateRenderTargetView(texBloom->resource.get(), &mipRtvDesc, texBloomMipRTVs[i].put()));
+			Util::SetResourceName(texBloomMipRTVs[i].get(), "PostProcessing::CODBloom Mip %u RTV", i);
 		}
 	}
 
@@ -134,6 +139,7 @@ void CODBloom::SetupResources()
 		};
 
 		DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, colorSampler.put()));
+		Util::SetResourceName(colorSampler.get(), "Post Processing COD Bloom Color Sampler");
 	}
 
 	logger::debug("Creating blend states...");
@@ -152,6 +158,7 @@ void CODBloom::SetupResources()
 		blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
 
 		DX::ThrowIfFailed(device->CreateBlendState(&blendDesc, upsampleBlendState.put()));
+		Util::SetResourceName(upsampleBlendState.get(), "PostProcessing::CODBloom Upsample Blend");
 	}
 
 	CompileRasterShaders();
@@ -161,19 +168,12 @@ void CODBloom::ClearShaderCache()
 {
 	outputReady = false;
 	BumpShaderGeneration();
-	auto const shaderPtrs = std::array{
-		&thresholdPS, &downsamplePS, &downsampleFirstMipPS, &upsamplePS, &compositePS
-	};
-
 	{
 		std::lock_guard lock(shaderMutex);
-		for (auto shader : shaderPtrs)
-			if ((*shader)) {
-				(*shader)->Release();
-				shader->detach();
-			}
+		Util::ClearShaders<ID3D11PixelShader>({ thresholdPS, downsamplePS, downsampleFirstMipPS, upsamplePS, compositePS });
 	}
 
+	globals::shaderCache->ClearStandaloneComputeCache(L"PostProcessing/CODBloom");
 	CompileRasterShaders();
 }
 
@@ -192,7 +192,6 @@ void CODBloom::CompileRasterShaders()
 
 void CODBloom::Draw(TextureInfo& inout_tex)
 {
-	auto state = globals::state;
 	auto context = globals::d3d::context;
 
 	if (!AllShadersReady({ &thresholdPS, &downsampleFirstMipPS, &downsamplePS, &upsamplePS }))
@@ -200,7 +199,7 @@ void CODBloom::Draw(TextureInfo& inout_tex)
 	if (!owner || !owner->GetFullscreenVS())
 		return;
 
-	state->BeginPerfEvent("COD Bloom");
+	CS_GPU_PASS("PostProcessing::CODBloom");
 
 	// update cb
 	BloomCB cbData = {
@@ -218,69 +217,66 @@ void CODBloom::Draw(TextureInfo& inout_tex)
 	ID3D11SamplerState* sampler = colorSampler.get();
 	auto* vs = owner->GetFullscreenVS();
 
-	// One raster scope for the whole mip chain: state save/restore once, then
-	// per-pass target/viewport/shader/blend switches. Targets are set before
-	// binding the input SRV so a mip never sits bound as SRV and RTV at once.
+	// Set each destination before binding the source to avoid SRV/RTV aliasing.
 	PostProcessingRaster::RasterPass pass(context);
 	context->PSSetConstantBuffers(1, 1, &cb);
 	context->PSSetSamplers(0, 1, &sampler);
 
-	// D3D mip dimensions floor at 1, so a thin axis never yields a zero-size viewport.
 	auto setMipTarget = [&](int mip) {
 		pass.SetTargets({ texBloomMipRTVs[mip].get() }, (float)std::max(1u, texBloom->desc.Width >> mip), (float)std::max(1u, texBloom->desc.Height >> mip));
 	};
 
 	// Threshold
 	{
-		globals::profiler->BeginPass("PostProcessing::CODBloom::Threshold");
+		CS_GPU_PASS("PostProcessing::CODBloom::Threshold");
 		setMipTarget(0);
 		srvs.at(0) = inout_tex.srv;
 		context->PSSetShaderResources(0, (uint)srvs.size(), srvs.data());
 		pass.SetShaders(vs, thresholdPS.get());
 		pass.Draw();
-		globals::profiler->EndPass();
 	}
 
 	const int usedMips = static_cast<int>(std::min<size_t>(mipCount, settings.MipBlendFactor[s_BloomMips - 2] == 0.f && settings.MipBlendFactor[s_BloomMips - 3] == 1.f ? s_BloomMips - 1 : s_BloomMips));
 
-	// Downsample
-	globals::profiler->BeginPass("PostProcessing::CODBloom::Downsample");
-	pass.SetShaders(vs, downsampleFirstMipPS.get());
-	for (int i = 0; i < usedMips - 1; i++) {
-		if (i == 1)
-			pass.SetShaders(vs, downsamplePS.get());
+	{
+		// Downsample
+		CS_GPU_PASS("PostProcessing::CODBloom::Downsample");
+		pass.SetShaders(vs, downsampleFirstMipPS.get());
+		for (int i = 0; i < usedMips - 1; i++) {
+			if (i == 1)
+				pass.SetShaders(vs, downsamplePS.get());
 
-		setMipTarget(i + 1);
+			setMipTarget(i + 1);
 
-		srvs.fill(nullptr);
-		srvs.at(1) = texBloomMipSRVs[i].get();
-		context->PSSetShaderResources(0, (uint)srvs.size(), srvs.data());
-		pass.Draw();
-	}
-	globals::profiler->EndPass();
-
-	// upsample (ROP blend accumulates into the destination mip)
-	globals::profiler->BeginPass("PostProcessing::CODBloom::Upsample");
-	pass.SetShaders(vs, upsamplePS.get());
-	for (int i = usedMips - 2; i >= 1; i--) {
-		cbData.UpsampleMult = 1.f;
-		if (i == usedMips - 2)
-			cbData.UpsampleMult = settings.MipBlendFactor[i];
-		cbData.CurrentMipMult = settings.MipBlendFactor[i - 1];
-		bloomCB->Update(cbData);
-
-		float blendFactor[4] = { cbData.CurrentMipMult, cbData.CurrentMipMult, cbData.CurrentMipMult, 0.f };
-		pass.SetBlendState(upsampleBlendState.get(), blendFactor);
-
-		setMipTarget(i);
-
-		srvs.fill(nullptr);
-		srvs.at(1) = texBloomMipSRVs[i + 1].get();
-		context->PSSetShaderResources(0, (uint)srvs.size(), srvs.data());
-		pass.Draw();
+			srvs.fill(nullptr);
+			srvs.at(1) = texBloomMipSRVs[i].get();
+			context->PSSetShaderResources(0, (uint)srvs.size(), srvs.data());
+			pass.Draw();
+		}
 	}
 
-	globals::profiler->EndPass();
+	{
+		// upsample (ROP blend accumulates into the destination mip)
+		CS_GPU_PASS("PostProcessing::CODBloom::Upsample");
+		pass.SetShaders(vs, upsamplePS.get());
+		for (int i = usedMips - 2; i >= 1; i--) {
+			cbData.UpsampleMult = 1.f;
+			if (i == usedMips - 2)
+				cbData.UpsampleMult = settings.MipBlendFactor[i];
+			cbData.CurrentMipMult = settings.MipBlendFactor[i - 1];
+			bloomCB->Update(cbData);
+
+			float blendFactor[4] = { cbData.CurrentMipMult, cbData.CurrentMipMult, cbData.CurrentMipMult, 0.f };
+			pass.SetBlendState(upsampleBlendState.get(), blendFactor);
+
+			setMipTarget(i);
+
+			srvs.fill(nullptr);
+			srvs.at(1) = texBloomMipSRVs[i + 1].get();
+			context->PSSetShaderResources(0, (uint)srvs.size(), srvs.data());
+			pass.Draw();
+		}
+	}
 
 	// cleanup (RasterPass destructor restores the pipeline state)
 	srvs.fill(nullptr);
@@ -293,6 +289,5 @@ void CODBloom::Draw(TextureInfo& inout_tex)
 	// return
 	inout_tex = { texBloom->resource.get(), texBloomMipSRVs[1].get() };
 
-	state->EndPerfEvent();
 	outputReady = true;
 }

@@ -105,4 +105,8 @@ namespace MenuShortcuts
 	 * @param table The table from BuildTable().
 	 */
 	std::vector<HelpRow> BuildHelpRows(const std::vector<Shortcut>& table);
+	/** @brief Opens the help popup on the next menu frame. */
+	void RequestHelp();
+	/** @brief Draws keyboard shortcuts and help links. */
+	void DrawHelp(const std::vector<Shortcut>& table);
 }

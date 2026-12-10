@@ -1,13 +1,18 @@
 #include "ScreenSpaceGI.h"
+#include "GpuPass.h"
 
 #include <DirectXTex.h>
 
 #include "../I18n/I18n.h"
-#include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
 #include "Deferred.h"
+#include "Features/ReverseZ.h"
+#include "Features/VR.h"
 #include "State.h"
 #include "Util.h"
 #include "Utils/DebugSection.h"
+#include "Utils/Game.h"
+#include "Utils/RenderExtent.h"
+#include "Utils/SettingsControl.h"
 
 #define I18N_KEY_PREFIX "feature.screen_space_gi."
 
@@ -20,6 +25,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	NumSlices,
 	NumSteps,
 	ResolutionMode,
+	ResourceProfile,
+	EnableAdaptiveSampling,
+	DebugUseUnjitteredCameraReconstruction,
 	MinScreenRadius,
 	AORadius,
 	GIRadius,
@@ -35,7 +43,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	NormalDisocclusion,
 	MaxAccumFrames,
 	BlurRadius,
-	DistanceNormalisation)
+	DistanceNormalisation,
+	UseStereoReproject)
 
 ////////////////////////////////////////////////////////////////////////////////////
 
@@ -43,6 +52,37 @@ void ScreenSpaceGI::RestoreDefaultSettings()
 {
 	settings = {};
 	recompileFlag = true;
+}
+
+void ScreenSpaceGI::DrawReprojectToggle()
+{
+	auto reprojectGuard = Util::DisableGuard(settings.EnableExperimentalSpecularGI);
+	ImGui::Checkbox(T(TKEY("vr_stereo_reproject"), "Stereo Reprojection"), &settings.UseStereoReproject);
+	if (auto _tt = Util::HoverTooltipWrapper())
+		ImGui::Text("%s", T(TKEY("vr_stereo_reproject_tooltip"),
+							  "Reprojects Eye 0 (left)'s diffuse GI into Eye 1 (right) and skips the Eye 1 "
+							  "march where it can, reducing GPU cost. Requires HQ Specular IL off (specular "
+							  "is view-dependent). Disoccluded pixels are marched natively instead."));
+}
+
+// Hub view: the SSGI stereo reprojection toggle, bound to the same setting the SSGI panel shows.
+void ScreenSpaceGI::DrawPerformanceSettings()
+{
+	DrawReprojectToggle();
+}
+
+// Reprojection is the GI perf win with a minor disocclusion artifact: on for
+// Performance/Balanced, off for Quality (max fidelity). Ignored when specular GI is on.
+void ScreenSpaceGI::ApplyPerformanceProfile(PerfProfile profile)
+{
+	settings.UseStereoReproject = ProfileEnablesReproject(profile);
+}
+
+bool ScreenSpaceGI::MatchesPerformanceProfile(PerfProfile profile) const
+{
+	// Specular GI forces bilateral sync (view-dependent), so the reproject setting is moot
+	// then, so don't veto the hub's active-profile detection for a knob the user can't apply.
+	return settings.EnableExperimentalSpecularGI || settings.UseStereoReproject == ProfileEnablesReproject(profile);
 }
 
 void ScreenSpaceGI::DrawSettings()
@@ -57,6 +97,34 @@ void ScreenSpaceGI::DrawSettings()
 
 	ImGui::Checkbox(T(TKEY("show_advanced"), "Show Advanced Options"), &showAdvanced);
 
+	ImGui::SeparatorText(T(TKEY("effects_resources"), "Effects & Resources"));
+
+	const int previousResourceProfile = settings.ResourceProfile;
+	if (ImGui::BeginTable("ResourcesTable", 2)) {
+		ImGui::TableNextColumn();
+		ImGui::RadioButton(T(TKEY("profile_ao_only"), "AO-only Resources"), &settings.ResourceProfile, kResourceProfileAOOnly);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("profile_ao_only_tooltip"), "Uses less video memory but disables indirect lighting. Requires a game restart to change."));
+		}
+
+		ImGui::TableNextColumn();
+		ImGui::RadioButton(T(TKEY("profile_ao_gi"), "AO + GI Resources"), &settings.ResourceProfile, kResourceProfileFullGI);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("profile_ao_gi_tooltip"), "Enables full indirect lighting at the cost of more video memory. Requires a game restart to change."));
+		}
+		ImGui::EndTable();
+	}
+
+	if (settings.ResourceProfile != previousResourceProfile) {
+		if (settings.ResourceProfile == kResourceProfileAOOnly) {
+			settings.EnableGI = false;
+			settings.EnableExperimentalSpecularGI = false;
+		}
+		recompileFlag = true;
+	}
+
+	Util::UI::DrawSettingDiff(bootSnapshot, settings, &Settings::ResourceProfile);
+
 	if (ImGui::BeginTable("Toggles", 4)) {
 		ImGui::TableNextColumn();
 		ImGui::Checkbox(T(TKEY("enabled"), "Enabled"), &settings.Enabled);
@@ -68,19 +136,33 @@ void ScreenSpaceGI::DrawSettings()
 		{
 			auto ilToggleGuard = Util::DisableGuard(!settings.Enabled);
 			recompileFlag |= ImGui::Checkbox(T(TKEY("indirect_lighting"), "Indirect Lighting (IL)"), &settings.EnableGI);
+			// GI resources are boot-latched to the profile, so checking IL before a
+			// restart is a no-op until the profile below is picked up.
+			if (settings.EnableGI && !HasGIResources())
+				Util::Text::RestartNeeded("%s", T(TKEY("indirect_lighting_pending"), "Pending restart: needs AO + GI Resources."));
 		}
 		ImGui::TableNextColumn();
 		{
+			auto vanillaSSAOGuard = Util::DisableGuard(globals::game::isVR);
 			ImGui::Checkbox(T(TKEY("vanilla_ssao"), "Vanilla SSAO"), &settings.EnableVanillaSSAO);
 			if (auto _tt = Util::HoverTooltipWrapper()) {
-				ImGui::Text("%s", T(TKEY("vanilla_ssao_tooltip"), "Enable Skyrim's built-in SSAO. Usually disabled when using SSGI to avoid double-darkening."));
+				if (globals::game::isVR)
+					ImGui::Text("%s", T(TKEY("vanilla_ssao_tooltip_vr"), "Vanilla SSAO is not supported in VR."));
+				else
+					ImGui::Text("%s", T(TKEY("vanilla_ssao_tooltip"), "Enable Skyrim's built-in SSAO. Usually disabled when using SSGI to avoid double-darkening."));
 			}
 		}
 		ImGui::TableNextColumn();
 		if (showAdvanced) {
-			recompileFlag |= ImGui::Checkbox(T(TKEY("hq_specular_il"), "(Experimental) HQ Specular IL"), &settings.EnableExperimentalSpecularGI);
-			if (auto _tt = Util::HoverTooltipWrapper())
-				ImGui::Text("%s", T(TKEY("hq_specular_il_tooltip"), "An experimental specular GI that is more accurate but requires more samples. Won't be blurred."));
+			{
+				auto hqSpecGuard = Util::DisableGuard(!settings.EnableGI);
+				recompileFlag |= ImGui::Checkbox(T(TKEY("hq_specular_il"), "(Experimental) HQ Specular IL"), &settings.EnableExperimentalSpecularGI);
+				if (auto _tt = Util::HoverTooltipWrapper())
+					ImGui::Text("%s", T(TKEY("hq_specular_il_tooltip"), "An experimental specular GI that is more accurate but requires more samples. Won't be blurred."));
+			}
+
+			if (globals::game::isVR)
+				DrawReprojectToggle();
 		}
 
 		ImGui::EndTable();
@@ -92,19 +174,21 @@ void ScreenSpaceGI::DrawSettings()
 	{
 		auto qualityGuard = Util::DisableGuard(!settings.Enabled);
 
-		// A preset button writes several settings at once, which the per-control override system
-		// cannot represent, so hide it while a Scene Manager replica is borrowing this panel.
-		if (!SceneWidgetInterceptor::IsArmed() && ImGui::BeginTable("Presets", 5)) {
+		if (!SettingsControl::IsReplicating() && ImGui::BeginTable("Presets", 5)) {
+			auto select = [](auto flatVal, auto vrVal) { return globals::game::isVR ? vrVal : flatVal; };
+
 			ImGui::TableNextColumn();
 			if (Util::Button(T(TKEY("ao_only"), "AO only"), { -1, 0 })) {
-				settings.NumSlices = 1;
-				settings.NumSteps = 6;
+				settings.NumSlices = select(1, 3);
+				settings.NumSteps = select(6, 8);
 				settings.EnableBlur = true;
+				settings.ResourceProfile = kResourceProfileAOOnly;
 				settings.EnableGI = false;
+				settings.EnableExperimentalSpecularGI = false;
 				recompileFlag = true;
 			}
 			if (auto _tt = Util::HoverTooltipWrapper()) {
-				ImGui::Text("%s", T(TKEY("minimal_preset_tooltip"), "1 Slice, 6 Steps, blur enabled, no GI\n"));
+				ImGui::TextUnformatted(select(T(TKEY("minimal_preset_tooltip"), "1 Slice, 6 Steps, blur enabled, no GI\n"), "3 Slices, 8 Steps, blur enabled, no GI\n"));
 			}
 
 			ImGui::TableNextColumn();
@@ -113,6 +197,7 @@ void ScreenSpaceGI::DrawSettings()
 				settings.NumSteps = 12;
 				settings.ResolutionMode = 2;
 				settings.EnableBlur = true;
+				settings.ResourceProfile = kResourceProfileFullGI;
 				settings.EnableGI = true;
 				recompileFlag = true;
 			}
@@ -125,6 +210,7 @@ void ScreenSpaceGI::DrawSettings()
 				settings.NumSteps = 8;
 				settings.ResolutionMode = 1;
 				settings.EnableBlur = true;
+				settings.ResourceProfile = kResourceProfileFullGI;
 				settings.EnableGI = true;
 				recompileFlag = true;
 			}
@@ -137,6 +223,7 @@ void ScreenSpaceGI::DrawSettings()
 				settings.NumSteps = 8;
 				settings.ResolutionMode = 0;
 				settings.EnableBlur = true;
+				settings.ResourceProfile = kResourceProfileFullGI;
 				settings.EnableGI = true;
 				recompileFlag = true;
 			}
@@ -149,6 +236,7 @@ void ScreenSpaceGI::DrawSettings()
 				settings.NumSteps = 10;
 				settings.ResolutionMode = 0;
 				settings.EnableBlur = true;
+				settings.ResourceProfile = kResourceProfileFullGI;
 				settings.EnableGI = true;
 				recompileFlag = true;
 			}
@@ -170,6 +258,10 @@ void ScreenSpaceGI::DrawSettings()
 				ImGui::Text("%s", T(TKEY("steps_per_slice_tooltip"),
 									  "How many samples does it take in one direction.\n"
 									  "Controls accuracy of lighting, and noise when effect radius is large."));
+
+			recompileFlag |= ImGui::Checkbox(T(TKEY("adaptive_sampling"), "Adaptive Sampling"), &settings.EnableAdaptiveSampling);
+			if (auto _tt = Util::HoverTooltipWrapper())
+				ImGui::Text("%s", T(TKEY("adaptive_sampling_tooltip"), "Reduces steps on distant or flat surfaces. Adds a depth/normal variance pass; net cost depends on scene."));
 		}
 
 		if (ImGui::BeginTable("Less Work", 3, ImGuiTableFlags_SizingStretchSame)) {
@@ -328,12 +420,19 @@ void ScreenSpaceGI::DrawDebugSection()
 {
 	// The buffer viewer has no scene-context meaning, so hide it while a Scene Manager replica
 	// is borrowing this panel to author overrides.
-	if (SceneWidgetInterceptor::IsArmed())
+	if (SettingsControl::IsReplicating())
 		return;
 
 	Util::DebugSection section;
 	if (!section)
 		return;
+
+	if (globals::game::isVR) {
+		ImGui::Checkbox(T(TKEY("debug_unjittered_vr"), "Use Unjittered VR Camera"), &settings.DebugUseUnjitteredCameraReconstruction);
+		if (auto _tt = Util::HoverTooltipWrapper()) {
+			ImGui::Text("%s", T(TKEY("debug_unjittered_vr_tooltip"), "May reduce jitter-induced depth swim during head movement. Compare against the default before enabling."));
+		}
+	}
 
 	static float debugRescale = .3f;
 	ImGui::SliderFloat(T(TKEY("view_resize"), "View Resize"), &debugRescale, 0.f, 1.f);
@@ -355,20 +454,22 @@ void ScreenSpaceGI::DrawDebugSection()
 
 void ScreenSpaceGI::LoadSettings(json& o_json)
 {
-	const auto previous = settings;
-
+	const auto previousShaderConfiguration = std::tuple{
+		settings.EnableGI, settings.EnableExperimentalSpecularGI,
+		settings.ResolutionMode, settings.EnableTemporalDenoiser, settings.EnableAdaptiveSampling
+	};
 	settings = o_json;
 	settings.ResolutionMode = std::clamp(settings.ResolutionMode, 0, 2);
 	settings.NumSlices = std::clamp(settings.NumSlices, 1u, 10u);
 	settings.NumSteps = std::clamp(settings.NumSteps, 1u, 20u);
-
-	// Scene overrides reload settings on every value change, so recompile only when a setting
-	// CompileComputeShaders turns into a define changed.
-	recompileFlag = recompileFlag ||
-	                settings.ResolutionMode != previous.ResolutionMode ||
-	                settings.EnableTemporalDenoiser != previous.EnableTemporalDenoiser ||
-	                settings.EnableGI != previous.EnableGI ||
-	                settings.EnableExperimentalSpecularGI != previous.EnableExperimentalSpecularGI;
+	if (!o_json.contains("ResourceProfile")) {
+		// Existing VR configs keep full resources if GI was active, else use lean AO-only.
+		settings.ResourceProfile = (REL::Module::IsVR() && !settings.EnableGI) ? kResourceProfileAOOnly : kResourceProfileFullGI;
+	}
+	recompileFlag |= previousShaderConfiguration != std::tuple{
+		settings.EnableGI, settings.EnableExperimentalSpecularGI,
+		settings.ResolutionMode, settings.EnableTemporalDenoiser, settings.EnableAdaptiveSampling
+	};
 }
 
 void ScreenSpaceGI::SaveSettings(json& o_json)
@@ -379,7 +480,7 @@ void ScreenSpaceGI::SaveSettings(json& o_json)
 RE::BSEventNotifyControl ScreenSpaceGI::MenuOpenCloseEventHandler::ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*)
 {
 	if (a_event->menuName == RE::LoadingMenu::MENU_NAME && !a_event->opening)
-		globals::features::screenSpaceGI.queuedResetHistory = true;
+		globals::features::screenSpaceGI.QueueHistoryReset();
 
 	return RE::BSEventNotifyControl::kContinue;
 }
@@ -407,6 +508,12 @@ void ScreenSpaceGI::SetupResources()
 {
 	auto renderer = globals::game::renderer;
 	auto device = globals::d3d::device;
+
+	bootSnapshot.LatchIfNeeded(settings);
+
+	activeResourceProfile = std::clamp(settings.ResourceProfile, kResourceProfileFullGI, kResourceProfileAOOnly);
+	const bool allocateGIResources = HasGIResources();
+	logger::info("SSGI resource profile: {}", allocateGIResources ? "Full GI resources" : "AO-only resources");
 
 	logger::debug("Creating buffers...");
 	{
@@ -441,19 +548,16 @@ void ScreenSpaceGI::SetupResources()
 		};
 
 		auto mainTex = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
-		REX::W32::AsReal(mainTex.texture)->GetDesc(&texDesc);
-		srvDesc.Format = uavDesc.Format = texDesc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+		mainTex.texture->GetDesc(Util::AsW32(&texDesc));
 		texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-		// Mips the target cannot hold keep null UAVs, which the passes bind as no-ops.
 		const uint mipCount = Util::MipChainLength(texDesc.Width, texDesc.Height, 5);
-		for (uint i = 0; i < 5; ++i) {
-			uavRadiance[i] = nullptr;
-			uavWorkingDepth[i] = nullptr;
-			uavNormal[i] = nullptr;
-		}
-		texDesc.MipLevels = srvDesc.Texture2D.MipLevels = mipCount;
+		for (uint i = 0; i < 5; ++i)
+			uavRadiance[i] = uavWorkingDepth[i] = uavNormal[i] = nullptr;
 
-		{
+		if (allocateGIResources) {
+			srvDesc.Format = uavDesc.Format = texDesc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+			texDesc.MipLevels = srvDesc.Texture2D.MipLevels = mipCount;
+
 			texRadiance = eastl::make_unique<Texture2D>(texDesc, "SSGI::Radiance");
 			texRadiance->CreateSRV(srvDesc);
 			// No default UAV needed: prefilterRadiance binds per-mip UAVs via uavRadiance[].
@@ -497,7 +601,9 @@ void ScreenSpaceGI::SetupResources()
 
 		texDesc.BindFlags &= ~D3D11_BIND_RENDER_TARGET;
 		texDesc.MiscFlags &= ~D3D11_RESOURCE_MISC_GENERATE_MIPS;
-		texDesc.Format = srvDesc.Format = uavDesc.Format = DXGI_FORMAT_R16_FLOAT;
+		// gi.cs.hlsl's depth-edge offset assumes FP32 working depth whenever reverse-Z is active.
+		texDesc.Format = srvDesc.Format = uavDesc.Format = globals::features::reverseZ.IsActive() ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R16_FLOAT;
+		texDesc.MipLevels = srvDesc.Texture2D.MipLevels = mipCount;
 
 		{
 			texWorkingDepth = eastl::make_unique<Texture2D>(texDesc, "SSGI::WorkingDepth");
@@ -522,33 +628,35 @@ void ScreenSpaceGI::SetupResources()
 
 		uavDesc.Texture2D.MipSlice = 0;
 		texDesc.MipLevels = srvDesc.Texture2D.MipLevels = 1;
-		srvDesc.Format = uavDesc.Format = texDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-		{
-			texIlY[0] = eastl::make_unique<Texture2D>(texDesc, "SSGI::IlY[0]");
-			texIlY[0]->CreateSRV(srvDesc);
-			texIlY[0]->CreateUAV(uavDesc);
+		if (allocateGIResources) {
+			srvDesc.Format = uavDesc.Format = texDesc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+			{
+				texIlY[0] = eastl::make_unique<Texture2D>(texDesc, "SSGI::IlY[0]");
+				texIlY[0]->CreateSRV(srvDesc);
+				texIlY[0]->CreateUAV(uavDesc);
 
-			texIlY[1] = eastl::make_unique<Texture2D>(texDesc, "SSGI::IlY[1]");
-			texIlY[1]->CreateSRV(srvDesc);
-			texIlY[1]->CreateUAV(uavDesc);
+				texIlY[1] = eastl::make_unique<Texture2D>(texDesc, "SSGI::IlY[1]");
+				texIlY[1]->CreateSRV(srvDesc);
+				texIlY[1]->CreateUAV(uavDesc);
 
-			texGiSpecular[0] = eastl::make_unique<Texture2D>(texDesc, "SSGI::GiSpecular[0]");
-			texGiSpecular[0]->CreateSRV(srvDesc);
-			texGiSpecular[0]->CreateUAV(uavDesc);
+				texGiSpecular[0] = eastl::make_unique<Texture2D>(texDesc, "SSGI::GiSpecular[0]");
+				texGiSpecular[0]->CreateSRV(srvDesc);
+				texGiSpecular[0]->CreateUAV(uavDesc);
 
-			texGiSpecular[1] = eastl::make_unique<Texture2D>(texDesc, "SSGI::GiSpecular[1]");
-			texGiSpecular[1]->CreateSRV(srvDesc);
-			texGiSpecular[1]->CreateUAV(uavDesc);
-		}
-		srvDesc.Format = uavDesc.Format = texDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
-		{
-			texIlCoCg[0] = eastl::make_unique<Texture2D>(texDesc, "SSGI::IlCoCg[0]");
-			texIlCoCg[0]->CreateSRV(srvDesc);
-			texIlCoCg[0]->CreateUAV(uavDesc);
+				texGiSpecular[1] = eastl::make_unique<Texture2D>(texDesc, "SSGI::GiSpecular[1]");
+				texGiSpecular[1]->CreateSRV(srvDesc);
+				texGiSpecular[1]->CreateUAV(uavDesc);
+			}
+			srvDesc.Format = uavDesc.Format = texDesc.Format = DXGI_FORMAT_R16G16_FLOAT;
+			{
+				texIlCoCg[0] = eastl::make_unique<Texture2D>(texDesc, "SSGI::IlCoCg[0]");
+				texIlCoCg[0]->CreateSRV(srvDesc);
+				texIlCoCg[0]->CreateUAV(uavDesc);
 
-			texIlCoCg[1] = eastl::make_unique<Texture2D>(texDesc, "SSGI::IlCoCg[1]");
-			texIlCoCg[1]->CreateSRV(srvDesc);
-			texIlCoCg[1]->CreateUAV(uavDesc);
+				texIlCoCg[1] = eastl::make_unique<Texture2D>(texDesc, "SSGI::IlCoCg[1]");
+				texIlCoCg[1]->CreateSRV(srvDesc);
+				texIlCoCg[1]->CreateUAV(uavDesc);
+			}
 		}
 
 		// 8-bit history stalls the temporal AO blend.
@@ -645,12 +753,7 @@ void ScreenSpaceGI::SetupResources()
 void ScreenSpaceGI::ClearShaderCache()
 {
 	queuedResetHistory = true;
-	static const std::vector<winrt::com_ptr<ID3D11ComputeShader>*> shaderPtrs = {
-		&prefilterDepthsCompute, &prefilterRadianceCompute, &prefilterNormalCompute, &radianceDisoccCompute, &giCompute, &blurCompute, &upsampleCompute
-	};
-
-	for (auto shader : shaderPtrs)
-		*shader = nullptr;
+	Util::ClearShaders<ID3D11ComputeShader>({ prefilterDepthsCompute, prefilterRadianceCompute, prefilterNormalCompute, radianceDisoccCompute, giCompute, giEye0OnlyCompute, blurCompute, stereoSyncCompute, reprojectCompute, reprojectDebugCompute, upsampleCompute });
 
 	CompileComputeShaders();
 }
@@ -664,28 +767,48 @@ void ScreenSpaceGI::CompileComputeShaders()
 		std::vector<std::pair<const char*, const char*>> defines;
 	};
 
-	std::vector<ShaderCompileInfo>
-		shaderInfos = {
-			{ &prefilterDepthsCompute, "prefilterDepths.cs.hlsl", { { "LINEAR_FILTER", "" } } },
-			{ &prefilterRadianceCompute, "prefilterRadiance.cs.hlsl", {} },
-			{ &prefilterNormalCompute, "prefilterNormal.cs.hlsl", {} },
-			{ &radianceDisoccCompute, "radianceDisocc.cs.hlsl", {} },
-			{ &giCompute, "gi.cs.hlsl", {} },
-			{ &blurCompute, "blur.cs.hlsl", {} },
-			{ &upsampleCompute, "upsample.cs.hlsl", {} },
-		};
+	std::vector<ShaderCompileInfo> shaderInfos;
+	shaderInfos.push_back({ &prefilterDepthsCompute, "prefilterDepths.cs.hlsl", { { "LINEAR_FILTER", "" } } });
+	shaderInfos.push_back({ &prefilterNormalCompute, "prefilterNormal.cs.hlsl", {} });
+	shaderInfos.push_back({ &radianceDisoccCompute, "radianceDisocc.cs.hlsl", {} });
+	shaderInfos.push_back({ &giCompute, "gi.cs.hlsl", {} });
+	shaderInfos.push_back({ &upsampleCompute, "upsample.cs.hlsl", {} });
 
+	// The GI-only passes (radiance prefilter, IL blur) never dispatch on the AO-only profile.
+	if (HasGIResources()) {
+		shaderInfos.push_back({ &prefilterRadianceCompute, "prefilterRadiance.cs.hlsl", {} });
+		shaderInfos.push_back({ &blurCompute, "blur.cs.hlsl", {} });
+	}
+
+	if (globals::game::isVR) {
+		shaderInfos.push_back({ &stereoSyncCompute, "stereoSync.cs.hlsl", { { "FRAMEBUFFER", "" } } });
+		shaderInfos.push_back({ &reprojectCompute, "reproject.cs.hlsl", { { "FRAMEBUFFER", "" } } });
+		shaderInfos.push_back({ &reprojectDebugCompute, "reproject.cs.hlsl", { { "FRAMEBUFFER", "" }, { "DEBUG_DISOCCLUSION", "" } } });
+		// Eye-0-only GI permutation for the reproject path. FRAMEBUFFER exposes the
+		// Stereo:: reprojection helpers (gated out of VR.hlsli for plain compute). Only
+		// meaningful with specular off (the reproject transfers diffuse GI); skip the
+		// unused specular combination.
+		if (!settings.EnableExperimentalSpecularGI)
+			shaderInfos.push_back({ &giEye0OnlyCompute, "gi.cs.hlsl", { { "STEREO_EYE0_ONLY", "" }, { "FRAMEBUFFER", "" } } });
+	}
 	for (auto& info : shaderInfos) {
+		if (globals::game::isVR)
+			info.defines.push_back({ "VR", "" });
 		if (settings.ResolutionMode == 1)
 			info.defines.push_back({ "HALF_RES", "" });
 		if (settings.ResolutionMode == 2)
 			info.defines.push_back({ "QUARTER_RES", "" });
 		if (settings.EnableTemporalDenoiser)
 			info.defines.push_back({ "TEMPORAL_DENOISER", "" });
-		if (settings.EnableGI)
+		// Key on the active profile, not the raw toggles: a hand-edited config can
+		// pair GI-on with AO-only resources, and compiling GI paths would pay the
+		// full march against null views for silently discarded output.
+		if (IsGIActive())
 			info.defines.push_back({ "GI", "" });
-		if (settings.EnableExperimentalSpecularGI)
+		if (IsSpecularGIActive())
 			info.defines.push_back({ "GI_SPECULAR", "" });
+		if (settings.EnableAdaptiveSampling && info.filename == "gi.cs.hlsl")
+			info.defines.push_back({ "ADAPTIVE_SAMPLING", "" });
 	}
 
 	for (auto& info : shaderInfos) {
@@ -699,27 +822,55 @@ void ScreenSpaceGI::CompileComputeShaders()
 
 bool ScreenSpaceGI::ShadersOK()
 {
-	return texNoise && prefilterDepthsCompute && prefilterRadianceCompute && prefilterNormalCompute && radianceDisoccCompute && giCompute && blurCompute && upsampleCompute;
+	const bool baseShadersOK = texNoise &&
+	                           prefilterDepthsCompute &&
+	                           prefilterNormalCompute &&
+	                           radianceDisoccCompute &&
+	                           giCompute &&
+	                           upsampleCompute;
+
+	const bool giShadersOK = !HasGIResources() || (prefilterRadianceCompute && blurCompute);
+
+	const bool vrShadersOK = !globals::game::isVR || (stereoSyncCompute && reprojectCompute);
+
+	return baseShadersOK && giShadersOK && vrShadersOK;
 }
 
 void ScreenSpaceGI::UpdateSB()
 {
-	float2 res = { (float)texRadiance->desc.Width, (float)texRadiance->desc.Height };
+	float2 res = HasGIResources() ?
+	                 float2{ (float)texRadiance->desc.Width, (float)texRadiance->desc.Height } :
+	                 float2{ (float)texWorkingDepth->desc.Width, (float)texWorkingDepth->desc.Height };
 	float2 dynres = Util::ConvertToDynamic(res);
-	dynres = { floor(dynres.x), floor(dynres.y) };
+	dynres = float2{ floor(dynres.x), floor(dynres.y) };
 
-	static float4x4 prevInvView = {};
+	static float4x4 prevInvView[2] = {};
 
 	SSGICB data;
 	{
-		{
-			auto eye = globals::game::shadowState->GetRuntimeData().cameraData.getEye();
+		// The game's jittered TAA matrices make the depth reconstruction swim in VR.
+		const bool useUnjitteredCamera = globals::game::isVR && settings.DebugUseUnjitteredCameraReconstruction;
 
-			data.PrevInvViewMat = prevInvView;
-			data.NDCToViewMul = { 2.0f / eye.projMat(0, 0), -2.0f / eye.projMat(1, 1), 0.0f, 0.0f };
-			data.NDCToViewAdd = { -1.0f / eye.projMat(0, 0), 1.0f / eye.projMat(1, 1), 0.0f, 0.0f };
+		for (int eyeIndex = 0; eyeIndex < (1 + globals::game::isVR); ++eyeIndex) {
+			const auto eye = Util::GetCameraData(eyeIndex);
+			float proj11 = eye.projMat(0, 0);
+			float proj22 = eye.projMat(1, 1);
+			float4x4 currentInvView = eye.viewMat.Invert();
 
-			prevInvView = eye.viewMat.Invert();
+			if (useUnjitteredCamera) {
+				const auto& projUnjittered = globals::game::frameBufferCached.GetCameraProjUnjittered(eyeIndex);
+				proj11 = projUnjittered._11;
+				proj22 = projUnjittered._22;
+				currentInvView = globals::game::frameBufferCached.GetCameraViewInverse(eyeIndex);
+			}
+
+			data.PrevInvViewMat[eyeIndex] = prevInvView[eyeIndex];
+			data.NDCToViewMul[eyeIndex] = float2{ 2.0f / proj11, -2.0f / proj22 };
+			data.NDCToViewAdd[eyeIndex] = float2{ -1.0f / proj11, 1.0f / proj22 };
+			if (globals::game::isVR)
+				data.NDCToViewMul[eyeIndex].x *= 2;
+
+			prevInvView[eyeIndex] = currentInvView;
 		}
 
 		data.TexDim = res;
@@ -750,6 +901,8 @@ void ScreenSpaceGI::UpdateSB()
 		data.MaxAccumFrames = settings.MaxAccumFrames;
 		data.BlurRadius = settings.BlurRadius;
 		data.DistanceNormalisation = settings.DistanceNormalisation;
+		useModeTextureThisFrame = settings.UseStereoReproject && globals::features::vr.stereoOpt.CanExternallyConsumeClassification();
+		data.UseModeTexture = useModeTextureThisFrame;
 	}
 
 	ssgiCB->Update(data);
@@ -759,25 +912,43 @@ void ScreenSpaceGI::DrawSSGI()
 {
 	auto context = globals::d3d::context;
 
-	auto imageSpaceManager = globals::game::imageSpaceManager;
-	auto& BSImagespaceShaderISSAOBlurH = imageSpaceManager->GetRuntimeData().BSImagespaceShaderISSAOBlurH;
+	if (auto* setting = RE::GetINISetting("bSAOEnable:Display"))
+		setting->data.b = settings.EnableVanillaSSAO;
 
-	// Toggle vanilla SSAO
-	if (BSImagespaceShaderISSAOBlurH)
-		BSImagespaceShaderISSAOBlurH->enableSAO = settings.EnableVanillaSSAO;
+	// Also write the live SAO params object so the toggle applies this frame instead
+	// of only at the next ImageSpaceManager reinit.
+	auto imageSpaceManager = RE::ImageSpaceManager::GetSingleton();
+	GET_INSTANCE_MEMBER_VRPTR(BSImagespaceShaderISSAOBlurH, imageSpaceManager);
+	if (auto* sao = BSImagespaceShaderISSAOBlurH)
+		sao->enableSAO = settings.EnableVanillaSSAO;
 
 	if (!(settings.Enabled && ShadersOK()) || globals::state->IsFlatWorldMapOpen()) {
 		queuedResetHistory = true;
 		FLOAT clr[4] = { 0.f, 0.f, 0.f, 0.f };
-		context->ClearUnorderedAccessViewFloat(texAoOutput->uav.get(), clr);
-		context->ClearUnorderedAccessViewFloat(texIlY[outputIlIdx]->uav.get(), clr);
-		context->ClearUnorderedAccessViewFloat(texIlCoCg[outputIlIdx]->uav.get(), clr);
-		context->ClearUnorderedAccessViewFloat(texGiSpecular[outputAoIdx]->uav.get(), clr);
+		if (texAoOutput)
+			context->ClearUnorderedAccessViewFloat(texAoOutput->uav.get(), clr);
+		if (texIlY[outputIlIdx])
+			context->ClearUnorderedAccessViewFloat(texIlY[outputIlIdx]->uav.get(), clr);
+		if (texIlCoCg[outputIlIdx])
+			context->ClearUnorderedAccessViewFloat(texIlCoCg[outputIlIdx]->uav.get(), clr);
+		if (texGiSpecular[outputAoIdx])
+			context->ClearUnorderedAccessViewFloat(texGiSpecular[outputAoIdx]->uav.get(), clr);
 		return;
 	}
 
-	ZoneScoped;
-	TracyD3D11Zone(globals::state->tracyCtx, "SSGI");
+	const bool runILPath = IsGIActive();
+
+	// Full-profile resources stay allocated with GI off, so the composite keeps
+	// sampling these UAVs even though DrawSSGI no longer writes them -- without
+	// this they freeze on the last lit frame instead of reading as AO-only.
+	if (HasGIResources() && !runILPath) {
+		FLOAT clr[4] = { 0.f, 0.f, 0.f, 0.f };
+		context->ClearUnorderedAccessViewFloat(texIlY[outputIlIdx]->uav.get(), clr);
+		context->ClearUnorderedAccessViewFloat(texIlCoCg[outputIlIdx]->uav.get(), clr);
+		context->ClearUnorderedAccessViewFloat(texGiSpecular[outputAoIdx]->uav.get(), clr);
+	}
+
+	CS_GPU_PASS("ScreenSpaceGI::SSGI");
 
 	static uint lastFrameAoTexIdx = 0;
 	static uint lastFrameGITexIdx = 0;
@@ -806,7 +977,7 @@ void ScreenSpaceGI::DrawSSGI()
 	auto rts = renderer->GetRuntimeData().renderTargets;
 	auto deferred = globals::deferred;
 
-	float2 size = Util::ConvertToDynamic(float2{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight });
+	float2 size = Util::ConvertToDynamic(globals::state->screenSize);
 	auto resolution = std::array{ (uint)size.x, (uint)size.y };
 	auto resChoices = std::array{
 		resolution, std::array{ resolution[0] >> 1, resolution[1] >> 1 }, std::array{ resolution[0] >> 2, resolution[1] >> 2 }
@@ -829,13 +1000,12 @@ void ScreenSpaceGI::DrawSSGI()
 	//////////////////////////////////////////////////////
 
 	context->CSSetConstantBuffers(1, 1, &cb);
-	auto* sharedDataBuf = globals::state->sharedDataCB->CB();
-	context->CSSetConstantBuffers(5, 1, &sharedDataBuf);
+	globals::state->BindSharedDataCS(context, false);
 	context->CSSetSamplers(0, (uint)samplers.size(), samplers.data());
 
 	// prefilter depths
 	{
-		TracyD3D11Zone(globals::state->tracyCtx, "SSGI - Prefilter Depths");
+		CS_GPU_PASS("ScreenSpaceGI::PrefilterDepths");
 
 		srvs.at(0) = Util::GetCurrentSceneDepthSRV();
 		for (int i = 0; i < 5; ++i)
@@ -844,48 +1014,47 @@ void ScreenSpaceGI::DrawSSGI()
 		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
 		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
 		context->CSSetShader(prefilterDepthsCompute.get(), nullptr, 0);
-		globals::profiler->BeginPass("ScreenSpaceGI::PrefilterDepths");
 		context->Dispatch((resolution[0] + 15) >> 4, (resolution[1] + 15) >> 4, 1);
-		globals::profiler->EndPass();
 	}
 
-	// fetch radiance and disocclusion
-	{
-		TracyD3D11Zone(globals::state->tracyCtx, "SSGI - Radiance Disocc");
+	// fetch radiance and disocclusion; without GI or the temporal denoiser the pass has no outputs
+	if (runILPath || settings.EnableTemporalDenoiser) {
+		CS_GPU_PASS("ScreenSpaceGI::RadianceDisocc");
 
 		resetViews();
-		srvs.at(0) = REX::W32::AsReal(rts[deferred->forwardRenderTargets[0]].SRV);
+		srvs.at(0) = runILPath ? Util::AsReal(rts[deferred->forwardRenderTargets[0]].SRV) : nullptr;
 		srvs.at(1) = texWorkingDepth->srv.get();
-		srvs.at(2) = REX::W32::AsReal(rts[NORMALROUGHNESS].SRV);
+		srvs.at(2) = Util::AsReal(rts[NORMALROUGHNESS].SRV);
 		srvs.at(3) = texPrevGeo->srv.get();
-		srvs.at(4) = REX::W32::AsReal(rts[RE::RENDER_TARGET::kMOTION_VECTOR].SRV);
+		srvs.at(4) = Util::AsReal(rts[RE::RENDER_TARGET::kMOTION_VECTOR].SRV);
 		srvs.at(5) = texAccumFrames[lastFrameAccumTexIdx]->srv.get();
 		srvs.at(6) = texAo[inputAoTexIdx]->srv.get();
-		srvs.at(7) = texIlY[inputGITexIdx]->srv.get();
-		srvs.at(8) = texIlCoCg[inputGITexIdx]->srv.get();
-		srvs.at(9) = texGiSpecular[inputAoTexIdx]->srv.get();
+		if (runILPath) {
+			srvs.at(7) = texIlY[inputGITexIdx]->srv.get();
+			srvs.at(8) = texIlCoCg[inputGITexIdx]->srv.get();
+			srvs.at(9) = texGiSpecular[inputAoTexIdx]->srv.get();
+		}
 		srvs.at(10) = Util::GetCurrentSceneDepthSRV();
 
-		uavs.at(0) = texRadianceTemp->uav.get();
+		uavs.at(0) = runILPath ? texRadianceTemp->uav.get() : nullptr;
 		uavs.at(1) = texAccumFrames[!lastFrameAccumTexIdx]->uav.get();
 		uavs.at(2) = texAo[!inputAoTexIdx]->uav.get();
-		uavs.at(3) = texIlY[!inputGITexIdx]->uav.get();
-		uavs.at(4) = texIlCoCg[!inputGITexIdx]->uav.get();
-		uavs.at(5) = texGiSpecular[!inputAoTexIdx]->uav.get();
+		if (runILPath) {
+			uavs.at(3) = texIlY[!inputGITexIdx]->uav.get();
+			uavs.at(4) = texIlCoCg[!inputGITexIdx]->uav.get();
+			uavs.at(5) = texGiSpecular[!inputAoTexIdx]->uav.get();
+		}
 
 		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
 		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
 		context->CSSetShader(radianceDisoccCompute.get(), nullptr, 0);
-		globals::profiler->BeginPass("ScreenSpaceGI::RadianceDisocc");
 		context->Dispatch((internalRes[0] + 7u) >> 3, (internalRes[1] + 7u) >> 3, 1);
-		globals::profiler->EndPass();
 
 		// Prefilter radiance texture instead of using GenerateMips for proper dynamic resolution handling.
 		// radianceDisocc wrote mip 0 directly to texRadianceTemp above, so we can bind it
 		// as SRV input here without an intermediate CopySubresourceRegion.
-		// Only gi.cs's GI path reads it.
-		if (settings.EnableGI) {
-			TracyD3D11Zone(globals::state->tracyCtx, "SSGI - Prefilter Radiance");
+		if (runILPath) {
+			CS_GPU_PASS("ScreenSpaceGI::PrefilterRadiance");
 
 			resetViews();
 			srvs.at(0) = texRadianceTemp->srv.get();
@@ -898,9 +1067,7 @@ void ScreenSpaceGI::DrawSSGI()
 			context->CSSetShaderResources(0, 1, srvs.data());
 			context->CSSetUnorderedAccessViews(0, 5, uavs.data(), nullptr);
 			context->CSSetShader(prefilterRadianceCompute.get(), nullptr, 0);
-			globals::profiler->BeginPass("ScreenSpaceGI::PrefilterRadiance");
 			context->Dispatch((internalRes[0] + 15u) >> 4, (internalRes[1] + 15u) >> 4, 1);
-			globals::profiler->EndPass();
 		}
 
 		inputAoTexIdx = !inputAoTexIdx;
@@ -910,10 +1077,10 @@ void ScreenSpaceGI::DrawSSGI()
 
 	// Prefilter normals
 	{
-		TracyD3D11Zone(globals::state->tracyCtx, "SSGI - Prefilter Normals");
+		CS_GPU_PASS("ScreenSpaceGI::PrefilterNormals");
 
 		resetViews();
-		srvs.at(0) = REX::W32::AsReal(rts[NORMALROUGHNESS].SRV);
+		srvs.at(0) = Util::AsReal(rts[NORMALROUGHNESS].SRV);
 		uavs.at(0) = uavNormal[0].get();
 		uavs.at(1) = uavNormal[1].get();
 		uavs.at(2) = uavNormal[2].get();
@@ -923,40 +1090,82 @@ void ScreenSpaceGI::DrawSSGI()
 		context->CSSetShaderResources(0, 1, srvs.data());
 		context->CSSetUnorderedAccessViews(0, 5, uavs.data(), nullptr);
 		context->CSSetShader(prefilterNormalCompute.get(), nullptr, 0);
-		globals::profiler->BeginPass("ScreenSpaceGI::PrefilterNormals");
 		context->Dispatch((internalRes[0] + 15u) >> 4, (internalRes[1] + 15u) >> 4, 1);
-		globals::profiler->EndPass();
 	}
+
+	// Reproject eye 0's view-independent diffuse GI into eye 1; requires specular GI off
+	// (view-dependent) and both the eye-0-only march and reproject shaders compiled.
+	const bool useReproject = globals::game::isVR && settings.UseStereoReproject &&
+	                          !settings.EnableExperimentalSpecularGI && giEye0OnlyCompute && reprojectCompute;
 
 	// GI
 	{
-		TracyD3D11Zone(globals::state->tracyCtx, "SSGI - GI");
+		CS_GPU_PASS("ScreenSpaceGI::GI");
 
 		resetViews();
 		srvs.at(0) = texWorkingDepth->srv.get();
-		srvs.at(1) = REX::W32::AsReal(rts[NORMALROUGHNESS].SRV);
-		srvs.at(2) = texRadiance->srv.get();
+		srvs.at(1) = Util::AsReal(rts[NORMALROUGHNESS].SRV);
+		srvs.at(2) = runILPath ? texRadiance->srv.get() : nullptr;
 		srvs.at(3) = texNoise->srv.get();
 		srvs.at(4) = texAccumFrames[lastFrameAccumTexIdx]->srv.get();
-		srvs.at(5) = texIlY[inputGITexIdx]->srv.get();
-		srvs.at(6) = texIlCoCg[inputGITexIdx]->srv.get();
-		srvs.at(7) = texGiSpecular[inputAoTexIdx]->srv.get();
+		if (runILPath) {
+			srvs.at(5) = texIlY[inputGITexIdx]->srv.get();
+			srvs.at(6) = texIlCoCg[inputGITexIdx]->srv.get();
+			srvs.at(7) = texGiSpecular[inputAoTexIdx]->srv.get();
+		}
 		srvs.at(8) = texNormal->srv.get();
 		srvs.at(9) = texAo[inputAoTexIdx]->srv.get();
+		if (useModeTextureThisFrame)
+			srvs.at(10) = globals::features::vr.stereoOpt.GetModeTextureSRV();
 
 		uavs.at(0) = texAo[!inputAoTexIdx]->uav.get();
-		uavs.at(1) = texIlY[!inputGITexIdx]->uav.get();
-		uavs.at(2) = texIlCoCg[!inputGITexIdx]->uav.get();
-		uavs.at(3) = texGiSpecular[!inputAoTexIdx]->uav.get();
+		if (runILPath) {
+			uavs.at(1) = texIlY[!inputGITexIdx]->uav.get();
+			uavs.at(2) = texIlCoCg[!inputGITexIdx]->uav.get();
+			uavs.at(3) = texGiSpecular[!inputAoTexIdx]->uav.get();
+		}
 		uavs.at(4) = texPrevGeo->uav.get();
 		uavs.at(5) = texAoOutput->uav.get();
 
 		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
 		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
-		context->CSSetShader(giCompute.get(), nullptr, 0);
-		globals::profiler->BeginPass("ScreenSpaceGI::GI");
+		context->CSSetShader(useReproject ? giEye0OnlyCompute.get() : giCompute.get(), nullptr, 0);
 		context->Dispatch((internalRes[0] + 7u) >> 3, (internalRes[1] + 7u) >> 3, 1);
-		globals::profiler->EndPass();
+
+		inputAoTexIdx = !inputAoTexIdx;
+		inputGITexIdx = !inputGITexIdx;
+		lastFrameGITexIdx = inputGITexIdx;
+		lastFrameAoTexIdx = inputAoTexIdx;
+	}
+
+	// View-independent reproject: fill eye 1's diffuse GI from eye 0 before the blur, whose
+	// seam taps read across eyes. Replaces the tail bilateral stereo sync below.
+	if (useReproject) {
+		CS_GPU_PASS("ScreenSpaceGI::Reproject");
+
+		resetViews();
+		srvs.at(0) = texWorkingDepth->srv.get();
+		srvs.at(1) = texAo[inputAoTexIdx]->srv.get();
+		if (runILPath) {
+			srvs.at(2) = texIlY[inputGITexIdx]->srv.get();
+			srvs.at(3) = texIlCoCg[inputGITexIdx]->srv.get();
+		}
+		if (useModeTextureThisFrame)
+			srvs.at(4) = globals::features::vr.stereoOpt.GetModeTextureSRV();
+
+		uavs.at(0) = texAo[!inputAoTexIdx]->uav.get();
+		if (runILPath) {
+			uavs.at(1) = texIlY[!inputGITexIdx]->uav.get();
+			uavs.at(2) = texIlCoCg[!inputGITexIdx]->uav.get();
+		}
+		if (settings.ResolutionMode == 0)
+			uavs.at(3) = texAoOutput->uav.get();
+
+		const bool useReprojectDebug = globals::features::vr.settings.ReprojectDebugMode == 1 && globals::state->IsDeveloperMode() && reprojectDebugCompute;
+		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
+		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
+		context->CSSetShader(useReprojectDebug ? reprojectDebugCompute.get() : reprojectCompute.get(), nullptr, 0);
+		context->Dispatch((internalRes[0] + 7u) >> 3, (internalRes[1] + 7u) >> 3, 1);
 
 		inputAoTexIdx = !inputAoTexIdx;
 		inputGITexIdx = !inputGITexIdx;
@@ -965,12 +1174,12 @@ void ScreenSpaceGI::DrawSSGI()
 	}
 
 	// blur
-	if (settings.EnableBlur) {
-		TracyD3D11Zone(globals::state->tracyCtx, "SSGI - Diffuse Blur");
+	if (settings.EnableBlur && runILPath) {
+		CS_GPU_PASS("ScreenSpaceGI::Blur");
 
 		resetViews();
 		srvs.at(0) = texWorkingDepth->srv.get();
-		srvs.at(1) = REX::W32::AsReal(rts[NORMALROUGHNESS].SRV);
+		srvs.at(1) = Util::AsReal(rts[NORMALROUGHNESS].SRV);
 		srvs.at(2) = texAccumFrames[lastFrameAccumTexIdx]->srv.get();
 		srvs.at(3) = texIlY[inputGITexIdx]->srv.get();
 		srvs.at(4) = texIlCoCg[inputGITexIdx]->srv.get();
@@ -982,35 +1191,68 @@ void ScreenSpaceGI::DrawSSGI()
 		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
 		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
 		context->CSSetShader(blurCompute.get(), nullptr, 0);
-		globals::profiler->BeginPass("ScreenSpaceGI::Blur");
 		context->Dispatch((internalRes[0] + 7u) >> 3, (internalRes[1] + 7u) >> 3, 1);
-		globals::profiler->EndPass();
 
 		inputGITexIdx = !inputGITexIdx;
 		lastFrameGITexIdx = inputGITexIdx;
 		lastFrameAccumTexIdx = !lastFrameAccumTexIdx;
 	}
 
-	// upsample
-	if (settings.ResolutionMode != 0) {
+	// VR stereo sync: bilateral blend of SSGI buffers between eyes (skipped when the
+	// view-independent reproject above already unified them).
+	// Shi, Billeter, Eisemann 2022, "Stereo-consistent screen-space ambient occlusion"
+	if (globals::game::isVR && stereoSyncCompute && !useReproject) {
+		CS_GPU_PASS("ScreenSpaceGI::StereoSync");
+
 		resetViews();
 		srvs.at(0) = texWorkingDepth->srv.get();
 		srvs.at(1) = texAo[inputAoTexIdx]->srv.get();
-		srvs.at(2) = texIlY[inputGITexIdx]->srv.get();
-		srvs.at(3) = texIlCoCg[inputGITexIdx]->srv.get();
-		srvs.at(4) = texGiSpecular[inputAoTexIdx]->srv.get();
+		if (runILPath) {
+			srvs.at(2) = texIlY[inputGITexIdx]->srv.get();
+			srvs.at(3) = texIlCoCg[inputGITexIdx]->srv.get();
+		}
+
+		uavs.at(0) = texAo[!inputAoTexIdx]->uav.get();
+		if (runILPath) {
+			uavs.at(1) = texIlY[!inputGITexIdx]->uav.get();
+			uavs.at(2) = texIlCoCg[!inputGITexIdx]->uav.get();
+		}
+		if (settings.ResolutionMode == 0)
+			uavs.at(3) = texAoOutput->uav.get();
+
+		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
+		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
+		context->CSSetShader(stereoSyncCompute.get(), nullptr, 0);
+		context->Dispatch((internalRes[0] + 7u) >> 3, (internalRes[1] + 7u) >> 3, 1);
+
+		inputAoTexIdx = !inputAoTexIdx;
+		inputGITexIdx = !inputGITexIdx;
+	}
+
+	// upsample
+	if (settings.ResolutionMode != 0) {
+		CS_GPU_PASS("ScreenSpaceGI::Upsample");
+
+		resetViews();
+		srvs.at(0) = texWorkingDepth->srv.get();
+		srvs.at(1) = texAo[inputAoTexIdx]->srv.get();
+		if (runILPath) {
+			srvs.at(2) = texIlY[inputGITexIdx]->srv.get();
+			srvs.at(3) = texIlCoCg[inputGITexIdx]->srv.get();
+			srvs.at(4) = texGiSpecular[inputAoTexIdx]->srv.get();
+		}
 
 		uavs.at(0) = texAoOutput->uav.get();
-		uavs.at(1) = texIlY[!inputGITexIdx]->uav.get();
-		uavs.at(2) = texIlCoCg[!inputGITexIdx]->uav.get();
-		uavs.at(3) = texGiSpecular[!inputAoTexIdx]->uav.get();
+		if (runILPath) {
+			uavs.at(1) = texIlY[!inputGITexIdx]->uav.get();
+			uavs.at(2) = texIlCoCg[!inputGITexIdx]->uav.get();
+			uavs.at(3) = texGiSpecular[!inputAoTexIdx]->uav.get();
+		}
 
 		context->CSSetShaderResources(0, (uint)srvs.size(), srvs.data());
 		context->CSSetUnorderedAccessViews(0, (uint)uavs.size(), uavs.data(), nullptr);
 		context->CSSetShader(upsampleCompute.get(), nullptr, 0);
-		globals::profiler->BeginPass("ScreenSpaceGI::Upsample");
 		context->Dispatch((resolution[0] + 7u) >> 3, (resolution[1] + 7u) >> 3, 1);
-		globals::profiler->EndPass();
 
 		inputAoTexIdx = !inputAoTexIdx;
 		inputGITexIdx = !inputGITexIdx;

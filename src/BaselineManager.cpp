@@ -2,10 +2,17 @@
 
 #include "Feature.h"
 #include "FeatureIssues.h"
+#include "I18n/I18n.h"
+#include "Presets/BaseSettingsCustomization.h"
+#include "Presets/BaselineCompatibility.h"
+#include "Presets/PresetState.h"
 #include "Presets/UnifiedPresetCatalog.h"
+#include "SettingsOverrideManager.h"
+#include "State.h"
 #include "Util.h"
 #include "Utils/FileSystem.h"
 #include "Utils/SettingsCatalog.h"
+#include "Utils/SettingsPatch.h"
 
 #include <algorithm>
 #include <format>
@@ -24,59 +31,35 @@ namespace
 	{
 		return Util::FileHelpers::ReadJsonObject(path, "Baseline file", MAX_BASELINE_FILE_SIZE);
 	}
-
-	/** @brief Reports, once per session, files left where older builds read overrides: nothing reads them now. */
-	void ReportLegacyOverrides()
-	{
-		static bool reported = false;
-		if (std::exchange(reported, true))
-			return;
-		size_t count = 0;
-		try {
-			std::error_code ec;
-			for (const auto& entry : std::filesystem::directory_iterator(Util::PathHelpers::GetCommunityShaderPath() / "Overrides", ec))
-				count += entry.path().extension() == ".json" ? 1 : 0;
-		} catch (const std::filesystem::filesystem_error& e) {
-			logger::warn("Could not scan the legacy Overrides folder: {}", e.what());
-		}
-		if (count == 0)
-			return;
-
-		const auto message = std::format(
-			"{} old-format override file(s) in CommunityShaders/Overrides are not compatible anymore and are no longer read. "
-			"Update them to the new Baseline format: move feature files into the Baseline folder of a preset pack "
-			"(Presets/<Name>/Baseline/) and enable that pack on the Presets page. "
-			"Global files (*_Global.json) cannot be moved, as Baseline packs only hold feature settings; "
-			"set those values again in the menu.",
-			count);
-		logger::warn("{}", message);
-		FeatureIssues::FeatureFileInfo fileInfo;
-		fileInfo.featureName = "Overrides";
-		FeatureIssues::AddFeatureIssue("Overrides", "unknown", message, FeatureIssues::FeatureIssueInfo::IssueType::BASELINE_FAILED, fileInfo);
-	}
-
-	/** @brief Erases one setting leaf, then any groups it leaves empty. */
-	void EraseSettingPath(json& document, json::json_pointer pointer)
-	{
-		while (!pointer.empty() && document.contains(pointer)) {
-			auto& parent = document.at(pointer.parent_pointer());
-			parent.erase(pointer.back());
-			if (!parent.empty())
-				return;
-			pointer = pointer.parent_pointer();
-		}
-	}
 }
 
 size_t BaselineManager::DiscoverFiles()
 {
-	ReportLegacyOverrides();
 	files.clear();
 	featureFileMap.clear();
 	++revision;
 
 	// Each enabled pack in layering order: later files win merge conflicts.
 	for (const auto& packId : UnifiedPresetCatalog::GetSingleton().GetBaselinePackIds()) {
+		const auto* pack = UnifiedPresetCatalog::GetSingleton().FindPack(packId);
+		if (pack && pack->source == UnifiedPresetCatalog::SourceKind::LegacyBaseline) {
+			for (const auto& legacy : SettingsOverrideManager::GetSingleton()->GetBaselinePacks()) {
+				if (legacy.id != packId)
+					continue;
+				for (const auto& [name, document] : legacy.documents) {
+					if (!IsValidDocument(document, pack->rootPath))
+						continue;
+					BaselineFile file;
+					file.packId = packId;
+					file.featureName = name;
+					file.values = document;
+					file.filePath = Util::PathHelpers::ToUtf8(legacy.documentSources.at(name));
+					featureFileMap[name].push_back(files.size());
+					files.push_back(std::move(file));
+				}
+			}
+			continue;
+		}
 		for (const auto& packPath : Util::PathHelpers::GetUnifiedPackPaths(packId))
 			DiscoverDirectory(packPath / UnifiedPresetCatalog::kBaselineSubdir, packId);
 	}
@@ -84,20 +67,6 @@ size_t BaselineManager::DiscoverFiles()
 	discovered = true;
 	logger::info("Discovered {} Baseline files", files.size());
 	return files.size();
-}
-
-std::string BaselineManager::ParseBaselineFeatureName(const std::filesystem::path& filePath)
-{
-	const auto filename = Util::PathHelpers::ToUtf8(filePath.filename());
-	if (filePath.extension() != ".json" || filename.empty() || filename[0] == '.' || filename[0] == '~') {
-		return {};
-	}
-
-	auto name = Util::PathHelpers::ToUtf8(filePath.stem());
-	if (const auto underscore = name.find_last_of('_'); underscore != std::string::npos) {
-		name.erase(0, underscore + 1);
-	}
-	return name;
 }
 
 size_t BaselineManager::DiscoverDirectory(const std::filesystem::path& directory, const std::string& packId)
@@ -125,6 +94,7 @@ size_t BaselineManager::DiscoverDirectory(const std::filesystem::path& directory
 			entries.push_back(entry);
 		}
 		std::ranges::sort(entries, {}, [](const auto& entry) { return entry.path().filename(); });
+		const auto roots = Util::PathHelpers::GetUnifiedPackPaths(packId);
 
 		for (const auto& entry : entries) {
 			filesProcessed++;
@@ -133,6 +103,9 @@ size_t BaselineManager::DiscoverDirectory(const std::filesystem::path& directory
 			if (!entry.is_regular_file() || entry.path().extension() != ".json") {
 				continue;
 			}
+			const auto relative = std::filesystem::path(UnifiedPresetCatalog::kBaselineSubdir) / entry.path().filename();
+			if (PresetState::FindFirstExistingPayload(roots, relative).lexically_normal() != entry.path().lexically_normal())
+				continue;
 
 			// Check filename length to prevent overly long names
 			std::string filename = Util::PathHelpers::ToUtf8(entry.path().filename());
@@ -161,6 +134,8 @@ size_t BaselineManager::DiscoverDirectory(const std::filesystem::path& directory
 				if (baselineFile && !baselineFile->enabled) {
 					logger::info("Skipping Baseline file {}: its _metadata disables it", Util::PathHelpers::ToUtf8(entry.path()));
 				} else if (baselineFile) {
+					if (baselineFile->values.empty())
+						continue;
 					size_t index = files.size();
 					files.push_back(std::move(*baselineFile));
 
@@ -214,7 +189,88 @@ size_t BaselineManager::ApplyBaselines(const std::string& featureName, json& fea
 		}
 	}
 
+	if (appliedCount)
+		if (const auto* feature = Feature::FindRegisteredFeatureByShortName(featureName))
+			Util::Settings::FillEmptySettingMapEntries(featureJson, canonicalShape, feature->GetSettingMapEntrySchemas());
 	return appliedCount;
+}
+
+json BaselineManager::BuildCustomizationSources()
+{
+	json sources = json::object();
+	const auto& catalog = UnifiedPresetCatalog::GetSingleton();
+	const auto add = [&](const std::string& id, const std::string& shortName, const json& values) {
+		auto* feature = Feature::FindRegisteredFeatureByShortName(shortName);
+		const auto* defaults = feature ? globals::state->GetFeatureDefaults(feature->GetName()) : nullptr;
+		if (!defaults)
+			return;
+		auto recognized = values;
+		std::vector<std::string> unknown;
+		const auto mapEntries = feature->GetSettingMapEntrySchemas();
+		const auto schema = Util::Settings::BuildSettingsSchema(*defaults, values, mapEntries);
+		Util::Settings::PruneUnknownSettingKeys(recognized, schema, "", unknown);
+		Util::Settings::FillEmptySettingMapEntries(recognized, *defaults, mapEntries);
+		if (!recognized.empty())
+			BaseSettingsCustomization::AddSource(sources, id, json{ { feature->GetName(), recognized } });
+	};
+	for (const auto& pack : catalog.GetPacks()) {
+		if (!pack.valid)
+			continue;
+		if (pack.source == UnifiedPresetCatalog::SourceKind::LegacyBaseline) {
+			for (const auto& legacy : SettingsOverrideManager::GetSingleton()->GetBaselinePacks())
+				if (legacy.id == pack.id)
+					for (const auto& [name, values] : legacy.documents)
+						add(pack.id, name, values);
+		} else {
+			const auto roots = catalog.GetPackRoots(pack.id);
+			for (const auto& root : roots) {
+				const auto directory = root / "Baseline";
+				std::error_code error;
+				if (!std::filesystem::exists(directory, error)) {
+					if (error)
+						throw std::runtime_error("Could not inspect installed Base Settings suppliers");
+					continue;
+				}
+				std::vector<std::filesystem::path> paths;
+				for (const auto& entry : std::filesystem::directory_iterator(directory))
+					if (entry.is_regular_file() && Feature::IsFeatureKnown(ParseBaselineFeatureName(entry.path())))
+						paths.push_back(entry.path());
+				std::ranges::sort(paths);
+				for (const auto& path : paths) {
+					const auto relative = std::filesystem::path("Baseline") / path.filename();
+					if (PresetState::FindFirstExistingPayload(roots, relative).lexically_normal() != path.lexically_normal())
+						continue;
+					auto file = LoadFile(path, pack.id);
+					if (!file)
+						throw std::runtime_error("Could not read installed Base Settings suppliers");
+					if (file->enabled)
+						add(pack.id, file->featureName, file->values);
+				}
+			}
+		}
+		for (const auto& [name, disabled] : pack.disableAtBoot)
+			BaseSettingsCustomization::AddSource(sources, pack.id, json{ { "Disable at Boot", { { name, disabled } } } });
+	}
+	return sources;
+}
+
+json BaselineManager::BuildFeatureBaseline(const std::string& featureName, const json& known, std::string_view packId)
+{
+	json result = json::object();
+	const auto found = featureFileMap.find(featureName);
+	if (found == featureFileMap.end())
+		return result;
+	for (const auto index : found->second) {
+		auto& file = files[index];
+		if (!packId.empty() && file.packId != packId)
+			continue;
+		PruneUnknownKeys(file, known);
+		Util::Settings::MergeSettings(result, file.values);
+	}
+	if (auto* feature = Feature::FindRegisteredFeatureByShortName(featureName))
+		if (const auto* defaults = globals::state->GetFeatureDefaults(feature->GetName()))
+			Util::Settings::FillEmptySettingMapEntries(result, *defaults, feature->GetSettingMapEntrySchemas());
+	return result;
 }
 
 std::vector<const BaselineManager::BaselineFile*> BaselineManager::GetFeatureFiles(const std::string& featureName) const
@@ -239,6 +295,16 @@ bool BaselineManager::HasFeatureFiles(const std::string& featureName) const
 
 	auto it = featureFileMap.find(featureName);
 	return it != featureFileMap.end() && !it->second.empty();
+}
+
+bool BaselineManager::HasSettings(const std::string& featureName, std::span<const std::string> keys) const
+{
+	if (!discovered)
+		return false;
+	return std::ranges::any_of(files, [&](const auto& file) {
+		return (featureName.empty() || file.featureName == featureName) && file.enabled &&
+		       !file.values.empty() && IsApplicable(file) && (keys.empty() || std::ranges::any_of(keys, [&](const auto& key) { return file.values.contains(key); }));
+	});
 }
 
 void BaselineManager::Refresh()
@@ -266,8 +332,10 @@ std::unique_ptr<BaselineManager::BaselineFile> BaselineManager::LoadFile(const s
 		baselineFile->enabled = metadata->value("enabled", true);
 	}
 
-	baselineFile->values = SanitizeJsonData(*fileJson);
+	const auto* feature = Feature::FindRegisteredFeatureByShortName(baselineFile->featureName);
+	baselineFile->values = SanitizeJsonData(*fileJson, feature ? feature->GetSettingMapEntrySchemas() : json{});
 	Util::Settings::EraseMetadataKeys(baselineFile->values);
+	BaselineCompatibility::EraseIgnoredSettings(baselineFile->featureName, baselineFile->values);
 	return baselineFile;
 }
 
@@ -459,7 +527,7 @@ bool BaselineManager::ValidateJsonDataTypes(const json& jsonData, const std::str
 	}
 }
 
-json BaselineManager::SanitizeJsonData(const json& jsonData)
+json BaselineManager::SanitizeJsonData(const json& jsonData, const json& mapEntries)
 {
 	try {
 		json sanitized = jsonData;
@@ -467,7 +535,7 @@ json BaselineManager::SanitizeJsonData(const json& jsonData)
 		// Remove any potentially dangerous keys that start with system prefixes
 		std::vector<std::string> dangerousPrefixes = { "__", "System", "Windows", "HKEY_", "C:\\" };
 
-		std::function<void(json&)> sanitizeRecursive = [&](json& data) {
+		std::function<void(json&, bool)> sanitizeRecursive = [&](json& data, bool namedEntries) {
 			if (data.is_object()) {
 				auto it = data.begin();
 				while (it != data.end()) {
@@ -483,18 +551,18 @@ json BaselineManager::SanitizeJsonData(const json& jsonData)
 						}
 					}
 
-					if (isDangerous) {
+					if (isDangerous && !namedEntries) {
 						logger::info("Removing potentially dangerous key from file: {}", key);
 						it = data.erase(it);
 					} else {
 						// Recursively sanitize the value
-						sanitizeRecursive(it.value());
+						sanitizeRecursive(it.value(), &data == &sanitized && mapEntries.contains(key));
 						++it;
 					}
 				}
 			} else if (data.is_array()) {
 				for (auto& element : data) {
-					sanitizeRecursive(element);
+					sanitizeRecursive(element, false);
 				}
 			} else if (data.is_string()) {
 				// Lengths and numeric ranges were checked by ValidateJsonDataTypes; only control characters remain to strip.
@@ -503,7 +571,7 @@ json BaselineManager::SanitizeJsonData(const json& jsonData)
 			}
 		};
 
-		sanitizeRecursive(sanitized);
+		sanitizeRecursive(sanitized, false);
 		return sanitized;
 
 	} catch (const std::exception& e) {
@@ -518,7 +586,9 @@ void BaselineManager::PruneUnknownKeys(BaselineFile& file, const json& featureJs
 	if (!featureJson.is_object() || featureJson.empty())
 		return;
 	std::vector<std::string> pruned;
-	Util::Settings::PruneUnknownSettingKeys(file.values, featureJson, "", pruned);
+	const auto* feature = Feature::FindRegisteredFeatureByShortName(file.featureName);
+	const auto schema = Util::Settings::BuildSettingsSchema(featureJson, file.values, feature ? feature->GetSettingMapEntrySchemas() : json{});
+	Util::Settings::PruneUnknownSettingKeys(file.values, schema, "", pruned);
 	if (pruned.empty())
 		return;
 	std::string keys;
@@ -537,7 +607,8 @@ void BaselineManager::ReportFailure(const std::string& packId, const std::string
 
 	std::error_code ec;
 	if (!filePath.empty() && std::filesystem::exists(filePath, ec)) {
-		fileInfo.hasINI = true;  // Using hasINI to indicate file exists (even though it's JSON)
+		const auto* pack = UnifiedPresetCatalog::GetSingleton().FindPack(packId);
+		fileInfo.hasINI = !pack || pack->source != UnifiedPresetCatalog::SourceKind::LegacyBaseline;
 		fileInfo.iniPath = Util::PathHelpers::ToUtf8(filePath);
 
 		fileInfo.latestTimestamp = std::filesystem::last_write_time(filePath, ec);
@@ -545,7 +616,12 @@ void BaselineManager::ReportFailure(const std::string& packId, const std::string
 		fileInfo.timestampDisplay = ec ? "Unknown" : FeatureIssues::FormatFileTimestamp(fileInfo.latestTimestamp);
 	}
 
-	const auto fullErrorMessage = std::format("Baseline file for feature '{}' from preset pack '{}' {}: {}", featureName, packId, outcome, errorMessage);
+	const auto* messageFormat = outcome == kLoadedWithIgnoredKeys ?
+	                                T("menu.issues.baseline_file_partial",
+										"Base Settings file for feature '{}' from preset pack '{}' loaded with some settings ignored: {}") :
+	                                T("menu.issues.baseline_file_failed",
+										"Base Settings file for feature '{}' from preset pack '{}' failed to load: {}");
+	const auto fullErrorMessage = std::vformat(messageFormat, std::make_format_args(featureName, packId, errorMessage));
 
 	FeatureIssues::AddFeatureIssue(
 		packId + "_" + featureName,  // Combined name as shortName
@@ -594,6 +670,9 @@ bool BaselineManager::ExportSettings(const std::string& packName, const std::str
 	if (destination.empty() || (settingPaths.empty() && removePaths.empty()) || !feature || !feature->UsesMainSettings()) {
 		return false;
 	}
+	const auto packId = Util::FileHelpers::SanitizeFileName(packName);
+	if (!UnifiedPresetCatalog::GetSingleton().PreparePackExport(packId))
+		return false;
 
 	const auto available = Util::Settings::GetExportSettings(featureName, featureSettings);
 	for (const auto& paths : { settingPaths, removePaths }) {
@@ -618,7 +697,7 @@ bool BaselineManager::ExportSettings(const std::string& packName, const std::str
 		return false;
 	}
 	for (const auto& path : removePaths) {
-		EraseSettingPath(*document, json::json_pointer(path));
+		Util::Settings::EraseSettingPath(*document, json::json_pointer(path));
 	}
 	document->update(selected, true);
 

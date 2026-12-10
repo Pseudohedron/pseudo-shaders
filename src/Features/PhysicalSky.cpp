@@ -7,20 +7,20 @@
 #include <imgui_stdlib.h>
 #include <set>
 
+#include "CSEditor/Browser/BrowserWidgets.h"
 #include "CSEditor/EditorWindow.h"
 #include "CSEditor/SceneManager/SceneSettingsContextRules.h"
 #include "CSEditor/SceneManager/SceneWidgetInterceptor.h"
 #include "CloudShadows.h"
 #include "Deferred.h"
-#include "Effects11.h"
 #include "Features/ViewAtmosphere.h"
+#include "GpuPass.h"
 #include "I18n/I18n.h"
 #include "LinearLighting.h"
 #include "PhysicalSky/MoonTexture.h"
-#include "PostProcessing/ColorSpace.h"
-#include "PostProcessingMode.h"
 #include "SkySync.h"
 #include "TerrainShadows.h"
+#include "Utils/ColorSpace.h"
 
 #include "I18n/I18n.h"
 #include "State.h"
@@ -28,6 +28,7 @@
 #define I18N_KEY_PREFIX "feature.physical_sky."
 #include "Util.h"
 #include "Utils/DebugSection.h"
+#include "Utils/MathUtils.h"
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	PhysicalSky::WorldspaceInfo,
@@ -223,7 +224,7 @@ namespace
 	RE::TESWorldSpace* GetCurrentWorldspace()
 	{
 		auto* tes = globals::game::tes ? globals::game::tes : RE::TES::GetSingleton();
-		auto* player = RE::PlayerCharacter::GetSingleton();
+		auto* player = globals::game::player;
 		auto* cell = player ? player->GetParentCell() : nullptr;
 
 		auto* worldspace = tes ? tes->GetRuntimeData2().worldSpace : nullptr;
@@ -235,7 +236,7 @@ namespace
 
 	bool IsCurrentCellInterior()
 	{
-		auto* player = RE::PlayerCharacter::GetSingleton();
+		auto* player = globals::game::player;
 		auto* cell = player ? player->GetParentCell() : nullptr;
 		return cell && cell->IsInteriorCell();
 	}
@@ -567,6 +568,17 @@ void PhysicalSky::DataLoaded()
 	}
 }
 
+const char* PhysicalSky::GetSettingsLockReason(std::string_view featureShortName) const
+{
+	if (!IsRendering())
+		return nullptr;
+	if (featureShortName == "CloudRelight")
+		return T("feature.cloud_relight.managed_by_physical_sky", "Cloud Relight is disabled while Physical Sky is enabled.");
+	if (featureShortName == "ProceduralSun")
+		return T("feature.procedural_sun.disabled_by_physical_sky", "Procedural Sun is disabled while Physical Sky is enabled. Turn Physical Sky off to use it; your saved settings are unchanged.");
+	return nullptr;
+}
+
 void PhysicalSky::RestoreDefaultSettings()
 {
 	settings = {};
@@ -600,6 +612,11 @@ void PhysicalSky::SaveSettings(json& o_json)
 	o_json = settings;
 }
 
+json PhysicalSky::GetSettingMapEntrySchemas() const
+{
+	return { { "worldspaceWhitelist", WorldspaceInfo{} } };
+}
+
 Aerosol::Optics PhysicalSky::Settings::GetAerosolOptics() const
 {
 	if (aerosolType > Aerosol::Type::Custom && aerosolType < Aerosol::Type::Count)
@@ -618,42 +635,40 @@ void PhysicalSky::Settings::ApplyAerosolOptics()
 
 bool PhysicalSky::IsActive() const
 {
-	// Needs Linear Lighting, which only Post Processing mode runs.
-	return loaded && settings.enabled && PostProcessingMode::Get() == PostProcessingMode::Mode::PostProcessing;
+	return loaded && settings.enabled && globals::features::linearLighting.IsLinearLightingActive() &&
+	       (settings.forceEnableAllInteriorCells || !IsCurrentCellInterior());
 }
 
 void PhysicalSky::DrawSettings()
 {
-	const Util::LockedSection modeLock(PostProcessingMode::Get() != PostProcessingMode::Mode::PostProcessing,
-		globals::features::effects11.OwnsFeature(E11Handoff::Feature::PhysicalSky) ?
-			T("common.settings_managed_by_enb", "This setting is managed by Effects 11.") :
-			T(TKEY("requires_post_processing"), "Physical Sky requires Post Processing mode, which runs Linear Lighting. Select Post Processing on the Post Processing page."));
+	const Util::LockedSection modeLock(!globals::features::linearLighting.IsSelectedByMode(),
+		T(TKEY("requires_post_processing"), "Physical Sky requires both Linear Lighting and Post Processing to be enabled."));
 
 	if (SceneWidgetInterceptor::IsArmed())
 		ImGui::TextWrapped("%s", T(TKEY("scene_settings_hint"), "Scene settings control sunlight, atmosphere and the cloud weather: coverage, altitude, shape, motion, lighting and cirrus. Map source, noise and rendering quality stay global and are hidden while editing a scene. Interior settings require Physical Sky to be enabled for interiors."));
 
-	if (ImGui::BeginTabBar("##PHYSSKY")) {
-		if (ImGui::BeginTabItem(T(TKEY("general"), "General"))) {
+	if (Util::BeginPillTabBar("##PHYSSKY")) {
+		if (Util::BeginPillTabItem(T(TKEY("general"), "General"))) {
 			SettingsGeneral();
-			ImGui::EndTabItem();
+			Util::EndPillTabItem();
 		}
-		if (ImGui::BeginTabItem(T(TKEY("celestials"), "Celestials"))) {
+		if (Util::BeginPillTabItem(T(TKEY("celestials"), "Celestials"))) {
 			SettingsCelestials();
-			ImGui::EndTabItem();
+			Util::EndPillTabItem();
 		}
-		if (ImGui::BeginTabItem(T(TKEY("atmosphere"), "Atmosphere"))) {
+		if (Util::BeginPillTabItem(T(TKEY("atmosphere"), "Atmosphere"))) {
 			SettingsAtmosphere();
-			ImGui::EndTabItem();
+			Util::EndPillTabItem();
 		}
-		if (ImGui::BeginTabItem(T(TKEY("clouds"), "Clouds"))) {
+		if (Util::BeginPillTabItem(T(TKEY("clouds"), "Clouds"))) {
 			SettingsClouds();
-			ImGui::EndTabItem();
+			Util::EndPillTabItem();
 		}
-		if (ImGui::BeginTabItem(T(TKEY("weather_effects"), "Weather Effects"))) {
+		if (Util::BeginPillTabItem(T(TKEY("weather_effects"), "Weather Effects"))) {
 			SettingsWeatherEffects();
-			ImGui::EndTabItem();
+			Util::EndPillTabItem();
 		}
-		ImGui::EndTabBar();
+		Util::EndPillTabBar();
 	}
 }
 
@@ -715,11 +730,21 @@ void PhysicalSky::SettingsGeneral()
 		static std::string newWorldspaceEditorID;
 		static float newWorldspaceZBottom = -14500.f;
 
-		ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.55f);
-		ImGui::InputTextWithHint(T(TKEY("editor_id"), "Editor ID"), "Tamriel", &newWorldspaceEditorID);
-		ImGui::SameLine();
-		ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.5f);
-		ImGui::InputFloat(T(TKEY("z_bottom"), "Z Bottom"), &newWorldspaceZBottom, 10.f, 100.f, "%.1f");
+		const auto& style = ImGui::GetStyle();
+		const char* editorLabel = T(TKEY("editor_id"), "Editor ID");
+		const char* bottomLabel = T(TKEY("z_bottom"), "Z Bottom");
+		const char* removeLabel = T(TKEY("remove"), "Remove");
+		const float numberWidth = ImGui::CalcTextSize("-14500.0").x + 2.0f * (style.FramePadding.x + ImGui::GetFrameHeight() + style.ItemInnerSpacing.x);
+		const float bottomFieldWidth = numberWidth + style.ItemInnerSpacing.x + ImGui::CalcTextSize(bottomLabel).x;
+		const float editorLabelWidth = ImGui::CalcTextSize(editorLabel).x + style.ItemInnerSpacing.x;
+		const float available = ImGui::GetContentRegionAvail().x;
+		const bool sameLine = available >= editorLabelWidth + numberWidth + style.ItemSpacing.x + bottomFieldWidth;
+		ImGui::SetNextItemWidth(std::max(ImGui::GetFrameHeight(), available - editorLabelWidth - (sameLine ? style.ItemSpacing.x + bottomFieldWidth : 0.0f)));
+		ImGui::InputTextWithHint(editorLabel, "Tamriel", &newWorldspaceEditorID);
+		if (sameLine)
+			ImGui::SameLine();
+		ImGui::SetNextItemWidth(numberWidth);
+		ImGui::InputFloat(bottomLabel, &newWorldspaceZBottom, 10.f, 100.f, "%.1f");
 		Util::HoverTip(T(TKEY("z_bottom_tooltip"), "Height of the worldspace's ground level in game units. Atmosphere and cloud altitudes are measured from it."));
 
 		const auto addOrUpdateWorldspace = [&](std::string editorID, float zBottom) {
@@ -747,10 +772,17 @@ void PhysicalSky::SettingsGeneral()
 				ImGui::Text("%s", currentWorldspaceName.c_str());
 		}
 
-		if (ImGui::BeginTable("WorldspaceWhitelist", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp, { -1, 0 })) {
-			ImGui::TableSetupColumn(T(TKEY("editor_id"), "Editor ID"));
-			ImGui::TableSetupColumn(T(TKEY("z_bottom"), "Z Bottom"), ImGuiTableColumnFlags_WidthFixed, 160.f);
-			ImGui::TableSetupColumn(T(TKEY("action"), "Action"), ImGuiTableColumnFlags_WidthFixed, 90.f);
+		const char* actionLabel = T(TKEY("action"), "Action");
+		const float actionWidth = std::max(ImGui::CalcTextSize(removeLabel).x + 2.0f * style.FramePadding.x, ImGui::CalcTextSize(actionLabel).x);
+		const float bottomWidth = std::max(numberWidth, ImGui::CalcTextSize(bottomLabel).x);
+		const float tableWidth = bottomWidth + actionWidth + ImGui::CalcTextSize(editorLabel).x + 6.0f * style.CellPadding.x;
+		const bool scroll = available < tableWidth;
+		const float tableHeight = scroll ? (ImGui::GetFrameHeight() + 2.0f * style.CellPadding.y) * (settings.worldspaceWhitelist.size() + 1) + style.ScrollbarSize : 0.0f;
+		if (ImGui::BeginTable("WorldspaceWhitelist", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | (scroll ? ImGuiTableFlags_ScrollX : 0),
+				{ -1, tableHeight }, scroll ? tableWidth : 0.0f)) {
+			ImGui::TableSetupColumn(editorLabel, ImGuiTableColumnFlags_WidthStretch);
+			ImGui::TableSetupColumn(bottomLabel, ImGuiTableColumnFlags_WidthFixed, bottomWidth);
+			ImGui::TableSetupColumn(actionLabel, ImGuiTableColumnFlags_WidthFixed, actionWidth);
 			ImGui::TableHeadersRow();
 
 			std::string removeEditorID;
@@ -766,7 +798,7 @@ void PhysicalSky::SettingsGeneral()
 				ImGui::InputFloat("##ZBottom", &info.zBottom, 10.f, 100.f, "%.1f");
 
 				ImGui::TableSetColumnIndex(2);
-				if (ImGui::Button(T(TKEY("remove"), "Remove"), { -1, 0 }))
+				if (ImGui::Button(removeLabel, { -1, 0 }))
 					removeEditorID = editorID;
 
 				ImGui::PopID();
@@ -1055,18 +1087,18 @@ void PhysicalSky::DrawCloudStatus()
 		redesignWarning.confirmLabel = T(TKEY("volumetric_clouds_warning_confirm"), "Enable Anyway");
 		redesignWarning.Request();
 	}
+	const float rowHeight = ImGui::GetItemRectSize().y;
+	const float rowTop = ImGui::GetItemRectMin().y;
 	if (auto _tt = Util::HoverTooltipWrapper())
 		ImGui::Text("%s", T(TKEY("enable_volumetric_clouds_tooltip"), "Enable ray-marched volumetric clouds with NDF-based cloud shapes."));
-	ImGui::SameLine();
-	Util::Badge(T("feature.post_processing.experimental_badge", "Experimental"), Util::Colors::GetWarning());
+	BrowserUI::InlineBadge(T("feature.post_processing.experimental_badge", "Experimental"), Util::Colors::GetWarning(), rowHeight, rowTop);
 	if (redesignWarning.Draw())
 		settings.enableVolumetricClouds = true;
 
 	if (settings.enableVolumetricClouds) {
 		const bool ready = VolumetricCloudsEnabled() && ShadersOK();
-		ImGui::SameLine();
-		Util::Badge(ready ? T(TKEY("cloud_status_ready"), "Ready") : T(TKEY("cloud_status_unavailable"), "Not Ready"),
-			ready ? Util::Colors::GetSuccess() : Util::Colors::GetWarning());
+		BrowserUI::InlineBadge(ready ? T(TKEY("cloud_status_ready"), "Ready") : T(TKEY("cloud_status_unavailable"), "Not Ready"),
+			ready ? Util::Colors::GetSuccess() : Util::Colors::GetWarning(), rowHeight, rowTop);
 		if (ImGui::IsItemHovered())
 			Util::AddTooltip(T(TKEY("cloud_status_tooltip"),
 				"Ready means the cloud shaders and the generated shape noise are available. Not Ready usually means shaders are still compiling or a required cloud texture is missing."));
@@ -1119,8 +1151,9 @@ void PhysicalSky::DrawCloudLayerProfile()
 
 	const float left = min.x + 14.0f * scale;
 	const float right = max.x - 14.0f * scale;
-	const float top = min.y + 14.0f * scale;
-	const float bottom = max.y - 14.0f * scale;
+	const float labelPadding = ImGui::GetTextLineHeight() + ImGui::GetStyle().ItemInnerSpacing.y;
+	const float top = min.y + 14.0f * scale + labelPadding;
+	const float bottom = max.y - 14.0f * scale - labelPadding;
 	const float maxKm = std::max({ altitudeKm.y, cirrus.enabled ? cirrusKm : 0.0f,
 							settings.cloudLayer.middle.enabled ? middleAltitude.y * .001f : 0.f, 4.0f }) *
 	                    1.12f;
@@ -1130,7 +1163,7 @@ void PhysicalSky::DrawCloudLayerProfile()
 	};
 	const auto labelAt = [&](const char* a_label, float centerY, ImU32 a_color, bool a_chip = false) {
 		const ImVec2 size = ImGui::CalcTextSize(a_label);
-		const float y = std::clamp(centerY - size.y * 0.5f, top, bottom - size.y);
+		const float y = std::clamp(centerY - size.y * 0.5f, min.y + ImGui::GetStyle().ItemInnerSpacing.y, max.y - size.y - ImGui::GetStyle().ItemInnerSpacing.y);
 		const ImVec2 pos{ left + 8.0f * scale, y };
 		if (a_chip) {
 			const ImVec2 pad{ 6.0f * scale, 2.0f * scale };
@@ -1152,7 +1185,7 @@ void PhysicalSky::DrawCloudLayerProfile()
 		const float alpha = slab ? std::lerp(0.22f, 0.08f, (t0 + t1) * 0.5f) :
 		                           std::lerp(0.36f, 0.15f, (t0 + t1) * 0.5f);
 		const ImU32 color = ImGui::ColorConvertFloat4ToU32({ accent.x, accent.y, accent.z, alpha });
-		drawList->AddRectFilled({ left, topY + (baseY - topY) * t0 }, { right, topY + (baseY - topY) * t1 + 1.0f }, color);
+		drawList->AddRectFilled({ left, topY + (baseY - topY) * t0 }, { right, topY + (baseY - topY) * t1 + scale }, color);
 	}
 	if (slab) {
 		drawList->AddImage(reinterpret_cast<ImTextureID>(slab), { left, topY }, { right, baseY },
@@ -1186,7 +1219,7 @@ void PhysicalSky::DrawCloudLayerProfile()
 		labelAt(cirrusLabel.c_str(), cirrusY - ImGui::GetTextLineHeight() * 0.75f, textColor);
 	}
 
-	labelAt(T(TKEY("cloud_profile_ground"), "Ground  0 m"), bottom - ImGui::GetTextLineHeight() * 0.5f, mutedColor);
+	labelAt(T(TKEY("cloud_profile_ground"), "Ground  0 m"), bottom + labelPadding * 0.5f, mutedColor);
 	ImGui::Dummy({ width, height });
 }
 
@@ -1775,16 +1808,19 @@ void PhysicalSky::SetupResources()
 		samplerDesc.MinLOD = 0;
 		samplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
 		DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, sampTr.put()));
+		Util::SetResourceName(sampTr.get(), "PhysicalSky::TransmittanceSampler");
 
 		samplerDesc.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
 		samplerDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
 		samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
 		DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, sampSv.put()));
+		Util::SetResourceName(sampSv.get(), "PhysicalSky::SkyViewSampler");
 
 		samplerDesc.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
 		samplerDesc.AddressV = D3D11_TEXTURE_ADDRESS_WRAP;
 		samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
 		DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, sampNoise.put()));
+		Util::SetResourceName(sampNoise.get(), "PhysicalSky::NoiseSampler");
 	}
 
 	logger::debug("Creating textures...");
@@ -1857,7 +1893,7 @@ void PhysicalSky::SetupResources()
 	{
 		D3D11_TEXTURE2D_DESC texDesc;
 		auto mainTex = globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
-		REX::W32::AsReal(mainTex.texture)->GetDesc(&texDesc);
+		Util::AsReal(mainTex.texture)->GetDesc(&texDesc);
 		texDesc.Format = DXGI_FORMAT_R8_UNORM;
 		texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
 		texDesc.MipLevels = 1;
@@ -1916,44 +1952,22 @@ void PhysicalSky::UpdateShaders()
 {
 	if (recompileRequested.exchange(false)) {
 		shaders.Cancel();
-		baseShadersQueued = volumetricShadersQueued = false;
+		shadersQueued = false;
 		diskPhaseValid = false;
 		atmosphereLutCache.Invalidate();
 	}
 	shaders.Publish();
-	if (!baseShadersQueued) {
+	if (!shadersQueued) {
 		CompileShaders();
-		baseShadersQueued = true;
-	}
-	if (!volumetricShadersQueued && IsActive() && settings.enableVolumetricClouds) {
-		CompileVolumetricShaders();
-		volumetricShadersQueued = true;
+		shadersQueued = true;
 	}
 }
 
 void PhysicalSky::CompileShaders()
 {
-	struct ShaderCompileInfo
-	{
-		winrt::com_ptr<ID3D11ComputeShader>* csPtr;
-		std::string_view filename;
-		Util::AsyncShaderSet::Defines defines = {};
-		std::string_view entry = "main";
-	};
-
-	std::vector<ShaderCompileInfo> shaderInfos = {
-		{ &csDiskPhaseLutGen, "DiskPhaseLut.cs.hlsl", {} },
-		{ &csTrLutGen, "LutGen.cs.hlsl", { { "LUTGEN", "0" } } },
-		{ &csMsLutGen, "LutGen.cs.hlsl", { { "LUTGEN", "1" } } },
-		{ &csSvLutGen, "LutGen.cs.hlsl", { { "LUTGEN", "2" } } },
-		{ &csSkyTailGen, "LutGen.cs.hlsl", { { "LUTGEN", "2" }, { "SKY_TAIL", "" } } },
-		{ &csApLutGen, "LutGen.cs.hlsl", { { "LUTGEN", "3" } } },
-		{ &csShadowAccum, "ShadowAccum.cs.hlsl", {} },
-		{ &csShadowAccumHalfRes, "ShadowAccum.cs.hlsl", { { "HALF_RES", "" } } }
-	};
-
-	for (auto& info : shaderInfos)
-		shaders.Add(*info.csPtr, (std::filesystem::path(kShaderDir) / info.filename).wstring(), std::move(info.defines), std::string(info.entry));
+#define SKY_ATMOSPHERE shaders
+#include "PhysicalSky/ShaderPrograms.def"
+	CompileVolumetricShaders();
 }
 
 bool PhysicalSky::ShadersOK()
@@ -2039,7 +2053,7 @@ void PhysicalSky::Reset()
 
 	auto& linearLighting = globals::features::linearLighting;
 
-	bool allGood = IsActive() && ShadersOK() && skySync.loaded && skySync.settings.Enabled && skySync.active;
+	bool allGood = IsActive() && ShadersOK() && skySync.loaded && skySync.settings.Enabled;
 
 	// check worldspace
 	bool worldspaceEnabled = false;
@@ -2049,7 +2063,7 @@ void PhysicalSky::Reset()
 	std::map<std::string, WorldspaceInfo>::const_iterator worldspaceIt = settings.worldspaceWhitelist.end();
 	float zBottom = settings.fallbackZBottom;
 	auto* tes = globals::game::tes ? globals::game::tes : RE::TES::GetSingleton();
-	auto* player = RE::PlayerCharacter::GetSingleton();
+	auto* player = globals::game::player;
 	auto* cell = player ? player->GetParentCell() : nullptr;
 	inInterior = cell && cell->IsInteriorCell();
 	if (tes) {
@@ -2065,10 +2079,12 @@ void PhysicalSky::Reset()
 				zBottom = worldspaceIt->second.zBottom;
 		}
 	}
-	bool allowForcedInterior = inInterior && settings.forceEnableAllInteriorCells;
-	allGood &= (worldspaceEnabled || settings.enableAllExteriorCells || allowForcedInterior) && (!inInterior || allowForcedInterior) && !menuArtOpen;
+	allGood &= (inInterior || worldspaceEnabled || settings.enableAllExteriorCells) && !menuArtOpen;
+	skySync.interiorCelestialsRequested.store(allGood && inInterior, std::memory_order_relaxed);
 
-	if (!allGood) {
+	const auto* sky = globals::game::sky;
+	const auto sunDir = allGood ? skySync.GetComputedDirection(sky, SkySync::Caster::Sun) : RE::NiPoint3{};
+	if (!allGood || sunDir.SqrLength() == 0.0f) {
 		lightning.Update(*this, worldspaceID, false);
 		if (skySync.loaded && skySync.settings.Enabled)
 			skySync.workingLightColors = std::nullopt;
@@ -2080,12 +2096,10 @@ void PhysicalSky::Reset()
 	}
 
 	// resolution
-	float2 res{ (float)globals::game::graphicsState->screenWidth, (float)globals::game::graphicsState->screenHeight };
+	float2 res = globals::state->screenSize;
 	float2 dynres = Util::ConvertToDynamic(res);
-	dynres = { floor(dynres.x), floor(dynres.y) };
+	dynres = float2{ floor(dynres.x), floor(dynres.y) };
 
-	const auto* sky = globals::game::sky;
-	auto sunDir = skySync.GetComputedDirection(sky, SkySync::Caster::Sun);
 	auto masserDir = skySync.GetComputedDirection(sky, SkySync::Caster::Masser);
 	auto secundaDir = skySync.GetComputedDirection(sky, SkySync::Caster::Secunda);
 
@@ -2108,7 +2122,7 @@ void PhysicalSky::Reset()
 	UpdateMoonPhotometry(moonPhotometry[1], sky ? sky->secunda : nullptr, linearLightingActive);
 	// Moonlight never drops below Sky Sync's New Moon Intensity, as the vanilla moonlight it replaces does.
 	// A moon with no direction this frame (hidden) lights nothing.
-	const float newMoonFloor = std::isfinite(skySync.settings.NewMoonIntensity) ? std::clamp(skySync.settings.NewMoonIntensity, 0.f, 1.f) : 0.f;
+	const float newMoonFloor = Util::ClampFinite(skySync.settings.NewMoonIntensity, 0.f, 1.f, 0.f);
 	const float3 masserLight = sRGBToWorkingGamut(settings.masserColor) * std::max(moonPhotometry[0].phase, newMoonFloor);
 	const float3 secundaLight = sRGBToWorkingGamut(settings.secundaColor) * std::max(moonPhotometry[1].phase, newMoonFloor);
 
@@ -2129,6 +2143,7 @@ void PhysicalSky::Reset()
 		.secundaDir = { secundaDir.x, secundaDir.y, secundaDir.z },
 		.secundaColor = secundaDir.SqrLength() > 0.f ? secundaLight : float3(0.f),
 		.enabled = allGood,
+		.directionalLightEnabled = skySync.active,
 		.vanillaMix = settings.vanillaMix,
 		.zBottom = zBottom,
 		.rPlanet = settings.planetRadius / Util::Units::GAME_UNIT_TO_KM,
@@ -2174,7 +2189,7 @@ void PhysicalSky::Reset()
 	cbData.lightningColorIntensity.y = lightningColor.y;
 	cbData.lightningColorIntensity.z = lightningColor.z;
 
-	if (settings.overrideDirLight) {
+	if (settings.overrideDirLight && skySync.active) {
 		const float pbrCompensationMult = linearLighting.IsLinearLightingActive() ? 1.0f : RE::NI_PI;  // Colors should match PBR values when not using linear lighting
 		auto LightConvFn = [pbrCompensationMult](float3 color) {
 			color /= pbrCompensationMult;
@@ -2189,7 +2204,7 @@ void PhysicalSky::Reset()
 	}
 
 	RE::NiPoint3 posCam = { 0, 0, 0 };
-	if (auto cam = RE::PlayerCamera::GetSingleton(); cam && cam->cameraRoot) {
+	if (auto cam = globals::game::playerCamera; cam && cam->cameraRoot) {
 		posCam = cam->cameraRoot->world.translate;
 		cbData.zCameraPlanet = posCam.z - cbData.zBottom + cbData.rPlanet;
 	}
@@ -2207,7 +2222,7 @@ void PhysicalSky::Reset()
 	const auto radius = [](float value, float fallback, float maximum) {
 		return std::isfinite(value) ? std::clamp(value, 0.f, maximum) : fallback;
 	};
-	cbData.diskAngularRadius = {
+	cbData.diskAngularRadius = float4{
 		radius(settings.sunDiskRad, DirectX::XMConvertToRadians(0.53f), DirectX::XMConvertToRadians(10.f)),
 		radius(settings.masserDiskRad, DirectX::XMConvertToRadians(8.f), DirectX::XMConvertToRadians(30.f)),
 		radius(settings.secundaDiskRad, DirectX::XMConvertToRadians(4.f), DirectX::XMConvertToRadians(30.f)),
@@ -2218,7 +2233,7 @@ void PhysicalSky::Reset()
 	const auto discRadiance = [&](const float3& lightColor, float diskRadius, const MoonPhotometry& photometry, bool matchLight) {
 		if (GetWorkingLuminance(photometry.fullMean) <= 0.f)
 			return float4(0.f, 0.f, 0.f, kDiscModeVanilla);
-		const float3 phasedLight = lightColor * photometry.phase;
+		const float3 phasedLight = lightColor * std::max(photometry.phase, newMoonFloor);
 		const float currentLuminance = GetWorkingLuminance(photometry.currentMean);
 		const float lightLuminance = GetWorkingLuminance(phasedLight);
 		// A blank phase texture draws nothing to scale, and a dark light leaves nothing to draw
@@ -2254,10 +2269,14 @@ void PhysicalSky::Reset()
 	const auto blend = skySync.GetDirectionalLightBlend(sky);
 	const std::array bodyRadii{ cbData.diskAngularRadius.x, cbData.diskAngularRadius.y, cbData.diskAngularRadius.z };
 	cbData.diskAngularRadius.w = std::lerp(bodyRadii[static_cast<size_t>(blend.source)], bodyRadii[static_cast<size_t>(blend.target)], blend.targetWeight);
-	cbData.dirLightBodyDir = { blend.direction.x, blend.direction.y, blend.direction.z };
+	cbData.dirLightBodyDir = float3{ blend.direction.x, blend.direction.y, blend.direction.z };
 	cbData.dirLightDiskIndex = static_cast<uint>(blend.discBody);
-	const auto discDir = skySync.GetCelestialDirection(globals::game::sky, blend.discBody);
-	cbData.dirLightDisc = { discDir.x, discDir.y, discDir.z, blend.discWeight };
+	RE::NiPoint3 discDir = SkySync::ZenithDirection;
+	if (blend.discBody == SkySync::Caster::Sun)
+		discDir = Util::GetSunDirection();
+	else if (sky && blend.discBody != SkySync::Caster::Zenith)
+		discDir = Util::GetMoonDirection(blend.discBody == SkySync::Caster::Masser ? sky->masser : sky->secunda);
+	cbData.dirLightDisc = float4{ discDir.x, discDir.y, discDir.z, blend.discWeight };
 	const float solarLimit = std::min(horizonDip + localUpRange + cbData.diskAngularRadius.x, RE::NI_PI * 0.5f);
 	cbData.volCloudUseSun = sunDir.z > -std::sin(solarLimit) ? 1u : 0u;
 }
@@ -2428,7 +2447,7 @@ void PhysicalSky::Prepass()
 			if (!volumetricNeutralCleared)
 				ClearVolumetricToNeutral();
 			volMainHistoryValid = false;
-			volHistoryFrameDim = {};
+			volHistoryFrameDim = float2{};
 			cloudAmbientValid = false;
 		}
 
@@ -2461,13 +2480,10 @@ void PhysicalSky::Prepass()
 
 void PhysicalSky::GenerateLuts()
 {
-	auto state = globals::state;
 	auto context = globals::d3d::context;
 
-	constexpr auto debugStr = "Physical Sky: LUT Generation";
-	state->BeginPerfEvent(debugStr);
 	{
-		TracyD3D11Zone(state->tracyCtx, debugStr);
+		CS_GPU_PASS("PhysicalSky::LutGeneration");
 
 		auto samplers = std::array{ sampTr.get(), sampSv.get(), sampNoise.get() };
 		std::array<ID3D11ShaderResourceView*, 2> srvs = {};
@@ -2478,16 +2494,16 @@ void PhysicalSky::GenerateLuts()
 
 		if (atmosphereLutCache.Update(PhysicalSkyLut::MakeAtmosphereLutKey(cbData))) {
 			// Cached LUTs never self-heal, so bind the constants instead of relying on an earlier pass.
-			ID3D11Buffer* sharedBuffers[2]{ state->sharedDataCB->CB(), state->featureDataCB->CB() };
-			context->CSSetConstantBuffers(5, 2, sharedBuffers);
+			globals::state->BindSharedDataCS(context);
 
 			// -> transmittance
 			uav = texTrLut->uav.get();
 			context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 			context->CSSetShader(csTrLutGen.get(), nullptr, 0);
-			globals::profiler->BeginPass("PhysicalSky::TransmittanceLut");
-			context->Dispatch((kTrLutW + 7) >> 3, (kTrLutH + 7) >> 3, 1);
-			globals::profiler->EndPass();
+			{
+				CS_GPU_PASS("PhysicalSky::TransmittanceLut");
+				context->Dispatch((kTrLutW + 7) >> 3, (kTrLutH + 7) >> 3, 1);
+			}
 
 			// -> multiscatter
 			uav = texMsLut->uav.get();
@@ -2495,10 +2511,11 @@ void PhysicalSky::GenerateLuts()
 			context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 			context->CSSetShaderResources(0, (int)srvs.size(), srvs.data());
 			context->CSSetShader(csMsLutGen.get(), nullptr, 0);
-			globals::profiler->BeginPass("PhysicalSky::MultiscatterLut");
-			// Each group integrates sixteen directions for four LUT texels.
-			context->Dispatch((kMsLutW + 1) >> 1, (kMsLutH + 1) >> 1, 1);
-			globals::profiler->EndPass();
+			{
+				CS_GPU_PASS("PhysicalSky::MultiscatterLut");
+				// Each group integrates sixteen directions for four LUT texels.
+				context->Dispatch((kMsLutW + 1) >> 1, (kMsLutH + 1) >> 1, 1);
+			}
 		}
 
 		// -> sky-view
@@ -2507,18 +2524,20 @@ void PhysicalSky::GenerateLuts()
 		context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 		context->CSSetShaderResources(0, (int)srvs.size(), srvs.data());
 		context->CSSetShader(csSvLutGen.get(), nullptr, 0);
-		globals::profiler->BeginPass("PhysicalSky::SkyViewLut");
-		context->Dispatch((kSvLutW + 7) >> 3, (kSvLutH + 7) >> 3, 1);
-		globals::profiler->EndPass();
+		{
+			CS_GPU_PASS("PhysicalSky::SkyViewLut");
+			context->Dispatch((kSvLutW + 7) >> 3, (kSvLutH + 7) >> 3, 1);
+		}
 
 		// -> aerial perspective
 		uav = texApLut->uav.get();
 		context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 		context->CSSetShader(csApLutGen.get(), nullptr, 0);
-		globals::profiler->BeginPass("PhysicalSky::AerialPerspectiveLut");
-		// Two rays per group; all depth intervals are evaluated in parallel.
-		context->Dispatch((kApLutW + 1) >> 1, kApLutH, 1);
-		globals::profiler->EndPass();
+		{
+			CS_GPU_PASS("PhysicalSky::AerialPerspectiveLut");
+			// Two rays per group; all depth intervals are evaluated in parallel.
+			context->Dispatch((kApLutW + 1) >> 1, kApLutH, 1);
+		}
 
 		/* ---- RESTORE ---- */
 		samplers.fill(nullptr);
@@ -2530,7 +2549,6 @@ void PhysicalSky::GenerateLuts()
 		context->CSSetShaderResources(0, (int)srvs.size(), srvs.data());
 		context->CSSetShader(nullptr, nullptr, 0);
 	}
-	state->EndPerfEvent();
 }
 
 void PhysicalSky::GenerateSkyTail()
@@ -2554,9 +2572,10 @@ void PhysicalSky::GenerateSkyTail()
 	auto* uav = texSkyTail->uav.get();
 	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 	context->CSSetShader(csSkyTailGen.get(), nullptr, 0);
-	globals::profiler->BeginPass("PhysicalSky::SkyTail");
-	context->Dispatch((kSvLutW + 7) >> 3, (kSvLutH + 7) >> 3, 1);
-	globals::profiler->EndPass();
+	{
+		CS_GPU_PASS("PhysicalSky::SkyTail");
+		context->Dispatch((kSvLutW + 7) >> 3, (kSvLutH + 7) >> 3, 1);
+	}
 	uav = nullptr;
 	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 	srvs[0] = srvs[1] = nullptr;
@@ -2589,17 +2608,15 @@ void PhysicalSky::AccumShadow()
 		resolution[1] = (resolution[1] + 1u) / 2u;
 	}
 
-	constexpr auto debugStr = "Physical Sky: Shadow Accumulation";
-	state->BeginPerfEvent(debugStr);
 	{
-		TracyD3D11Zone(state->tracyCtx, debugStr);
+		CS_GPU_PASS("PhysicalSky::AccumShadow");
 
 		auto sampler = sampTr.get();
 		ID3D11ShaderResourceView* directionalShadowLights = nullptr;
 		if (auto* directionalShadowBuffer = Deferred::GetSingleton()->directionalShadowLights)
 			directionalShadowLights = directionalShadowBuffer->srv.get();
 		auto srvs = std::array{
-			REX::W32::AsReal(globals::game::renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY].depthSRV),
+			Util::AsReal(globals::game::renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY].depthSRV),
 			globals::deferred->GetDirectionalShadowMap(),
 			static_cast<ID3D11ShaderResourceView*>(nullptr),
 			terrainShadows.IsShadowMapReady() ? terrainShadows.texShadowHeight->srv.get() : nullptr,
@@ -2614,9 +2631,7 @@ void PhysicalSky::AccumShadow()
 		context->CSSetShaderResources(98, 1, &directionalShadowLights);
 		context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
 		context->CSSetShader(settings.halfResApShadow ? csShadowAccumHalfRes.get() : csShadowAccum.get(), nullptr, 0);
-		globals::profiler->BeginPass("PhysicalSky::AccumShadow");
 		context->Dispatch((resolution[0] + 7u) >> 3, (resolution[1] + 7u) >> 3, 1);
-		globals::profiler->EndPass();
 
 		/* ---- RESTORE ---- */
 		sampler = nullptr;
@@ -2630,7 +2645,6 @@ void PhysicalSky::AccumShadow()
 		context->CSSetShaderResources(98, 1, &directionalShadowLights);
 		context->CSSetShader(nullptr, nullptr, 0);
 	}
-	state->EndPerfEvent();
 }
 
 void PhysicalSky::ModifySky()
@@ -2706,9 +2720,10 @@ void PhysicalSky::HoldWaterSampler()
 	if (!waterSamplerModified)
 		return;
 	// The renderer re-binds slots marked modified when it flushes before a draw: drop s13's so ours stays for the batch.
-	auto& samplerModifiedBits = globals::game::shadowState->GetRuntimeData().PSSamplerModifiedBits;
-	originalPSWaterSamplerModifiedBits |= samplerModifiedBits & (1u << 13);
-	samplerModifiedBits &= ~(1u << 13);
+	auto shadowState = globals::game::shadowState;
+	GET_INSTANCE_MEMBER(PSSamplerModifiedBits, shadowState)
+	originalPSWaterSamplerModifiedBits |= PSSamplerModifiedBits & (1u << 13);
+	PSSamplerModifiedBits &= ~(1u << 13);
 }
 
 void PhysicalSky::RestoreWaterSampler()
@@ -2719,7 +2734,9 @@ void PhysicalSky::RestoreWaterSampler()
 	auto sampler = originalPSWaterSampler.get();
 	context->PSSetSamplers(13, 1, &sampler);
 	originalPSWaterSampler = nullptr;
-	globals::game::shadowState->GetRuntimeData().PSSamplerModifiedBits |= originalPSWaterSamplerModifiedBits;
+	auto shadowState = globals::game::shadowState;
+	GET_INSTANCE_MEMBER(PSSamplerModifiedBits, shadowState)
+	PSSamplerModifiedBits |= originalPSWaterSamplerModifiedBits;
 	originalPSWaterSamplerModifiedBits = 0;
 }
 

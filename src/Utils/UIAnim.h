@@ -19,11 +19,15 @@ namespace Util::Anim
 
 	/** @brief The user's animation speed multiplier, clamped to the supported range; scales every rate and duration here. */
 	float Speed();
+	/** @brief Button with eased hover and press colors and immediate click handling. */
+	bool Button(const char* label, const ImVec2& size);
 
 	/** @brief Cubic ease-out of t in [0, 1]: quick start, soft landing. */
 	float EaseOutCubic(float t);
 	/** @brief Smooth ease-in-out (smoothstep) of t in [0, 1]. */
 	float EaseInOut(float t);
+	/** @brief Advances a sidebar slide, starting at its saved position when progress is negative. */
+	float AdvanceSidebarSlide(float progress, bool expanded);
 
 	/**
 	 * @brief One frame-rate independent smoothing step of a value you keep yourself: `current` moves toward `target`
@@ -160,7 +164,7 @@ namespace Util::Anim
 	 * ImGui's grab is hidden and redrawn gliding to the value's position, which covers a click that jumps a long way
 	 * on a wide slider, a drag (followed closely) and a value changed from outside (a preset, restore, undo). Hooked
 	 * into ImGui::SliderScalar, so every slider variant gets it with no per-widget opt-in. Float and int sliders glide;
-	 * logarithmic sliders, other data types, and everything while UI animations are off, pass straight through.
+	 * logarithmic sliders and other data types pass straight through; reduced motion snaps the grab.
 	 */
 	bool EasedSliderScalar(SliderScalarFn real, const char* label, ImGuiDataType dataType, void* data, const void* min,
 		const void* max, const char* format, ImGuiSliderFlags flags);
@@ -171,8 +175,8 @@ namespace Util::Anim
 	/**
 	 * @brief Checkbox whose check mark fades and pops in and out instead of switching. ImGui's own mark is hidden and
 	 * redrawn eased; the frame, hover and click behaviour are ImGui's. Hooked into ImGui::Checkbox (see
-	 * SceneWidgetInterceptor), so every checkbox gets it with no per-widget opt-in. Mixed-value checkboxes, and
-	 * everything while UI animations are off, pass straight through.
+	 * SceneWidgetInterceptor), so every checkbox gets it with no per-widget opt-in. Mixed-value checkboxes
+	 * pass straight through; reduced motion snaps the check mark.
 	 */
 	bool EasedCheckbox(CheckboxFn real, const char* label, bool* value);
 
@@ -184,10 +188,27 @@ namespace Util::Anim
 	 * own fill and accent bar in place; the hover highlight is one shape per list that glides after the mouse, darkens
 	 * while pressed, and fades out where it is when the mouse is over nothing clickable. ImGui's own hover and selected
 	 * fills are hidden so nothing doubles up. Rows of one list are the
-	 * Selectables of one window, so every list gets it with no opt-in. Hooked into ImGui::Selectable (see UIHooks).
-	 * Full-width rows highlight edge to edge; text rows are indented clear of the accent bar, even with animations off.
+	 * Selectables of one window, so every list gets it with no opt-in. Hooked into ImGui::Selectable (see UIHooks);
+	 * snaps highlights while UI animations are off.
 	 */
 	bool GlideSelectable(SelectableFn real, const char* label, bool selected, ImGuiSelectableFlags flags, const ImVec2& size);
+	/** @brief Suppresses hover feedback in the current list for this frame. */
+	void SuppressListHoverForFrame();
+	/** @brief Tests row hover for highlights and tooltips, including any suppression for this frame. */
+	bool IsListItemHovered(ImGuiHoveredFlags flags = ImGuiHoveredFlags_None);
+
+	/**
+	 * @brief Scope for rows that draw their own highlight (a custom pill, say): Selectables inside it skip the list
+	 * highlight. Everything else gets it automatically.
+	 */
+	class NoListHighlight
+	{
+	public:
+		NoListHighlight();
+		~NoListHighlight();
+		NoListHighlight(const NoListHighlight&) = delete;
+		NoListHighlight& operator=(const NoListHighlight&) = delete;
+	};
 
 	/** @brief Signature of ImGui::BeginPopupEx, which BeginPopup, BeginPopupContextItem and BeginMenu funnel into. */
 	using BeginPopupExFn = bool (*)(ImGuiID, ImGuiWindowFlags);

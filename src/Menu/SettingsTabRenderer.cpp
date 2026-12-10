@@ -22,6 +22,7 @@
 #include "IconsTabler.h"
 #include "Menu.h"
 #include "MenuIcons.h"
+#include "SettingsPageRenderer.h"
 #include "ShaderCache.h"
 #include "ShaderCacheStatusWidget.h"
 #include "State.h"
@@ -44,10 +45,11 @@ namespace
 		{ Ids::kShadersCache, "menu.settings.enable_disk_cache", "Enable Disk Cache" },
 		{ Ids::kShadersCache, "menu.settings.skip_unchanged_shaders", "Skip Unchanged Shaders" },
 		{ Ids::kShadersCache, "menu.settings.enable_async", "Enable Async" },
+		{ Ids::kShadersCache, "menu.settings.smart_clear_default", "Smart Clear by Default" },
 		{ Ids::kShadersCache, "menu.settings.skip_clear_cache_dialogue", "Skip Clear Cache Dialogue" },
 		// Keybindings
 		{ Ids::kKeybindings, "menu.settings.toggle_key", "Toggle Key:" },
-		{ Ids::kKeybindings, "menu.settings.cs_editor_toggle_key", "CS Editor Toggle Key:" },
+		{ Ids::kKeybindings, "menu.settings.cs_editor_toggle_key", "OS Editor Toggle Key:" },
 		{ Ids::kKeybindings, "menu.settings.effects11_editor_key", "Effects 11 Editor Key:" },
 		{ Ids::kKeybindings, "menu.settings.overlay_toggle_key", "Overlay Toggle Key:" },
 		{ Ids::kKeybindings, "menu.settings.screenshot_key", "Screenshot Key:" },
@@ -59,7 +61,6 @@ namespace
 		// Language
 		{ Ids::kLanguage, "menu.settings.language", "Language" },
 		// Behavior
-		{ Ids::kHeaderEffects, "menu.settings.show_status_bar", "Show Status Bar" },
 		{ Ids::kStyling, "menu.settings.auto_hide_feature_list", "Auto-hide Feature List" },
 		{ Ids::kStyling, "menu.settings.ui_animations", "UI animations" },
 		{ Ids::kStyling, "menu.settings.animation_speed", "Animation speed" },
@@ -82,7 +83,7 @@ namespace
 		// Colors
 		{ Ids::kColors, "menu.settings.color_background", "Background" },
 		{ Ids::kColors, "menu.settings.color_text", "Text" },
-		{ Ids::kColors, "menu.settings.borders_and_separators", "Borders & Separators" },
+		{ Ids::kColors, "menu.settings.palette_group_lists", "Headers, Lists & Separators" },
 		{ Ids::kColors, "menu.settings.feature_headings", "Feature Headings" },
 		{ Ids::kColors, "menu.settings.status", "Status" },
 		{ Ids::kColors, "menu.settings.full_palette", "Full Palette" },
@@ -92,8 +93,9 @@ namespace
 		{ Ids::kStyling, "menu.settings.window_padding", "Window Padding" },
 		{ Ids::kStyling, "menu.settings.frame_padding", "Frame Padding" },
 		{ Ids::kStyling, "menu.settings.item_spacing", "Item Spacing" },
-		{ Ids::kStyling, "menu.settings.section_borders", "Borders" },
-		{ Ids::kStyling, "menu.settings.section_rounding", "Rounding" },
+		{ Ids::kStyling, "menu.settings.styling_tab_borders", "Borders" },
+		{ Ids::kStyling, "menu.settings.widget_border_size", "OS Editor Widget Border Size" },
+		{ Ids::kStyling, "menu.settings.styling_tab_rounding", "Rounding" },
 		{ Ids::kStyling, "menu.settings.section_tables", "Tables" },
 		{ Ids::kStyling, "menu.settings.section_docking", "Docking" },
 		// Surfaces
@@ -111,8 +113,7 @@ namespace
 		{ Ids::kStyling, "menu.settings.surface_shadow_enabled", "Shadow" },
 		// Header & Effects
 		{ Ids::kHeaderEffects, "menu.settings.use_monochrome_icons", "Use Monochrome Icons" },
-		{ Ids::kHeaderEffects, "menu.settings.use_monochrome_cs_logo", "Use Monochrome CS Logo" },
-		{ Ids::kHeaderEffects, "menu.settings.center_header_title", "Center Header Title" },
+		{ Ids::kHeaderEffects, "menu.settings.show_icon_buttons_in_header", "Show Icon Buttons in OS Editor" },
 		{ Ids::kHeaderEffects, "menu.settings.background_blur", "Background Blur" },
 		{ Ids::kHeaderEffects, "menu.settings.menu_fade", "Menu Fade" },
 		{ Ids::kHeaderEffects, "menu.settings.use_custom_cursor", "Use Custom Theme Cursor" },
@@ -400,7 +401,7 @@ namespace
 		case Menu::FontRole::Body:
 			return T("menu.settings.font_role_body_desc", "Most of the menu: settings, lists and buttons.");
 		case Menu::FontRole::Title:
-			return T("menu.settings.font_role_title_desc", "Large titles, such as the menu header and feature names at the top of a page.");
+			return T("menu.settings.font_role_title_desc", "Feature and page titles.");
 		case Menu::FontRole::Heading:
 			return T("menu.settings.font_role_heading_desc", "Section headers, such as card titles and category labels.");
 		case Menu::FontRole::Subheading:
@@ -444,14 +445,14 @@ namespace
 		const ImGuiStyle& style = ImGui::GetStyle();
 		const float pad = style.FramePadding.y;
 		const float height = pad * 2.0f + nameHeight + detailSize;
-		const bool clicked = Util::Selectable("##RoleRow", selected, ImGuiSelectableFlags_None, ImVec2(0.0f, height));
+		const bool clicked = Util::Selectable("##RoleRow", selected, ImGuiSelectableFlags_NoPadWithHalfSpacing, ImVec2(0.0f, height));
 		const ImVec2 min = ImGui::GetItemRectMin();
 		const ImVec2 max = ImGui::GetItemRectMax();
 		ImDrawList* drawList = ImGui::GetWindowDrawList();
 		drawList->PushClipRect(min, max, true);
-		// Inset from the highlight's visible edge (the clip) like the Go to palette's rows
-		const float x = drawList->GetClipRectMin().x + style.FramePadding.x * 2.0f;
-		drawList->AddText(nameFont, nameSize, ImVec2(x, min.y + pad), ImGui::GetColorU32(ImGuiCol_Text), descriptor.displayName.data());
+		const float x = min.x + Util::GetSelectableTextInset();
+		const char* name = descriptor.displayName.data();
+		drawList->AddText(nameFont, nameSize, ImVec2(x, min.y + pad), ImGui::GetColorU32(ImGuiCol_Text), name);
 		drawList->AddText(detailFont, detailSize, ImVec2(x, min.y + pad + nameHeight), ImGui::GetColorU32(ImGuiCol_TextDisabled), detail.c_str());
 		drawList->PopClipRect();
 		return clicked;
@@ -671,7 +672,7 @@ void SettingsTabRenderer::RenderThemeUnsavedBanner()
 		return;
 
 	if (Util::StatusBanner(MenuIcons::kSave, T("menu.settings.theme_unsaved_banner", "Unsaved theme changes. Click to open the Theme page, where they're saved."), Util::Colors::GetUnsaved()))
-		globals::menu->GetSettings().LastSettingsSection = std::string(Ids::kTheme);
+		SettingsPageRenderer::OpenSection(Ids::kTheme);
 	ImGui::Spacing();
 }
 
@@ -683,14 +684,15 @@ void SettingsTabRenderer::RenderShadersSection()
 	// Status: the last build at a glance and the cache actions
 	{
 		Util::SectionCard card("##ShaderCacheStatus", MenuIcons::kShaders, T("menu.settings.card_shader_cache", "Shader Cache"));
-		const uint64_t failed = shaderCache->GetFailedTasks();
+		const auto progress = shaderCache->GetTaskProgress();
+		const uint64_t failed = progress.failed;
 		if (shaderCache->IsCompiling()) {
 			ImGui::TextColored(Util::Colors::GetInfo(), "%s",
 				i18n->Format("menu.status.compiling",
-						{ { "done", std::to_string(shaderCache->GetCompletedTasks()) }, { "total", std::to_string(shaderCache->GetTotalTasks()) } },
+						{ { "done", std::to_string(progress.successful + progress.failed) }, { "total", std::to_string(progress.total) } },
 						"Compiling shaders {done}/{total}")
 					.c_str());
-		} else if (shaderCache->GetTotalTasks() == 0) {
+		} else if (progress.total == 0) {
 			Util::Text::Disabled("%s", T("menu.home.shaders_none", "No shaders compiled yet"));
 		} else {
 			ImGui::TextUnformatted(i18n->Format("menu.home.shaders_build_time",
@@ -704,12 +706,16 @@ void SettingsTabRenderer::RenderShadersSection()
 				Util::Text::Success("%s", T("menu.home.shaders_no_failures", "No failed shaders"));
 		}
 
-		if (shaderCache->GetTotalTasks() > 0) {
+		if (progress.total > 0) {
 			ShaderCacheStatusWidget::DrawBreakdownBar();
 			ShaderCacheStatusWidget::DrawBreakdownLegend();
+			ImGui::TextUnformatted(T("menu.settings.shader_reuse_events", "Reuse events (can overlap with completed tasks):"));
+			ImGui::TextWrapped("%s: %llu | %s: %llu",
+				T("menu.settings.shader_deduplicated", "In-memory reuse"), shaderCache->GetCachedHitTasks(),
+				T("menu.settings.shader_disk_cache", "Disk cache"), shaderCache->GetDiskHitTasks());
 			if (globals::state->IsDeveloperMode()) {
 				MenuFonts::FontRoleGuard subtext(Menu::FontRole::Subtext);
-				ImGui::TextDisabled(T("menu.settings.shader_thread_summary", "Threads: %d compile, %d background, %d pool | P-cores: %d"),
+				ImGui::TextDisabled(T("menu.settings.shader_thread_diagnostics", "Threads: %d compile, %d background, %d pool | P-cores: %d"),
 					(int)shaderCache->compilationThreadCount,
 					(int)shaderCache->backgroundCompilationThreadCount,
 					(int)shaderCache->compilationPool.get_thread_count(),
@@ -718,20 +724,21 @@ void SettingsTabRenderer::RenderShadersSection()
 		}
 
 		ImGui::Spacing();
-		if (Util::Button(T("menu.advanced.clear_shader_cache", "Clear Shader Cache")))
-			shaderCache->Clear();
-		Util::HoverTip(T("menu.advanced.clear_shader_cache_tooltip", "Clear all compiled shaders from memory. Forces recompilation of all shaders on next use."));
-		ImGui::SameLine();
-		if (Util::Button(T("menu.settings.full_recache", "Full Recache...")))
-			Util::RequestClearShaderCacheConfirmation();
-		Util::HoverTip(T("menu.settings.full_recache_tooltip", "Clears the memory and disk caches, so every shader compiles again at the next start."));
-		ImGui::SameLine(0.0f, ImGui::GetStyle().ItemSpacing.x * 4.0f);
+		const bool canClear = !shaderCache->IsCapturingActiveShaders() && !shaderCache->IsAwaitingMenuCloseCapture();
+		{
+			Util::DisableGuard disabled(!canClear);
+			if (Util::Button(T("menu.advanced.clear_shader_cache", "Clear Shader Cache")))
+				Util::RequestClearShaderCacheConfirmation(Util::ResolveShaderCacheClearScope());
+			Util::HoverTip(Util::GetClearShaderCacheTooltip());
+		}
 
 		auto& menuSettings = globals::menu->GetSettings();
 		bool skipConfirmation = menuSettings.SkipClearCacheConfirmation;
-		if (Util::CheckboxTip(T("menu.settings.skip_clear_cache_dialogue", "Skip Clear Cache Dialogue"), &skipConfirmation, T("menu.settings.skip_clear_cache_dialogue_tooltip", "When checked, the shader cache will be cleared immediately without asking for confirmation."))) {
+		if (Util::CheckboxTip(T("menu.settings.skip_clear_cache_dialogue", "Skip Clear Cache Confirmation"), &skipConfirmation, T("menu.settings.skip_clear_cache_dialogue_tooltip", "When checked, the shader cache will be cleared immediately without asking for confirmation."))) {
 			menuSettings.SkipClearCacheConfirmation = skipConfirmation;
 		}
+		Util::CheckboxTip(T("menu.settings.smart_clear_default", "Smart Clear by Default"), &menuSettings.SmartClearShaderCacheDefault,
+			T("menu.settings.smart_clear_default_tooltip", "When checked, the Clear Shader Cache buttons clear only the shaders drawing the current scene, and Shift-click performs a full clear. When unchecked, the roles are reversed."));
 	}
 
 	// Shaders and the disk cache side by side: whether CS replaces the game's shaders, and how they are kept
@@ -782,7 +789,7 @@ void SettingsTabRenderer::RenderKeybindingsSection(SettingsState& state)
 	{
 		Util::SectionCard card("##KeysMenusEditors", ICON_TI_LAYOUT_COLUMNS, T("menu.settings.keys_menus_editors", "Menus & Editors"));
 		KeybindingRow(T("menu.settings.toggle_key", "Toggle Key:"), settings.ToggleKey, defaults.ToggleKey, state.settingToggleKey, "Change##toggle");
-		KeybindingRow(T("menu.settings.cs_editor_toggle_key", "CS Editor Toggle Key:"), settings.CSEditorToggleKey, defaults.CSEditorToggleKey, state.settingCSEditorToggleKey, "Change##CSEditorToggle");
+		KeybindingRow(T("menu.settings.cs_editor_toggle_key", "OS Editor Toggle Key:"), settings.CSEditorToggleKey, defaults.CSEditorToggleKey, state.settingCSEditorToggleKey, "Change##CSEditorToggle");
 		KeybindingRow(T("menu.settings.effects11_editor_key", "Effects 11 Editor Key:"), settings.Effects11EditorKey, defaults.Effects11EditorKey, state.settingEffects11EditorKey, "Change##Effects11Editor");
 	}
 
@@ -842,7 +849,7 @@ void SettingsTabRenderer::RenderLanguageSection()
 										  "Only {percent}% of the interface is translated in this language; the rest stays in English.")
 									  .c_str());
 	}
-	Util::HoverTip(T("menu.settings.language_tooltip", "Select the display language for the Community Shaders interface."));
+	Util::HoverTip(T("menu.settings.language_tooltip", "Select the display language for the {brand} interface."));
 }
 
 void SettingsTabRenderer::RenderInterfaceOptions()
@@ -876,7 +883,7 @@ void SettingsTabRenderer::RenderInterfaceOptions()
 		// Unknown values from a hand-edited config show as the category order the list falls back to
 		int sortIndex = sort == Menu::FeatureSortMode::Alphabetical ? 1 : 0;
 		if (ImGui::Combo(T("menu.settings.feature_list_order", "Feature List Order"), &sortIndex, sortModes, IM_ARRAYSIZE(sortModes)))
-			sort = sortIndex == 1 ? Menu::FeatureSortMode::Alphabetical : Menu::FeatureSortMode::Category;
+			globals::state->SetFeatureListSort(sortIndex == 1);
 	}
 
 	if (Util::Button(T("menu.settings.reset_window_layout", "Reset Window Layout")))
@@ -905,24 +912,21 @@ void SettingsTabRenderer::RenderHeaderEffectsSection()
 	if (Util::CheckboxTip(T("menu.settings.use_monochrome_icons", "Use Monochrome Icons"), &themeSettings.UseMonochromeIcons, T("menu.settings.use_monochrome_icons_tooltip", "Uses white monochrome icons that adapt to your theme's text color"))) {
 		Util::IconLoader::PendingReload() = true;
 	}
-	ImGui::SameLine();
-	if (Util::CheckboxTip(T("menu.settings.use_monochrome_cs_logo", "Use Monochrome CS Logo"), &themeSettings.UseMonochromeLogo, T("menu.settings.use_monochrome_cs_logo_tooltip", "Uses monochrome version of the Community Shaders logo"))) {
-		Util::IconLoader::PendingReload() = true;
-	}
 
-	Util::CheckboxTip(T("menu.settings.center_header_title", "Center Header Title"), &themeSettings.CenterHeader, T("menu.settings.center_header_title_tooltip", "Centers the Community Shaders title and logo in the header title bar"));
-
-	Util::CheckboxTip(T("menu.settings.show_status_bar", "Show Status Bar"), &themeSettings.ShowFooter, T("menu.settings.show_status_bar_tooltip",
-																											"Shows a bar at the bottom of the window with unsaved changes, shader compilation, "
-																											"failed shaders and feature issues, plus the GPU, game version and swap chain"));
+	Util::CheckboxTip(T("menu.settings.show_icon_buttons_in_header", "Show Icon Buttons in OS Editor"), &themeSettings.ShowActionIcons,
+		T("menu.settings.show_icon_buttons_in_header_tooltip", "Shows OS Editor widget actions as icons. Turn this off to use text buttons. The editor's text button option takes priority."));
 
 	Util::SeparatorTextWithFont(T("menu.settings.visual_effects", "Visual Effects"), Menu::FontRole::Subheading);
 
+	ImGui::BeginDisabled(globals::game::isVR);
 	if (Util::CheckboxTip(T("menu.settings.background_blur", "Background Blur"), &themeSettings.BackgroundBlurEnabled, T("menu.settings.background_blur_tooltip", "Applies a blur effect to the background behind the menu window."))) {
 		BackgroundBlur::SetEnabled(themeSettings.BackgroundBlurEnabled);
 	}
+	ImGui::EndDisabled();
+	if (globals::game::isVR)
+		Util::AddTooltip(T("menu.settings.background_blur_vr_unavailable", "Background Blur is unavailable in VR."), Util::kTooltipWhenDisabled);
 
-	Util::CheckboxTip(T("menu.settings.menu_fade", "Menu Fade"), &themeSettings.MenuFadeEnabled, T("menu.settings.menu_fade_tooltip", "Fades the menu and its background blur in and out when it is opened or closed."));
+	Util::CheckboxTip(T("menu.settings.menu_fade", "Menu Fade"), &themeSettings.MenuFadeEnabled, T("menu.settings.menu_fade_tooltip", "Fades the menu in and out when it is opened or closed."));
 
 	if (Util::CheckboxTip(T("menu.settings.use_custom_cursor", "Use Custom Theme Cursor"), &themeSettings.UseCustomCursor, T("menu.settings.use_custom_cursor_tooltip",
 																															   "Loads cursor PNGs from the active theme folder (Themes/<preset>/).\n"
@@ -1236,7 +1240,7 @@ void SettingsTabRenderer::RenderThemesSection()
 		// Highlight the input field if invalid and validation error is shown
 		if (isThemeNameError && showValidationError) {
 			ImGui::PushStyleColor(ImGuiCol_Border, themeSettings.StatusPalette.Error);
-			ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, ThemeManager::Constants::INVALID_INPUT_BORDER_SIZE);
+			ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, ThemeManager::Constants::INVALID_INPUT_BORDER_SIZE * Util::GetUIScale());
 		}
 
 		ImGui::InputText(T("menu.settings.theme_name", "Theme Name"), newThemeName, sizeof(newThemeName));
@@ -1260,7 +1264,7 @@ void SettingsTabRenderer::RenderThemesSection()
 		// Highlight the input field if invalid and validation error is shown
 		if (isDuplicateDisplayName && showValidationError) {
 			ImGui::PushStyleColor(ImGuiCol_Border, themeSettings.StatusPalette.Error);
-			ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, ThemeManager::Constants::INVALID_INPUT_BORDER_SIZE);
+			ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, ThemeManager::Constants::INVALID_INPUT_BORDER_SIZE * Util::GetUIScale());
 		}
 
 		ImGui::InputText(T("menu.settings.display_name", "Display Name"), newThemeDisplayName, sizeof(newThemeDisplayName));
@@ -1394,7 +1398,7 @@ void SettingsTabRenderer::RenderFontsSection()
 		}
 		Util::HoverTip(T("menu.settings.refresh_font_families_tooltip", "Rescan the Fonts directory after adding or removing font files."));
 		if (fontCatalog.families.empty())
-			Util::Text::Warning("%s", T("menu.settings.no_fonts_found", "No fonts found. Place .ttf files in Interface/CommunityShaders/Fonts/"));
+			Util::Text::Warning("%s", T("menu.settings.no_fonts_found", "No fonts found. Place .ttf files in the {brand} fonts folder."));
 		ImGui::Spacing();
 
 		selectedRole = std::min(selectedRole, Menu::FontRoleDescriptors.size() - 1);
@@ -1500,7 +1504,7 @@ void SettingsTabRenderer::RenderStylingSection()
 			Util::EndPillTabItem();
 		}
 		if (Util::BeginPillTabItem(T("menu.settings.styling_tab_borders", "Borders"))) {
-			ImGui::SliderFloat(T("menu.settings.window_border_size", "Window Border Size"), &style.WindowBorderSize, 0.0f, 5.0f, "%.0f");
+			ImGui::SliderFloat(T("menu.settings.window_border_size", "Window Border Size"), &style.WindowBorderSize, ThemeManager::Constants::WINDOW_BORDER_MIN, 5.0f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
 			ImGui::SliderFloat(T("menu.settings.child_border_size", "Child Border Size"), &style.ChildBorderSize, 0.0f, 5.0f, "%.0f");
 			ImGui::SliderFloat(T("menu.settings.popup_border_size", "Popup Border Size"), &style.PopupBorderSize, 0.0f, 5.0f, "%.0f");
 			ImGui::SliderFloat(T("menu.settings.frame_border_size", "Frame Border Size"), &style.FrameBorderSize, 0.0f, 5.0f, "%.0f");
@@ -1526,7 +1530,7 @@ void SettingsTabRenderer::RenderStylingSection()
 					T("menu.settings.color_button_right", "Right")
 				};
 				int colorButtonPos = (int)style.ColorButtonPosition;
-				if (ImGui::Combo(T("menu.settings.color_button_position", "ColorButtonPosition"), &colorButtonPos, colorButtonPositions, IM_ARRAYSIZE(colorButtonPositions))) {
+				if (Util::Combo(T("menu.settings.color_button_position", "ColorButtonPosition"), &colorButtonPos, colorButtonPositions)) {
 					style.ColorButtonPosition = static_cast<ImGuiDir>(colorButtonPos);
 				}
 			}
@@ -1607,12 +1611,32 @@ namespace
 		const float width = std::min(ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * ThemeManager::Constants::SURFACE_PREVIEW_MAX_WIDTH_FONT_SIZES);
 		const ImVec2 origin = ImGui::GetCursorScreenPos();
 		ImGui::Dummy(ImVec2(width, height + margin * 2.0f));
+		if (!ImGui::IsItemVisible())
+			return;
 		const ImVec2 p0(origin.x + margin, origin.y + margin);
 		const ImVec2 p1(origin.x + width - margin, origin.y + margin + height);
 		ImDrawList* drawList = ImGui::GetWindowDrawList();
-		Util::Surface::Options options;
-		options.rounding = role == SurfaceRole::HomeCard ? ImGui::GetStyle().ChildRounding : ImGui::GetStyle().WindowRounding;
-		Util::Surface::Draw(drawList, p0, p1, role, options);
+		if (role == SurfaceRole::ListHighlight) {
+			if (s.enabled) {
+				const float rounding = ImGui::GetStyle().FrameRounding;
+				ImVec4 fill = Util::Colors::GetAccent();
+				fill.w = s.fillAlpha;
+				drawList->AddRectFilled(p0, p1, ImGui::GetColorU32(fill), rounding);
+				const float barWidth = s.accentBarWidth * scale;
+				if (s.accentBar && barWidth > 0.0f) {
+					const float inset = (p1.y - p0.y) * ThemeManager::Constants::LIST_HIGHLIGHT_BAR_INSET;
+					drawList->AddRectFilled(ImVec2(p0.x, p0.y + inset), ImVec2(p0.x + barWidth, p1.y - inset),
+						ImGui::GetColorU32(Util::Colors::GetAccent()), barWidth * 0.5f);
+				}
+			}
+		} else {
+			Util::Surface::Options options;
+			options.rounding = role == SurfaceRole::HomeCard ? ImGui::GetStyle().ChildRounding : ImGui::GetStyle().WindowRounding;
+			const ImVec2 clipMin = drawList->GetClipRectMin();
+			const ImVec2 clipMax = drawList->GetClipRectMax();
+			options.clip = ImVec4(clipMin.x, clipMin.y, clipMax.x, clipMax.y);
+			Util::Surface::Draw(drawList, p0, p1, role, options);
+		}
 		const char* label = s.enabled ? T("menu.settings.surface_preview", "Preview") : T("menu.settings.surface_preview_disabled", "Disabled");
 		const ImVec2 textSize = ImGui::CalcTextSize(label);
 		drawList->AddText(ImVec2(p0.x + (p1.x - p0.x - textSize.x) * 0.5f, p0.y + (p1.y - p0.y - textSize.y) * 0.5f),
@@ -1764,7 +1788,7 @@ void SettingsTabRenderer::RenderColorsSection()
 			pageState.filter.Build();
 		}
 
-		ImGui::SameLine();
+		Util::SameLineIfFits(ImGui::CalcTextSize(T("menu.settings.colors_changed_only", "Changed only")).x + ImGui::GetFrameHeight());
 		Util::CheckboxTip(T("menu.settings.colors_changed_only", "Changed only"), &pageState.changedOnly,
 			T("menu.settings.colors_changed_only_tooltip", "List only the colours that differ from the selected theme's file."));
 
@@ -1774,7 +1798,7 @@ void SettingsTabRenderer::RenderColorsSection()
 		const float buttonsWidth = Util::MeasureLabeledButton(Icons::TI(ICON_TI_ARROW_BACK_UP), undoLabel) +
 		                           Util::MeasureLabeledButton(Icons::TI(ICON_TI_ARROW_FORWARD_UP), redoLabel) +
 		                           Util::MeasureLabeledButton(Icons::TI(MenuIcons::kRestore), resetLabel) + ImGui::GetStyle().ItemSpacing.x * 2.0f;
-		ImGui::SameLine();
+		Util::SameLineIfFits(buttonsWidth);
 		ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - buttonsWidth));
 		{
 			Util::DisableGuard noUndo(!menu->CanUndo());

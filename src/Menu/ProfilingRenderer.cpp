@@ -5,8 +5,10 @@
 #include <cctype>
 #include <cfloat>
 #include <cmath>
+#include <cstdint>
 #include <format>
 #include <imgui.h>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -14,8 +16,8 @@
 #include "Feature.h"
 #include "Features/PerformanceOverlay.h"
 #include "Globals.h"
+#include "GpuPass.h"
 #include "I18n/I18n.h"
-#include "IconsTabler.h"
 #include "Menu.h"
 #include "Menu/FeatureListRenderer.h"
 #include "Menu/Fonts.h"
@@ -24,8 +26,20 @@
 #include "Menu/ThemeManager.h"
 #include "State.h"
 #include "Utils/Format.h"
+#include "Utils/MathUtils.h"
 #include "Utils/UI.h"
-#include "Utils/UIAnim.h"
+
+static constexpr uint32_t kDisplayedRollingFrameCount = 60;
+static constexpr float kMaxDisplayTimingSampleMs = 1000.0f;
+static constexpr float kGraphHeadroomScale = 1.2f;
+static constexpr float kMainGraphHeight = 180.0f;
+static constexpr auto kFeatureTimersPopup = "##FeatureProfilingPopover";
+static constexpr float kFeatureGraphHeight = 100.0f;
+static constexpr float kMainGraphMinFrameTimeSec = 0.0001f;
+static constexpr float kFeatureGraphMinFrameTimeSec = 0.00001f;
+static constexpr float kTimingTableMetricColumnWidth = 55.0f;
+static constexpr float kTimingTablePercentColumnWidth = 45.0f;
+static constexpr float kStatsRefreshSeconds = 1.0f;
 
 static ImU32 HslToImU32(float h, float s, float l)
 {
@@ -56,22 +70,6 @@ static ImU32 HslToImU32(float h, float s, float l)
 		255);
 }
 
-static constexpr float kGoldenRatio = 0.618033988749895f;
-static constexpr float kGroupColorSaturation = 0.7f;  // HSL of the per-group graph colours
-static constexpr float kGroupColorLightness = 0.55f;
-static constexpr float kGraphHeadroomScale = 1.2f;
-static constexpr float kMainGraphLegendWidth = 260.0f;
-static constexpr float kFeatureGraphLegendWidth = 200.0f;
-static constexpr float kMinGraphWidth = 100.0f;
-static constexpr float kMainGraphHeight = 180.0f;
-static constexpr float kFeatureGraphHeight = 100.0f;
-static constexpr float kMainGraphMinFrameTimeSec = 0.0001f;
-static constexpr float kFeatureGraphMinFrameTimeSec = 0.00001f;
-static constexpr float kTimingTableMetricColumnWidth = 55.0f;
-static constexpr float kTimingTablePercentColumnWidth = 45.0f;
-static constexpr float kStatsRefreshSeconds = 1.0f;
-static constexpr float kTimingSmoothRate = 4.0f;  // Pass Timings card totals: approach speed per second (Util::Anim::Approach)
-
 // Comparators for a timing table's columns: Pass by name (case-insensitive), then
 // Avg / P95 / P99 by value, and % by the average's share, which orders like the
 // average itself. Rows are pointers into the cached entries.
@@ -96,43 +94,162 @@ static std::vector<Util::TableRowSortFunc<const Row*>> TimingRowSorts(NameOf a_n
 	return { byName, byMetric(0), byMetric(1), byMetric(2), byMetric(0) };
 }
 
-struct GraphLayout
+// Guards rolling stats against disjoint-frame spikes and non-finite samples,
+// mirroring Profiler.cpp's own IsValidProfilerSample check on the source data.
+static bool IsDisplayTimingSampleValid(float value)
 {
-	float graphWidth;
-	float legendWidth;
-	float height;
-	float uiScale;
-};
-
-static GraphLayout GetGraphLayout(float availableWidth, float baseLegendWidth, float baseHeight)
-{
-	const float uiScale = Util::GetUIScale();
-	const float contentWidth = std::max(0.0f, availableWidth);
-	const float minGraphWidth = kMinGraphWidth * uiScale;
-	const float desiredLegendWidth = baseLegendWidth * uiScale;
-	const float legendWidth = contentWidth > minGraphWidth ?
-	                              std::min(desiredLegendWidth, contentWidth - minGraphWidth) :
-	                              0.0f;
-
-	return {
-		contentWidth - legendWidth,
-		legendWidth,
-		baseHeight * uiScale,
-		uiScale
-	};
+	return std::isfinite(value) && value >= 0.0f && value <= kMaxDisplayTimingSampleMs;
 }
 
-ImU32 ProfilingRenderer::GetGroupColor(const std::string& groupName)
+static int ScaleToUiInt(float value)
 {
-	auto it = groupColorMap.find(groupName);
-	if (it != groupColorMap.end())
-		return it->second;
+	return std::max(1, static_cast<int>(std::round(value * Util::GetUIScale())));
+}
 
-	float hue = std::fmod(nextColorIndex * kGoldenRatio, 1.0f);
-	ImU32 color = HslToImU32(hue, kGroupColorSaturation, kGroupColorLightness);
-	groupColorMap[groupName] = color;
-	nextColorIndex++;
-	return color;
+// FNV-1a + a MurmurHash3-style finalizer: a deterministic per-name color that
+// stays stable across sessions and discovery order, unlike an insertion-order
+// counter (which reshuffles colors whenever a new pass is first seen).
+static uint32_t FinalizeHash(uint32_t hash)
+{
+	hash ^= hash >> 16;
+	hash *= 0x7feb352du;
+	hash ^= hash >> 15;
+	hash *= 0x846ca68bu;
+	hash ^= hash >> 16;
+	return hash;
+}
+
+static uint32_t StableHash(std::string_view value)
+{
+	return FinalizeHash(Util::Fnv1a32(value));
+}
+
+static uint32_t MixHash(uint32_t hash, uint32_t salt)
+{
+	hash ^= salt + 0x9e3779b9u + (hash << 6) + (hash >> 2);
+	return FinalizeHash(hash);
+}
+
+static float HashToUnitFloat(uint32_t hash)
+{
+	return static_cast<float>(static_cast<double>(hash) / 4294967296.0);
+}
+
+static float GetColorMarkerExtraWidth()
+{
+	return std::ceil(std::max(6.0f, ImGui::GetTextLineHeight() * 0.65f) + ImGui::GetStyle().ItemInnerSpacing.x);
+}
+
+// Small colored swatch ties a table row to its matching graph segment.
+static void RenderColorMarker(ImU32 color)
+{
+	const float lineHeight = ImGui::GetTextLineHeight();
+	const float markerSize = std::max(6.0f, std::floor(lineHeight * 0.65f));
+	const ImVec2 cursor = ImGui::GetCursorScreenPos();
+	const float markerY = cursor.y + (lineHeight - markerSize) * 0.5f;
+	const ImVec2 markerMin(cursor.x, markerY);
+	const ImVec2 markerMax(cursor.x + markerSize, markerY + markerSize);
+
+	auto* drawList = ImGui::GetWindowDrawList();
+	drawList->AddRectFilled(markerMin, markerMax, color, 2.0f);
+	drawList->AddRect(markerMin, markerMax, ImGui::GetColorU32(ImGuiCol_Border), 2.0f);
+
+	ImGui::Dummy(ImVec2(markerSize, lineHeight));
+	ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+}
+
+static void ReplaceAll(std::string& value, std::string_view from, std::string_view to)
+{
+	if (from.empty())
+		return;
+
+	size_t pos = 0;
+	while ((pos = value.find(from.data(), pos, from.size())) != std::string::npos) {
+		value.replace(pos, from.size(), to.data(), to.size());
+		pos += to.size();
+	}
+}
+
+// Abbreviates common long substrings and truncates so graph legends fit
+// their column instead of being clipped mid-word.
+static std::string BuildProfilerGraphLabel(std::string_view label)
+{
+	std::string result(label.data(), label.size());
+	ReplaceAll(result, "ScreenSpaceShadows", "SSShadows");
+	ReplaceAll(result, "ScreenSpace", "SS");
+	ReplaceAll(result, "CommunityShaders", "CS");
+	ReplaceAll(result, "SubsurfaceScattering", "SSS");
+	ReplaceAll(result, "DynamicResolution", "DynRes");
+	ReplaceAll(result, "Visualization", "Viz");
+	ReplaceAll(result, "Composite", "Comp");
+	ReplaceAll(result, "Dispatch", "Disp");
+	ReplaceAll(result, "Foveated", "Fov");
+	ReplaceAll(result, "Periphery", "Periph");
+	ReplaceAll(result, "Temporal", "Temp");
+	ReplaceAll(result, "Dynamic", "Dyn");
+	ReplaceAll(result, "Resolution", "Res");
+	ReplaceAll(result, "Upscaling", "Upscale");
+	ReplaceAll(result, "Render", "Rnd");
+	ReplaceAll(result, "Shader", "Shd");
+	ReplaceAll(result, "::", ":");
+
+	constexpr size_t kMaxGraphLabelLength = 34;
+	if (result.size() > kMaxGraphLabelLength)
+		result = result.substr(0, kMaxGraphLabelLength - 2) + "..";
+
+	return result;
+}
+
+static int ComputeGraphLegendWidth(int totalWidth, int minGraphWidth, float widthFraction, int minLegendWidth, int maxLegendWidth)
+{
+	const int reservedGraphWidth = std::min(minGraphWidth, totalWidth);
+	const int availableLegendWidth = std::max(0, totalWidth - reservedGraphWidth);
+	if (availableLegendWidth <= 0)
+		return 0;
+
+	const int desiredLegendWidth = std::clamp(static_cast<int>(totalWidth * widthFraction), minLegendWidth, maxLegendWidth);
+	return std::min(desiredLegendWidth, availableLegendWidth);
+}
+
+int ProfilingRenderer::ComputeFeatureGraphLegendWidth(const FeatureTimingData& data, int totalWidth)
+{
+	if (data.entries.empty())
+		return 0;
+
+	const float uiScale = Util::GetUIScale();
+	constexpr float legendTextScale = 0.74f;
+	const float markerAndConnectorWidth = (3.0f + 5.0f + 18.0f + 8.0f + 5.0f) * uiScale;
+	const float textColumnWidth = std::max(
+		48.0f * uiScale,
+		ImGui::CalcTextSize("000.00ms").x * legendTextScale + 5.0f * uiScale);
+	float labelWidth = 0.0f;
+	for (const auto& entry : data.entries) {
+		const auto label = BuildProfilerGraphLabel(entry.label);
+		labelWidth = std::max(labelWidth, ImGui::CalcTextSize(label.c_str()).x * legendTextScale);
+	}
+
+	const int desiredLegendWidth = static_cast<int>(std::ceil(markerAndConnectorWidth + textColumnWidth + labelWidth + 10.0f * uiScale));
+	const int minGraphWidth = ScaleToUiInt(24.0f);
+	const int availableLegendWidth = std::max(0, totalWidth - std::min(minGraphWidth, totalWidth));
+	return std::min(desiredLegendWidth, availableLegendWidth);
+}
+
+static float GetTextColumnWidth(const char* header, const std::vector<std::string>& labels, float extraWidth = 0.0f)
+{
+	float width = ImGui::CalcTextSize(header).x;
+	for (const auto& label : labels)
+		width = std::max(width, ImGui::CalcTextSize(label.c_str()).x);
+
+	return std::ceil(width + ImGui::GetStyle().CellPadding.x * 2.0f + extraWidth);
+}
+
+ImU32 ProfilingRenderer::GetGroupColor(std::string_view groupName)
+{
+	const uint32_t hash = StableHash(groupName);
+	const float hue = HashToUnitFloat(hash);
+	const float saturation = 0.68f + HashToUnitFloat(MixHash(hash, 0xA511E9B3u)) * 0.12f;
+	const float lightness = 0.50f + HashToUnitFloat(MixHash(hash, 0x63D83595u)) * 0.10f;
+	return HslToImU32(hue, saturation, lightness);
 }
 
 uint32_t ProfilingRenderer::ToLegitColor(ImU32 imColor)
@@ -187,12 +304,12 @@ void ProfilingRenderer::RenderTimingModeToggle()
 	}
 }
 
-void ProfilingRenderer::SetupTimingTableColumns(bool includePercentColumn)
+void ProfilingRenderer::SetupTimingTableColumns(float passColumnWidth, bool includePercentColumn)
 {
 	const float scale = Util::GetUIScale();
 	// Timings sort slowest first on the first click, names A to Z.
 	constexpr ImGuiTableColumnFlags metricFlags = ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_PreferSortDescending;
-	ImGui::TableSetupColumn(T("menu.profiling.pass", "Pass"), ImGuiTableColumnFlags_WidthStretch, 3.0f);
+	ImGui::TableSetupColumn(T("menu.profiling.pass", "Pass"), ImGuiTableColumnFlags_WidthFixed, passColumnWidth);
 	ImGui::TableSetupColumn(T("menu.profiling.avg", "Avg"), metricFlags, kTimingTableMetricColumnWidth * scale);
 	ImGui::TableSetupColumn(T("menu.profiling.p95", "P95"), metricFlags, kTimingTableMetricColumnWidth * scale);
 	ImGui::TableSetupColumn(T("menu.profiling.p99", "P99"), metricFlags, kTimingTableMetricColumnWidth * scale);
@@ -200,21 +317,46 @@ void ProfilingRenderer::SetupTimingTableColumns(bool includePercentColumn)
 		ImGui::TableSetupColumn(T("menu.profiling.percent", "%"), metricFlags, kTimingTablePercentColumnWidth * scale);
 }
 
-void ProfilingRenderer::RenderGraph()
+// hasGpu/hasCpu, not activeGpu/activeCpu: a pass that doesn't run every frame
+// (e.g. Skylighting::ProbeUpdate) would otherwise flicker in and out of the
+// view, and the zero-backfilled rolling average already accounts for a
+// missed cycle on its own.
+static bool HasLiveTimingMode(const Profiler::TimerResult& result, bool cpuMode)
+{
+	return cpuMode ? result.hasCpu : result.hasGpu;
+}
+
+static void RenderTaskGraph(ImGuiUtils::ProfilerGraph& graph, Util::GraphSampleGate& gate, const std::vector<legit::ProfilerTask>& tasks, float height, bool showLegend)
+{
+	if (gate.ShouldSample())
+		graph.LoadFrameData(tasks.data(), tasks.size());
+
+	float maxFrameTimeSec = graph.GetPeakFrameTime() * kGraphHeadroomScale;
+	if (maxFrameTimeSec < kMainGraphMinFrameTimeSec)
+		maxFrameTimeSec = kMainGraphMinFrameTimeSec;
+
+	const float uiScale = Util::GetUIScale();
+	const int totalWidth = std::max(1, static_cast<int>(ImGui::GetContentRegionAvail().x));
+	const int legendWidth = showLegend ? ComputeGraphLegendWidth(totalWidth, ScaleToUiInt(100.0f), 0.42f, ScaleToUiInt(280.0f), ScaleToUiInt(420.0f)) : 0;
+	const int graphWidth = std::max(1, totalWidth - legendWidth);
+
+	graph.RenderTimings(static_cast<float>(graphWidth), static_cast<float>(legendWidth), height, 0, maxFrameTimeSec, uiScale);
+}
+
+bool ProfilingRenderer::RenderGraph(float height, bool showLegend)
 {
 	auto& profiler = (*globals::profiler);
-	profiler.KeepActive();
 	const auto& results = profiler.GetResults();
 	bool cpuMode = (timingMode == TimingMode::CPU);
 
 	if (results.empty())
-		return;
+		return false;
 
 	std::vector<legit::ProfilerTask> tasks;
 
 	double accumulated = 0.0;
 	for (const auto& result : results) {
-		if (!result.valid)
+		if (!result.valid || !HasLiveTimingMode(result, cpuMode))
 			continue;
 
 		float timeMs = cpuMode ? result.cpuTimeMs : result.gpuTimeMs;
@@ -225,154 +367,65 @@ void ProfilingRenderer::RenderGraph()
 		task.startTime = accumulated / 1000.0;
 		task.endTime = (accumulated + timeMs) / 1000.0;
 		task.name = result.name;
+		task.displayName = BuildProfilerGraphLabel(result.name);
 		task.color = ToLegitColor(GetGroupColor(groupName));
 		tasks.push_back(task);
 		accumulated += timeMs;
 	}
 
-	if (!tasks.empty())
-		gpuGraph.Render(tasks, kMainGraphLegendWidth, kMainGraphHeight, kMainGraphMinFrameTimeSec);
+	if (tasks.empty())
+		return false;
+
+	RenderTaskGraph(gpuGraph, gpuGraphGate, tasks, height, showLegend);
+	return true;
 }
 
-void ProfilingRenderer::GraphState::Record(const std::vector<legit::ProfilerTask>& tasks)
+void ProfilingRenderer::RenderCompactGraph(float height)
 {
-	if (gate.ShouldSample())
-		graph.LoadFrameData(tasks.data(), tasks.size());
-}
-
-void ProfilingRenderer::GraphState::Render(const std::vector<legit::ProfilerTask>& tasks, float baseLegendWidth, float baseHeight, float minFrameTimeSec)
-{
-	Record(tasks);
-	Draw(baseLegendWidth, baseHeight, minFrameTimeSec);
-}
-
-void ProfilingRenderer::GraphState::Draw(float baseLegendWidth, float baseHeight, float minFrameTimeSec)
-{
-	const float maxFrameTimeSec = std::max(graph.GetPeakFrameTime() * kGraphHeadroomScale, minFrameTimeSec);
-	const auto layout = GetGraphLayout(ImGui::GetContentRegionAvail().x, baseLegendWidth, baseHeight);
-
-	graph.RenderTimings(layout.graphWidth, layout.legendWidth, layout.height, 0, maxFrameTimeSec, layout.uiScale);
-
-	ImGui::Spacing();
-}
-
-void ProfilingRenderer::SelectTab(Tab tab)
-{
-	selectedTab = tab;
-}
-
-void ProfilingRenderer::RenderPage()
-{
-	auto* menu = globals::menu;
-	const auto& palette = menu->GetTheme().StatusPalette;
-	auto& overlay = globals::features::performanceOverlay;
-	auto& profiler = *globals::profiler;
-	// Timed while the page is open, whichever tool is shown, so the Pass Timings card stays current
-	profiler.KeepActive();
-
-	std::array<Util::OptionCardContent, static_cast<size_t>(Tab::Count)> cards{};
-
-	// Pass Timings: GPU time of the last collected frame
-	auto& timingsCard = cards[static_cast<size_t>(Tab::PassTimings)];
-	timingsCard.icon = ICON_TI_CLOCK;
-	timingsCard.title = T("menu.profiling.timings_tab", "Pass Timings");
-	timingsCard.description = T("menu.profiling.timings_blurb", "GPU and CPU time of every Community Shaders render pass.");
-	std::string timingsGpu;
-	std::string timingsCpu;
-	if (profiler.GetResults().empty()) {
-		timingsCard.status = T("menu.profiling.timings_no_data", "No data yet (enter the game world)");
-		timingsCard.statusColor = palette.Disable;
-	} else {
-		float cpuTotalMs = 0.0f;
-		for (const auto& result : profiler.GetResults())
-			if (result.valid)
-				cpuTotalMs += result.cpuTimeMs;
-		const float gpuSmooth = Util::Anim::Approach(ImGui::GetID("##TimingsGpu"), profiler.GetTotalTimeMs(), kTimingSmoothRate);
-		const float cpuSmooth = Util::Anim::Approach(ImGui::GetID("##TimingsCpu"), cpuTotalMs, kTimingSmoothRate);
-		const auto gpuMs = std::format("{:.1f}", gpuSmooth);
-		const auto cpuMs = std::format("{:.1f}", cpuSmooth);
-		timingsGpu = std::vformat(T("menu.profiling.timings_gpu_total", "{} ms GPU"), std::make_format_args(gpuMs));
-		timingsCpu = std::vformat(T("menu.profiling.timings_cpu_total", "{} ms CPU"), std::make_format_args(cpuMs));
-		timingsCard.status = timingsGpu.c_str();
-		timingsCard.statusColor = palette.SuccessColor;
-		timingsCard.status2 = timingsCpu.c_str();
-		timingsCard.status2Color = palette.InfoColor;
+	auto* profiler = globals::profiler;
+	if (!profiler || !profiler->IsUserEnabled()) {
+		ImGui::TextDisabled("%s", T("menu.profiling.disabled", "Profiling is disabled"));
+		return;
 	}
-
-	// Performance Overlay: the corner power button turns the overlay window on or off
-	auto& overlayCard = cards[static_cast<size_t>(Tab::PerformanceOverlay)];
-	overlayCard.icon = MenuIcons::kProfiling;
-	overlayCard.title = T("menu.profiling.overlay_tab", "Performance Overlay");
-	overlayCard.description = T("menu.profiling.overlay_blurb", "FPS, frame time graphs, draw calls, VRAM and A/B testing in an in-game window.");
-	std::string overlayStatus;
-	if (!overlay.loaded) {
-		overlayCard.unavailable = true;
-		if (globals::state->IsFeatureDisabled(overlay.GetShortName())) {
-			overlayCard.status = T("menu.profiling.overlay_disabled_at_boot", "Disabled at boot");
-			overlayCard.statusColor = palette.Disable;
-		} else if (overlay.installed) {
-			overlayCard.status = T("menu.profiling.overlay_restart", "Restart to enable");
-			overlayCard.statusColor = palette.RestartNeeded;
-		} else {
-			overlayCard.status = T("menu.profiling.overlay_not_installed", "Not installed");
-			overlayCard.statusColor = palette.Disable;
-		}
-	} else {
-		const bool on = overlay.IsOverlayVisible();
-		const auto hotkey = Util::Input::KeyIdToString(menu->GetSettings().OverlayToggleKey);
-		overlayStatus = std::vformat(on ? T("menu.profiling.overlay_turn_off", "Turn off ({})") : T("menu.profiling.overlay_turn_on", "Turn on ({})"), std::make_format_args(hotkey));
-		overlayCard.status = on ? T("menu.profiling.overlay_showing", "Showing") : T("menu.profiling.overlay_off", "Off");
-		overlayCard.statusColor = on ? palette.SuccessColor : palette.Disable;
-		overlayCard.cornerIcon = ICON_TI_POWER;
-		overlayCard.cornerActive = on;
-		overlayCard.cornerTooltip = overlayStatus.c_str();
-	}
-
-	// Every card takes the tallest one's height so the row lines up
-	if (ImGui::BeginTable("##ProfilingToolCards", static_cast<int>(Tab::Count), ImGuiTableFlags_SizingStretchSame)) {
-		const float cellWidth = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().CellPadding.x * 2.0f * cards.size()) / cards.size();
-		float height = 0.0f;
-		for (const auto& card : cards)
-			height = std::max(height, Util::OptionCardHeight(card, cellWidth));
-		for (size_t i = 0; i < cards.size(); ++i) {
-			ImGui::TableNextColumn();
-			ImGui::PushID(static_cast<int>(i));
-			const auto tab = static_cast<Tab>(i);
-			const auto click = Util::OptionCard("##ToolCard", cards[i], selectedTab == tab, ImVec2(0.0f, height));
-			if (click != Util::OptionCardClick::None)
-				selectedTab = tab;
-			if (click == Util::OptionCardClick::Action && tab == Tab::PerformanceOverlay)
-				overlay.SetShowInOverlay(!overlay.IsOverlayVisible());
-			ImGui::PopID();
-		}
-		ImGui::EndTable();
-	}
-
-	ImGui::Spacing();
-	ImGui::Separator();
-	ImGui::Spacing();
-
-	switch (selectedTab) {
-	case Tab::PerformanceOverlay:
-		FeatureListRenderer::DrawEmbeddedFeaturePage(&overlay);
-		break;
-	case Tab::PassTimings:
-	default:
-		RenderStatistics();
-		break;
-	}
+	profiler->RequestCapture(timingMode == TimingMode::CPU ? Profiler::CaptureMode::CPU : Profiler::CaptureMode::GPU);
+	if (!RenderGraph(height, false))
+		ImGui::TextDisabled("%s", T("menu.profiling.no_timing_data_world", "No timing data available (enter game world)"));
 }
 
 void ProfilingRenderer::RenderStatistics(bool showTable, bool showModeToggle)
 {
 	auto& profiler = (*globals::profiler);
-	profiler.KeepActive();
+
+	// Only the full profiling page offers the toggle; the overlay-embedded
+	// row (showModeToggle=false) just shows the off-state below rather than
+	// silently re-enabling what the user turned off.
+	if (showModeToggle) {
+		bool enabled = profiler.IsUserEnabled();
+		if (ImGui::Checkbox(T("menu.profiling.enable_profiling", "Enable Profiling"), &enabled))
+			profiler.SetUserEnabled(enabled);
+		ImGui::SameLine();
+		if (Util::Button(T("menu.profiling.clear_timers", "Clear Timers"))) {
+			profiler.ClearTimers();
+			cachedGroups.clear();
+			cachedTotalAvgMs = 0.0f;
+			cachedMaxAvgMs = 0.0f;
+			cachedMaxP95Ms = 0.0f;
+			cachedMaxP99Ms = 0.0f;
+			timeSinceLastUpdate = 0.0f;
+		}
+	}
+
+	if (!profiler.IsUserEnabled()) {
+		ImGui::TextDisabled("%s", T("menu.profiling.disabled", "Profiling is disabled"));
+		return;
+	}
 
 	bool cpuMode = (timingMode == TimingMode::CPU);
 	if (showModeToggle) {
 		RenderTimingModeToggle();
 		cpuMode = (timingMode == TimingMode::CPU);
 	}
+	profiler.RequestCapture(cpuMode ? Profiler::CaptureMode::CPU : Profiler::CaptureMode::GPU);
 
 	float currentTime = static_cast<float>(ImGui::GetTime());
 	float deltaTime = currentTime - lastFrameTime;
@@ -382,54 +435,7 @@ void ProfilingRenderer::RenderStatistics(bool showTable, bool showModeToggle)
 	if (timeSinceLastUpdate >= kStatsRefreshSeconds) {
 		timeSinceLastUpdate = 0.0f;
 
-		cachedGroups.clear();
-		cachedTotalAvgMs = 0.0f;
-		cachedTotalP95Ms = 0.0f;
-		cachedTotalP99Ms = 0.0f;
-		cachedMaxAvgMs = 0.0f;
-		cachedMaxP95Ms = 0.0f;
-		cachedMaxP99Ms = 0.0f;
-		std::unordered_map<std::string, size_t> groupIndex;
-
-		for (const auto& result : profiler.GetStatistics()) {
-			if (!result.valid)
-				continue;
-
-			float avg = cpuMode ? result.cpuAvgMs : result.avgMs;
-			float p95 = cpuMode ? result.cpuP95Ms : result.p95Ms;
-			float p99 = cpuMode ? result.cpuP99Ms : result.p99Ms;
-
-			cachedTotalAvgMs += avg;
-			cachedTotalP95Ms += p95;
-			cachedTotalP99Ms += p99;
-
-			auto pos = result.name.find("::");
-			if (pos != std::string::npos) {
-				std::string groupName = result.name.substr(0, pos);
-				std::string passLabel = result.name.substr(pos + 2);
-
-				auto it = groupIndex.find(groupName);
-				if (it == groupIndex.end()) {
-					groupIndex[groupName] = cachedGroups.size();
-					cachedGroups.push_back({ groupName, 0, 0, 0 });
-				}
-
-				auto& group = cachedGroups[groupIndex[groupName]];
-				group.totalAvgMs += avg;
-				group.totalP95Ms += p95;
-				group.totalP99Ms += p99;
-				group.passes.push_back({ passLabel, avg, p95, p99 });
-			} else {
-				groupIndex[result.name] = cachedGroups.size();
-				cachedGroups.push_back({ result.name, avg, p95, p99 });
-			}
-		}
-
-		for (const auto& group : cachedGroups) {
-			cachedMaxAvgMs = std::max(cachedMaxAvgMs, group.totalAvgMs);
-			cachedMaxP95Ms = std::max(cachedMaxP95Ms, group.totalP95Ms);
-			cachedMaxP99Ms = std::max(cachedMaxP99Ms, group.totalP99Ms);
-		}
+		UpdateStatistics(cpuMode);
 	}
 
 	if (cachedGroups.empty()) {
@@ -437,17 +443,24 @@ void ProfilingRenderer::RenderStatistics(bool showTable, bool showModeToggle)
 		return;
 	}
 
-	RenderGraph();
+	RenderGraph(kMainGraphHeight * Util::GetUIScale(), true);
+	ImGui::Spacing();
 
 	if (showTable) {
-		float availHeight = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing();
+		std::vector<std::string> passLabels;
+		passLabels.reserve(cachedGroups.size());
+		for (const auto& group : cachedGroups) {
+			passLabels.push_back(group.name);
+			for (const auto& pass : group.passes)
+				passLabels.push_back(pass.label);
+		}
+		const float passColumnWidth = GetTextColumnWidth(T("menu.profiling.pass", "Pass"), passLabels,
+			GetColorMarkerExtraWidth() + ImGui::GetTreeNodeToLabelSpacing() + ImGui::GetStyle().IndentSpacing);
 
 		if (ImGui::BeginTable("##Profiler", 5,
-				ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX | ImGuiTableFlags_ScrollY |
-					ImGuiTableFlags_Sortable | ImGuiTableFlags_SortTristate,
-				ImVec2(0.0f, availHeight))) {
-			ImGui::TableSetupScrollFreeze(0, 1);
-			SetupTimingTableColumns(true);
+				ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_PadOuterX |
+					ImGuiTableFlags_Sortable | ImGuiTableFlags_SortTristate)) {
+			SetupTimingTableColumns(passColumnWidth, true);
 			ImGui::TableHeadersRow();
 
 			// Groups sort among themselves and each group's passes within it. No
@@ -499,13 +512,16 @@ void ProfilingRenderer::RenderStatistics(bool showTable, bool showModeToggle)
 					ImGui::SetNextItemOpen(true);
 				}
 
+				const ImU32 groupColor = GetGroupColor(group.name);
 				if (group.passes.empty()) {
+					RenderColorMarker(groupColor);
 					ImGui::TreeNodeEx(group.name.c_str(), ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen);
 					groupContextMenu(group.name);
 					metricCells(group.totalAvgMs, group.totalP95Ms, group.totalP99Ms);
 					continue;
 				}
 
+				RenderColorMarker(groupColor);
 				const bool open = ImGui::TreeNodeEx(group.name.c_str(), 0);
 				groupContextMenu(group.name);
 				metricCells(group.totalAvgMs, group.totalP95Ms, group.totalP99Ms);
@@ -521,6 +537,7 @@ void ProfilingRenderer::RenderStatistics(bool showTable, bool showModeToggle)
 					const auto& pass = *passRow;
 					ImGui::TableNextRow();
 					ImGui::TableNextColumn();
+					RenderColorMarker(groupColor);
 					ImGui::TreeNodeEx(pass.label.c_str(), ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen);
 					metricCells(pass.avgMs, pass.p95Ms, pass.p99Ms);
 				}
@@ -531,101 +548,276 @@ void ProfilingRenderer::RenderStatistics(bool showTable, bool showModeToggle)
 	}
 }
 
-ProfilingRenderer::FeatureTimings ProfilingRenderer::CollectFeatureTimings(const std::string& featurePrefix, GraphState& state)
+// Rebuilds a TimerResult's rolling history into a compact, oldest-first
+// sample array so a Total row can sum actual per-frame samples instead of
+// summing each pass's own percentile (percentile(A)+percentile(B) overstates
+// percentile(A+B)).
+template <size_t SampleCount>
+static uint32_t CollectDisplayTimingSamples(const Profiler::TimerResult& result, bool cpuMode, std::array<float, SampleCount>& samples)
 {
-	auto& profiler = (*globals::profiler);
-	const bool cpuMode = (timingMode == TimingMode::CPU);
-	const auto prefix = GetFeatureTimerPrefix(featurePrefix);
+	samples.fill(0.0f);
 
-	const double currentTime = ImGui::GetTime();
-	if (state.lastStatisticsUpdate < 0.0 || currentTime - state.lastStatisticsUpdate >= kStatsRefreshSeconds) {
-		state.statistics.clear();
-		for (const auto& result : profiler.GetStatistics(prefix))
-			state.statistics.insert_or_assign(result.name, PassStatistics{ result.avgMs, result.p95Ms, result.p99Ms, result.cpuAvgMs, result.cpuP95Ms, result.cpuP99Ms });
-		state.lastStatisticsUpdate = currentTime;
-	}
+	const uint32_t historyCount = cpuMode ? result.cpuHistoryCount : result.historyCount;
+	if (historyCount == 0)
+		return 0;
 
-	FeatureTimings timings;
-	for (const auto& r : profiler.GetResults()) {
-		if (!IsFeatureTimerResult(r, prefix))
+	std::array<float, SampleCount> collectedSamples{};
+	uint32_t sampleCount = 0;
+	for (uint32_t offset = 0; offset < historyCount && sampleCount < SampleCount; ++offset) {
+		const uint32_t historyIndex = historyCount - 1 - offset;
+		const float sample = cpuMode ?
+		                         result.GetCpuHistorySample(historyIndex) :
+		                         result.GetHistorySample(historyIndex);
+		if (!IsDisplayTimingSampleValid(sample))
 			continue;
-		const float timeMs = cpuMode ? r.cpuTimeMs : r.gpuTimeMs;
-		// Show a new pass's current sample until the next statistics refresh.
-		float avg = timeMs;
-		float p95 = timeMs;
-		float p99 = timeMs;
-		if (const auto cached = state.statistics.find(r.name); cached != state.statistics.end()) {
-			const auto& statistics = cached->second;
-			avg = cpuMode ? statistics.cpuAvgMs : statistics.avgMs;
-			p95 = cpuMode ? statistics.cpuP95Ms : statistics.p95Ms;
-			p99 = cpuMode ? statistics.cpuP99Ms : statistics.p99Ms;
-		}
-		timings.entries.push_back({ r.name.substr(prefix.size()), timeMs, avg, p95, p99 });
-		timings.totalAvgMs += avg;
-		timings.totalP95Ms += p95;
-		timings.totalP99Ms += p99;
-		timings.maxAvgMs = std::max(timings.maxAvgMs, avg);
-		timings.maxP95Ms = std::max(timings.maxP95Ms, p95);
-		timings.maxP99Ms = std::max(timings.maxP99Ms, p99);
+
+		collectedSamples[SampleCount - 1 - sampleCount] = sample;
+		sampleCount++;
 	}
-	return timings;
+
+	const auto sourceOffset = SampleCount - sampleCount;
+	for (uint32_t i = 0; i < sampleCount; ++i)
+		samples[i] = collectedSamples[sourceOffset + i];
+
+	return sampleCount;
 }
 
-std::vector<legit::ProfilerTask> ProfilingRenderer::BuildFeatureTasks(const std::string& featurePrefix, const FeatureTimings& timings)
+template <size_t SampleCount>
+static float GetSortedPercentile(const std::array<float, SampleCount>& samples, uint32_t sampleCount, float percentile)
+{
+	if (sampleCount == 0)
+		return 0.0f;
+
+	const float idx = (percentile / 100.0f) * static_cast<float>(sampleCount - 1);
+	const uint32_t lo = static_cast<uint32_t>(idx);
+	const uint32_t hi = std::min(lo + 1, sampleCount - 1);
+	const float frac = idx - static_cast<float>(lo);
+	return samples[lo] * (1.0f - frac) + samples[hi] * frac;
+}
+
+struct DisplayTimingStats
+{
+	float avgMs = 0.0f;
+	float p95Ms = 0.0f;
+	float p99Ms = 0.0f;
+};
+
+template <size_t SampleCount>
+static DisplayTimingStats ComputeDisplayTimingStats(std::array<float, SampleCount> samples, uint32_t sampleCount)
+{
+	DisplayTimingStats stats;
+	if (sampleCount == 0)
+		return stats;
+
+	float sum = 0.0f;
+	for (uint32_t i = 0; i < sampleCount; ++i)
+		sum += samples[i];
+
+	stats.avgMs = sum / static_cast<float>(sampleCount);
+	std::sort(samples.begin(), samples.begin() + sampleCount);
+	stats.p95Ms = GetSortedPercentile(samples, sampleCount, 95.0f);
+	stats.p99Ms = GetSortedPercentile(samples, sampleCount, 99.0f);
+	return stats;
+}
+
+// Accumulates several passes' per-frame samples (aligned to the same ring
+// position -- relies on each Profiler source pushing exactly one sample per
+// timer per cycle) so a feature's Total row can compute avg/P95/P99 from
+// the actual summed-per-frame series, not from summing each pass's own stats.
+template <size_t SampleCount>
+struct DisplayTimingSampleAccumulator
+{
+	void Add(const std::array<float, SampleCount>& sourceSamples, uint32_t sourceSampleCount)
+	{
+		if (sourceSampleCount == 0)
+			return;
+
+		sampleCount = std::max(sampleCount, sourceSampleCount);
+		const auto sampleOffset = SampleCount - sourceSampleCount;
+		for (uint32_t i = 0; i < sourceSampleCount; ++i)
+			samples[sampleOffset + i] += sourceSamples[i];
+	}
+
+	[[nodiscard]] DisplayTimingStats GetStats() const
+	{
+		if (sampleCount == 0)
+			return {};
+
+		std::array<float, SampleCount> compactSamples{};
+		const auto sampleOffset = SampleCount - sampleCount;
+		for (uint32_t i = 0; i < sampleCount; ++i)
+			compactSamples[i] = samples[sampleOffset + i];
+
+		return ComputeDisplayTimingStats(compactSamples, sampleCount);
+	}
+
+	std::array<float, SampleCount> samples{};
+	uint32_t sampleCount = 0;
+};
+
+void ProfilingRenderer::UpdateStatistics(bool cpuMode)
+{
+	cachedGroups.clear();
+	cachedTotalAvgMs = 0.0f;
+	cachedMaxAvgMs = 0.0f;
+	cachedMaxP95Ms = 0.0f;
+	cachedMaxP99Ms = 0.0f;
+	std::unordered_map<std::string, size_t> groupIndex;
+	std::unordered_map<std::string, DisplayTimingSampleAccumulator<Profiler::kHistorySize>> groupSamples;
+
+	for (const auto& result : globals::profiler->GetStatistics()) {
+		if (!result.valid || !HasLiveTimingMode(result, cpuMode))
+			continue;
+
+		std::array<float, Profiler::kHistorySize> samples{};
+		const uint32_t sampleCount = CollectDisplayTimingSamples(result, cpuMode, samples);
+		const auto separator = result.name.find("::");
+		const auto groupName = result.name.substr(0, separator);
+		const auto [it, inserted] = groupIndex.try_emplace(groupName, cachedGroups.size());
+		if (inserted)
+			cachedGroups.push_back({ groupName, 0.0f, 0.0f, 0.0f, {} });
+		if (separator != std::string::npos) {
+			cachedGroups[it->second].passes.push_back({ result.name.substr(separator + 2),
+				cpuMode ? result.cpuAvgMs : result.avgMs,
+				cpuMode ? result.cpuP95Ms : result.p95Ms,
+				cpuMode ? result.cpuP99Ms : result.p99Ms });
+		}
+		groupSamples[groupName].Add(samples, sampleCount);
+	}
+
+	for (auto& group : cachedGroups) {
+		const auto stats = groupSamples.at(group.name).GetStats();
+		group.totalAvgMs = stats.avgMs;
+		group.totalP95Ms = stats.p95Ms;
+		group.totalP99Ms = stats.p99Ms;
+		cachedTotalAvgMs += stats.avgMs;
+		cachedMaxAvgMs = std::max(cachedMaxAvgMs, stats.avgMs);
+		cachedMaxP95Ms = std::max(cachedMaxP95Ms, stats.p95Ms);
+		cachedMaxP99Ms = std::max(cachedMaxP99Ms, stats.p99Ms);
+	}
+}
+
+ProfilingRenderer::FeatureTimingData ProfilingRenderer::CollectFeatureTimingData(const std::string& featurePrefix, bool cpuMode)
+{
+	FeatureTimingData data;
+	DisplayTimingSampleAccumulator<kDisplayedRollingFrameCount> totalSamples;
+	const auto prefix = GetFeatureTimerPrefix(featurePrefix);
+	for (const auto& r : globals::profiler->GetResults()) {
+		if (!IsFeatureTimerResult(r, prefix) || !HasLiveTimingMode(r, cpuMode))
+			continue;
+
+		std::array<float, kDisplayedRollingFrameCount> samples{};
+		const uint32_t sampleCount = CollectDisplayTimingSamples(r, cpuMode, samples);
+		if (sampleCount == 0)
+			continue;
+
+		const auto stats = ComputeDisplayTimingStats(samples, sampleCount);
+		std::string label = r.name.substr(prefix.size());
+		float timeMs = cpuMode ? r.cpuTimeMs : r.gpuTimeMs;
+		data.entries.push_back({ label, r.name, timeMs, stats.avgMs, stats.p95Ms, stats.p99Ms });
+		data.maxAvg = std::max(data.maxAvg, stats.avgMs);
+		data.maxP95 = std::max(data.maxP95, stats.p95Ms);
+		data.maxP99 = std::max(data.maxP99, stats.p99Ms);
+		totalSamples.Add(samples, sampleCount);
+	}
+
+	const auto totalStats = totalSamples.GetStats();
+	data.totalAvg = totalStats.avgMs;
+	data.totalP95 = totalStats.p95Ms;
+	data.totalP99 = totalStats.p99Ms;
+	data.maxAvg = std::max(data.maxAvg, data.totalAvg);
+	data.maxP95 = std::max(data.maxP95, data.totalP95);
+	data.maxP99 = std::max(data.maxP99, data.totalP99);
+
+	return data;
+}
+
+const ProfilingRenderer::FeatureTimingData& ProfilingRenderer::GetFeatureTimings(const std::string& featurePrefix)
+{
+	auto& state = featureGraphs[featurePrefix];
+	const int frame = ImGui::GetFrameCount();
+	if (state.dataFrame != frame) {
+		const bool cpuMode = (timingMode == TimingMode::CPU);
+		globals::profiler->RequestCapture(cpuMode ? Profiler::CaptureMode::CPU : Profiler::CaptureMode::GPU, GetFeatureTimerPrefix(featurePrefix));
+		state.data = CollectFeatureTimingData(featurePrefix, cpuMode);
+		state.dataFrame = frame;
+	}
+	return state.data;
+}
+
+void ProfilingRenderer::RecordFeatureTimingGraph(const FeatureTimingData& data, ImGuiUtils::ProfilerGraph& graph, Util::GraphSampleGate& gate)
 {
 	std::vector<legit::ProfilerTask> tasks;
-	tasks.reserve(timings.entries.size());
+	tasks.reserve(data.entries.size());
 	double accumulated = 0.0;
-	for (const auto& e : timings.entries) {
+	for (const auto& e : data.entries) {
 		legit::ProfilerTask task;
 		task.startTime = accumulated / 1000.0;
 		task.endTime = (accumulated + e.timeMs) / 1000.0;
 		task.name = e.label;
-		task.color = ToLegitColor(GetGroupColor(featurePrefix + "::" + e.label));
+		task.displayName = BuildProfilerGraphLabel(e.label);
+		task.color = ToLegitColor(GetGroupColor(e.colorKey));
 		tasks.push_back(task);
 		accumulated += e.timeMs;
 	}
-	return tasks;
+	if (!tasks.empty() && gate.ShouldSample())
+		graph.LoadFrameData(tasks.data(), tasks.size());
 }
 
-std::string ProfilingRenderer::FeatureCostChipLabel(const FeatureTimings& timings)
+void ProfilingRenderer::DrawFeatureTimingGraph(const FeatureTimingData& data, ImGuiUtils::ProfilerGraph& graph, float graphHeight)
+{
+	float maxFrameTimeSec = graph.GetPeakFrameTime() * kGraphHeadroomScale;
+	if (maxFrameTimeSec < kFeatureGraphMinFrameTimeSec)
+		maxFrameTimeSec = kFeatureGraphMinFrameTimeSec;
+
+	const float uiScale = Util::GetUIScale();
+	const int totalWidth = std::max(1, static_cast<int>(ImGui::GetContentRegionAvail().x));
+	const int legendWidth = ComputeFeatureGraphLegendWidth(data, totalWidth);
+	const int graphWidth = std::max(1, totalWidth - legendWidth);
+
+	graph.RenderTimings(static_cast<float>(graphWidth), static_cast<float>(legendWidth), graphHeight * uiScale, 0, maxFrameTimeSec, uiScale);
+}
+
+std::string ProfilingRenderer::FeatureCostChipLabel(const FeatureTimingData& data)
 {
 	const bool cpuMode = (timingMode == TimingMode::CPU);
 	return std::format("{} {}", cpuMode ? T("menu.profiling.cpu", "CPU") : T("menu.profiling.gpu", "GPU"),
-		Util::FormatMilliseconds(timings.totalAvgMs));
+		Util::FormatMilliseconds(data.totalAvg));
 }
 
 float ProfilingRenderer::MeasureFeatureCostChip(const std::string& featurePrefix)
 {
-	if (!HasFeatureTimers(featurePrefix))
+	const bool popupOpen = ImGui::IsPopupOpen(kFeatureTimersPopup);
+	if (!globals::profiler || !globals::profiler->IsUserEnabled() || (!popupOpen && !IsFeatureProfilingAvailable(featurePrefix)))
 		return 0.0f;
 
-	const auto timings = CollectFeatureTimings(featurePrefix, featureGraphs[featurePrefix]);
-	if (timings.entries.empty())
+	const auto& data = GetFeatureTimings(featurePrefix);
+	if (data.entries.empty() && !popupOpen)
 		return 0.0f;
 
 	MenuFonts::FontRoleGuard subtext(Menu::FontRole::Subtext);
-	return BrowserUI::MeasureChip(FeatureCostChipLabel(timings).c_str(), true);
+	return BrowserUI::MeasureChip(FeatureCostChipLabel(data).c_str(), true);
 }
 
 bool ProfilingRenderer::RenderFeatureCostChip(const std::string& featurePrefix, float rightLimit)
 {
-	if (!HasFeatureTimers(featurePrefix))
+	const bool popupOpen = ImGui::IsPopupOpen(kFeatureTimersPopup);
+	if (!globals::profiler || !globals::profiler->IsUserEnabled() || (!popupOpen && !IsFeatureProfilingAvailable(featurePrefix)))
 		return false;
 
 	auto& state = featureGraphs[featurePrefix];
-	const auto timings = CollectFeatureTimings(featurePrefix, state);
-	if (timings.entries.empty())
+	const auto& data = GetFeatureTimings(featurePrefix);
+	if (data.entries.empty() && !popupOpen)
 		return false;
 	// Recorded whether or not the popover is open, so it opens on a filled history.
-	state.Record(BuildFeatureTasks(featurePrefix, timings));
+	const bool cpuMode = (timingMode == TimingMode::CPU);
+	RecordFeatureTimingGraph(data, cpuMode ? state.cpuGraph : state.gpuGraph, cpuMode ? state.cpuGate : state.gpuGate);
 
 	const auto& theme = globals::menu->GetTheme();
-	const std::string label = FeatureCostChipLabel(timings);
-	const ImVec4 costColor = Util::GetThresholdColor(timings.totalAvgMs, ThemeManager::Constants::FEATURE_COST_GOOD_MS,
+	const std::string label = FeatureCostChipLabel(data);
+	const ImVec4 costColor = Util::GetThresholdColor(data.totalAvg, ThemeManager::Constants::FEATURE_COST_GOOD_MS,
 		ThemeManager::Constants::FEATURE_COST_WARNING_MS, theme.StatusPalette.SuccessColor, theme.StatusPalette.Warning, theme.StatusPalette.Error);
 
-	const char* popupId = "##FeatureProfilingPopover";
 	{
 		MenuFonts::FontRoleGuard subtext(Menu::FontRole::Subtext);
 		if (ImGui::GetCursorScreenPos().x + BrowserUI::MeasureChip(label.c_str(), true) > rightLimit)
@@ -633,15 +825,15 @@ bool ProfilingRenderer::RenderFeatureCostChip(const std::string& featurePrefix, 
 		const ImVec4 secondary = Util::Colors::GetSecondary();
 		ImGui::PushStyleColor(ImGuiCol_Text, secondary);
 		if (BrowserUI::Chip("##FeatureCost", label.c_str(), Icons::TI(MenuIcons::kProfiling), &costColor))
-			ImGui::OpenPopup(popupId);
+			ImGui::OpenPopup(kFeatureTimersPopup);
 		ImGui::PopStyleColor();
 	}
 	// The popover already shows everything the tooltip would.
-	if (!ImGui::IsPopupOpen(popupId)) {
+	if (!ImGui::IsPopupOpen(kFeatureTimersPopup)) {
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::TextUnformatted(T("menu.profiling.cost_chip_tooltip", "Average time this feature's passes take each frame. Click for the breakdown."));
 			if (ImGui::BeginTable("##FeatureCostTooltip", 2, ImGuiTableFlags_SizingFixedFit)) {
-				for (const auto& e : timings.entries) {
+				for (const auto& e : data.entries) {
 					ImGui::TableNextRow();
 					ImGui::TableNextColumn();
 					ImGui::TextUnformatted(e.label.c_str());
@@ -655,47 +847,55 @@ bool ProfilingRenderer::RenderFeatureCostChip(const std::string& featurePrefix, 
 
 	const float popoverWidth = ThemeManager::Constants::FEATURE_PROFILING_POPOVER_WIDTH * Util::GetUIScale();
 	ImGui::SetNextWindowSizeConstraints(ImVec2(popoverWidth, 0.0f), ImVec2(popoverWidth, FLT_MAX));
-	if (ImGui::BeginPopup(popupId)) {
+	if (ImGui::BeginPopup(kFeatureTimersPopup)) {
 		{
 			MenuFonts::FontRoleGuard body(Menu::FontRole::Body);
-			RenderFeatureTimersPopover(featurePrefix, state, timings);
+			RenderFeatureTimersPopover(featurePrefix, state, data);
 		}
 		ImGui::EndPopup();
 	}
 	return true;
 }
 
-void ProfilingRenderer::RenderFeatureTimersPopover(const std::string& featurePrefix, GraphState& state, const FeatureTimings& timings)
+void ProfilingRenderer::RenderFeatureTimersPopover(const std::string& featurePrefix, FeatureGraphState& state, const FeatureTimingData& data)
 {
 	Util::SeparatorTextWithFont(GetGroupDisplayName(featurePrefix).c_str(), Menu::FontRole::Subheading);
 	RenderTimingModeToggle();
 
-	state.Draw(kFeatureGraphLegendWidth, kFeatureGraphHeight, kFeatureGraphMinFrameTimeSec);
+	const bool cpuMode = (timingMode == TimingMode::CPU);
+	DrawFeatureTimingGraph(data, cpuMode ? state.cpuGraph : state.gpuGraph, kFeatureGraphHeight);
+	ImGui::Spacing();
 
 	if (ImGui::BeginTable("##FeatureTimers", 4, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX | ImGuiTableFlags_Sortable | ImGuiTableFlags_SortTristate)) {
-		SetupTimingTableColumns(false);
+		std::vector<std::string> passLabels;
+		passLabels.reserve(data.entries.size() + 1);
+		for (const auto& e : data.entries)
+			passLabels.push_back(e.label);
+		passLabels.emplace_back(T("menu.profiling.total", "Total"));
+		SetupTimingTableColumns(GetTextColumnWidth(T("menu.profiling.pass", "Pass"), passLabels, GetColorMarkerExtraWidth()), false);
 		ImGui::TableHeadersRow();
 
-		// The Total row stays last whatever the order.
-		std::vector<const FeatureTimerEntry*> rows;
-		rows.reserve(timings.entries.size());
-		for (const auto& e : timings.entries)
+		// The Total row is rendered separately below and stays last regardless of sort order.
+		std::vector<const FeatureTimingEntry*> rows;
+		rows.reserve(data.entries.size());
+		for (const auto& e : data.entries)
 			rows.push_back(&e);
 		Util::SortTableRows(rows, Util::ReadTableSortSpec(),
-			TimingRowSorts<FeatureTimerEntry>([](const FeatureTimerEntry& a_entry) -> const std::string& { return a_entry.label; },
-				[](const FeatureTimerEntry& a_entry) { return std::array{ a_entry.avgMs, a_entry.p95Ms, a_entry.p99Ms }; }));
+			TimingRowSorts<FeatureTimingEntry>([](const FeatureTimingEntry& a_entry) -> const std::string& { return a_entry.label; },
+				[](const FeatureTimingEntry& a_entry) { return std::array{ a_entry.avgMs, a_entry.p95Ms, a_entry.p99Ms }; }));
 
-		for (const FeatureTimerEntry* row : rows) {
+		for (const FeatureTimingEntry* row : rows) {
 			const auto& e = *row;
 			ImGui::TableNextRow();
 			ImGui::TableNextColumn();
-			ImGui::Text("%s", e.label.c_str());
+			RenderColorMarker(GetGroupColor(e.colorKey));
+			ImGui::TextUnformatted(e.label.c_str());
 			ImGui::TableNextColumn();
-			TextHeat("%.3f", e.avgMs, timings.maxAvgMs);
+			TextHeat("%.3f", e.avgMs, data.maxAvg);
 			ImGui::TableNextColumn();
-			TextHeat("%.3f", e.p95Ms, timings.maxP95Ms);
+			TextHeat("%.3f", e.p95Ms, data.maxP95);
 			ImGui::TableNextColumn();
-			TextHeat("%.3f", e.p99Ms, timings.maxP99Ms);
+			TextHeat("%.3f", e.p99Ms, data.maxP99);
 		}
 
 		ImGui::TableNextRow();
@@ -703,11 +903,11 @@ void ProfilingRenderer::RenderFeatureTimersPopover(const std::string& featurePre
 		const auto totalColor = globals::menu->GetTheme().StatusPalette.InfoColor;
 		ImGui::TextColored(totalColor, "%s", T("menu.profiling.total", "Total"));
 		ImGui::TableNextColumn();
-		ImGui::TextColored(totalColor, "%.3f", timings.totalAvgMs);
+		ImGui::TextColored(totalColor, "%.3f", data.totalAvg);
 		ImGui::TableNextColumn();
-		ImGui::TextColored(totalColor, "%.3f", timings.totalP95Ms);
+		ImGui::TextColored(totalColor, "%.3f", data.totalP95);
 		ImGui::TableNextColumn();
-		ImGui::TextColored(totalColor, "%.3f", timings.totalP99Ms);
+		ImGui::TextColored(totalColor, "%.3f", data.totalP99);
 
 		ImGui::EndTable();
 	}
@@ -743,22 +943,25 @@ void ProfilingRenderer::RenderOverlayGroupToggle(const std::string& group)
 void ProfilingRenderer::OpenProfilingPage(const std::string& group)
 {
 	focusGroup = group;
-	selectedTab = Tab::PassTimings;
-	FeatureListRenderer::RequestPage(MenuPageIds::kProfiling);
+	globals::menu->SelectFeatureMenu(std::string(MenuPageIds::kProfiling), "profiling");
 }
 
 void ProfilingRenderer::RenderOverlayGraph()
 {
 	auto& profiler = (*globals::profiler);
-	profiler.KeepActive();
-	const auto& overlay = globals::features::performanceOverlay;
+	if (!profiler.IsUserEnabled()) {
+		ImGui::TextDisabled("%s", T("menu.profiling.disabled", "Profiling is disabled"));
+		return;
+	}
 	const bool cpuMode = (timingMode == TimingMode::CPU);
+	profiler.RequestCapture(cpuMode ? Profiler::CaptureMode::CPU : Profiler::CaptureMode::GPU);
+	const auto& overlay = globals::features::performanceOverlay;
 
 	bool anyTimers = false;
 	std::vector<legit::ProfilerTask> tasks;
 	double accumulated = 0.0;
 	for (const auto& result : profiler.GetResults()) {
-		if (!result.valid)
+		if (!result.valid || !HasLiveTimingMode(result, cpuMode))
 			continue;
 		anyTimers = true;
 		const std::string groupName = GetGroupName(result.name);
@@ -770,6 +973,7 @@ void ProfilingRenderer::RenderOverlayGraph()
 		task.startTime = accumulated / 1000.0;
 		task.endTime = (accumulated + timeMs) / 1000.0;
 		task.name = result.name;
+		task.displayName = BuildProfilerGraphLabel(result.name);
 		task.color = ToLegitColor(GetGroupColor(groupName));
 		tasks.push_back(task);
 		accumulated += timeMs;
@@ -783,14 +987,15 @@ void ProfilingRenderer::RenderOverlayGraph()
 		ImGui::TextDisabled("%s", T("menu.profiling.all_groups_hidden", "Every render pass is hidden. Pick some in the Performance Overlay settings."));
 		return;
 	}
-	overlayGraph.Render(tasks, kMainGraphLegendWidth, kMainGraphHeight, kMainGraphMinFrameTimeSec);
+	RenderTaskGraph(overlayGraph, overlayGraphGate, tasks, kMainGraphHeight * Util::GetUIScale(), true);
 }
 
 std::vector<std::string> ProfilingRenderer::GetActiveGroups()
 {
-	globals::profiler->KeepActive();
+	auto& profiler = (*globals::profiler);
+	profiler.RequestCapture(timingMode == TimingMode::CPU ? Profiler::CaptureMode::CPU : Profiler::CaptureMode::GPU);
 	std::vector<std::string> groups;
-	for (const auto& result : globals::profiler->GetResults()) {
+	for (const auto& result : profiler.GetResults()) {
 		if (!result.valid)
 			continue;
 		auto group = GetGroupName(result.name);
@@ -815,13 +1020,16 @@ std::string ProfilingRenderer::GetGroupName(std::string_view timerName)
 	return std::string(pos != std::string_view::npos ? timerName.substr(0, pos) : timerName);
 }
 
-bool ProfilingRenderer::HasFeatureTimers(const std::string& featurePrefix)
+bool ProfilingRenderer::IsFeatureProfilingAvailable(const std::string& featurePrefix)
 {
-	const auto prefix = GetFeatureTimerPrefix(featurePrefix);
-	globals::profiler->KeepActive();
-	const auto& results = globals::profiler->GetResults();
+	if (!globals::profiler)
+		return false;
+	if (GpuPassCapabilities::Contains(featurePrefix))
+		return true;
 
-	return std::ranges::any_of(results, [&prefix](const auto& result) {
+	const auto prefix = GetFeatureTimerPrefix(featurePrefix);
+	const auto& results = globals::profiler->GetResults();
+	return std::any_of(results.begin(), results.end(), [&](const auto& result) {
 		return IsFeatureTimerResult(result, prefix);
 	});
 }

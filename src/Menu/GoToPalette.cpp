@@ -399,10 +399,10 @@ namespace GoToPalette
 				ImGui::EndDisabled();
 				const ImVec2 buttonMax = ImGui::GetItemRectMax();
 				FeatureListRenderer::DrawFilterDot(buttonMin, buttonMax);
-				Util::HoverTip(T("menu.palette.sort_tooltip", "Sort and filter features"));
+				Util::HoverTip(T("menu.palette.sort_tooltip", "Filter features"));
 				ImGui::PopStyleVar();
 				ImGui::SetNextWindowPos(ImVec2(buttonMax.x, buttonMax.y + style.ItemSpacing.y), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
-				FeatureListRenderer::RenderSortPopup(kSortPopupId);
+				FeatureListRenderer::RenderFilterPopup(kSortPopupId);
 			}
 
 			ImGui::SetCursorScreenPos(ImVec2(fieldMin.x, fieldMax.y + Constants::PALETTE_GAP * scale));

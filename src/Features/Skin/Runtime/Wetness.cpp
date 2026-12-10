@@ -1,6 +1,7 @@
 #include "Features/Skin.h"
 #include "Globals.h"
 #include "State.h"
+#include "Utils/MathUtils.h"
 #include <cmath>
 
 // By PO3
@@ -73,18 +74,17 @@ float4 Skin::GetWetness(RE::BSGeometry* geometry)
 		const float temporaryStamina = actor->GetActorValueModifier(RE::ACTOR_VALUE_MODIFIER::kTemporary, RE::ActorValue::kStamina);
 		const float maxStamina = std::max(permanentStamina + temporaryStamina, 1.0f);
 		const float staminaPercentage = actor->IsDead() ? 1.0f : (stamina / maxStamina);
-		// The two sliders are independent, so order them before building the ramp.
 		const float sweatStart = std::max(settings.StartSweat, settings.FullSweat);
 		const float sweatFull = std::min(settings.StartSweat, settings.FullSweat);
 		const float sweatRange = sweatStart - sweatFull;
-		wetness.x = (sweatRange < 1e-5f)              ? 0.0f :
-		            (staminaPercentage >= sweatStart) ? 0.0f :
-		            (staminaPercentage <= sweatFull)  ? 1.0f :
-		                                                (sweatStart - staminaPercentage) / sweatRange;
+		wetness.x = (std::abs(sweatRange) < Util::kNormalizedRangeEpsilon) ? 0.0f :
+		            (staminaPercentage >= sweatStart)                      ? 0.0f :
+		            (staminaPercentage <= sweatFull)                       ? 1.0f :
+		                                                                     (sweatStart - staminaPercentage) / sweatRange;
 		if (actor->IsInWater()) {
 			wetness.y = 2.0f;
 			const float waterHeight = GetWaterHeight(userData, actor->GetPosition());
-			wetness.w = std::max(0.0f, waterHeight - positionZ);
+			wetness.w = std::max(cached.wetness.w, waterHeight - positionZ);
 		} else {
 			wetness.y = 0.0f;
 			wetness.w = 0.0f;
@@ -102,29 +102,19 @@ float4 Skin::GetWetness(RE::BSGeometry* geometry)
 			}
 			wetness.x = cached.wetness.x;
 
+			constexpr float kWaterWetnessMagnitude = 2.0f;
 			if (cached.wetness.y < wetness.y) {
 				cached.wetness.y = wetness.y;
-				if (cached.wetness.w < wetness.w) {
-					cached.wetness.w = wetness.w;
-				} else {
-					wetness.w = cached.wetness.w;
-				}
 			} else if (cached.wetness.y > wetness.y) {
-				cached.wetness.y -= *globals::game::deltaTime / fadeTime;
+				cached.wetness.y -= kWaterWetnessMagnitude * *globals::game::deltaTime / fadeTime;
 				cached.wetness.y = std::max(cached.wetness.y, 0.0f);
 				wetness.y = cached.wetness.y;
 				if (wetness.y == 0.0f) {
 					wetness.w = 0.0f;
-					cached.wetness.w = 0.0f;
-				} else if (cached.wetness.w < wetness.w) {
-					cached.wetness.w = wetness.w;
 				} else {
+					// Hold the last known water depth while drying instead of snapping to 0 the instant water is left.
 					wetness.w = cached.wetness.w;
 				}
-			} else if (cached.wetness.w < wetness.w) {
-				cached.wetness.w = wetness.w;
-			} else {
-				wetness.w = cached.wetness.w;
 			}
 			cached.wetness = wetness;
 		}

@@ -1,5 +1,10 @@
 #pragma once
 
+#include "CSEditor/FormEditSources.h"
+#include "SceneEntryDraft.h"
+#include "ScenePresetPauses.h"
+#include "Utils/SettingsControl.h"
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -16,6 +21,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 using json = nlohmann::json;
@@ -185,6 +191,7 @@ public:
 		// A transition this build cannot honor is dropped from the entry but kept in the template,
 		// so a document authored by another implementation round-trips with its field intact.
 		bool retainSerializedTransition = false;
+		bool operator==(const SettingEntry&) const = default;
 	};
 
 	/** @brief Removes the user's entries, leaving the overwrites. @return How many were removed. */
@@ -253,6 +260,9 @@ public:
 		bool clearScreenshots = false;
 		std::map<std::string, json> baselines;
 		std::set<std::string> replaceBaselines;
+		std::optional<std::set<std::string>> selectedSceneSettings;
+		std::optional<EntrySource> sceneSource;
+		std::optional<std::vector<FormEditSources::FormEdit>> recordFiles;
 		std::map<std::string, bool> disableAtBoot;
 	};
 
@@ -290,9 +300,15 @@ public:
 
 	/// Check if any scene settings are active for a given feature
 	bool HasActiveSettingsForFeature(const std::string& featureShortName) const;
+	/** @brief Whether the current environment has applied or resumable settings for this feature. */
+	bool HasCurrentSceneSettingsForFeature(const std::string& featureShortName) const;
+	/** @brief Whether scene application is temporarily paused for this feature. */
+	bool IsFeaturePaused(const std::string& featureShortName) const;
+	/** @brief Pauses or resumes this feature without changing saved scene entries. */
+	void SetFeaturePaused(const std::string& featureShortName, bool paused);
 	/// Whether a feature has any entry authored anywhere, in effect here or not.
 	bool HasAnySceneEntriesForFeature(const std::string& featureShortName) const;
-	/** @brief Whether the scene layer currently applies a value at this address that differs from the base. */
+	/** @brief Whether the scene layer currently supplies this address, including a value equal to its base. */
 	bool IsActiveSceneSetting(std::string_view featureShortName,
 		std::string_view settingPath, std::string_view settingKey) const;
 	bool IsActiveSceneSetting(const std::string& featureShortName,
@@ -323,13 +339,16 @@ public:
 
 	// --- Persistence ---
 
+	/** @brief Whether the standalone scene pages have preset pause previews awaiting Save. */
+	bool HasPendingPresetPauses() const { return presetPauses != savedPresetPauses; }
+
 	/// Commits a user edit: runs the CS editor's automatic save, which writes SceneManager.json.
 	void SaveAllUserSettings();
 
 	/// Writes all user data (interior, TOD, weather, location) to unified SceneManager.json, unless it
 	/// matches what was last written. Only SaveManager calls this; everything else goes through
 	/// SaveAllUserSettings.
-	void WriteUserSettings();
+	bool WriteUserSettings(bool savePresetPauses = false);
 
 	/** @brief Replaces one scene type's overwrite entries with those found in the active pack. */
 	void DiscoverOverwrites(SceneType type);
@@ -337,6 +356,8 @@ public:
 	/// Re-reads every overwrite file from disk, replacing the mod layer. User entries are untouched.
 	/// Picks up files an export just wrote, and drops entries whose file is gone.
 	void ReloadOverwrites();
+	/** @brief Reloads personal and preset scenes after validating the personal document. */
+	bool ReloadSceneSettings();
 
 	/// Discover weather-specific overwrite files from Weather/{SPID}/ folders.
 	void DiscoverWeatherOverwrites();
@@ -392,6 +413,11 @@ public:
 	}
 	/** @brief Set and persist the user's value, clamped to the control's range; nullopt hands it back to the preset. */
 	void SetTransitionControl(TransitionControl control, std::optional<float> value, bool deferSave = false);
+	/// Returns the active preset value for this transition, when supplied.
+	std::optional<float> GetPresetTransitionControl(TransitionControl control) const
+	{
+		return activePresetMetadata ? activePresetMetadata->transitionControls[static_cast<size_t>(control)] : std::nullopt;
+	}
 	/** @brief Linear progress in 0..1 eased toward smootherstep by the Ease control. */
 	float EaseTransition(float linear) const;
 
@@ -570,14 +596,8 @@ public:
 	// --- Generic Scene Copy ---
 
 	/// Identifies one physical persisted setting.
-	struct SettingIdentity
-	{
-		std::string featureShortName;
-		std::vector<std::string> settingPath;
-		std::string settingKey;
-
-		auto operator<=>(const SettingIdentity&) const = default;
-	};
+	using SettingIdentity = SettingsControl::SettingIdentity;
+	using SettingSelection = std::optional<std::set<SettingIdentity>>;
 
 	/// Kind of scene context participating in a copy or authoring operation.
 	enum class SceneContextType : std::uint8_t
@@ -598,6 +618,68 @@ public:
 		std::string locationFormKey;
 
 		auto operator<=>(const SceneContextId&) const = default;
+	};
+
+	struct ContextEditSnapshot
+	{
+		SceneEntryDraft<SettingEntry>::Selection entries;
+		ScenePresetPauses::Changes presetPauses;
+		std::optional<bool> mode;
+		bool locationAuthored = false;
+		bool operator==(const ContextEditSnapshot&) const = default;
+	};
+	/** @brief Captures only the selected feature and period for toolbar undo. */
+	ContextEditSnapshot CaptureContextEdit(const std::string& feature, const SceneContextId& context) const;
+	/** @brief Restores a toolbar undo step without switching the live preview. */
+	void RestoreContextEdit(const std::string& feature, const SceneContextId& context, const ContextEditSnapshot& snapshot);
+	/** @brief Opens or resumes a retained edit of one feature in one scene context. */
+	bool BeginContextEdit(const std::string& featureShortName, const SceneContextId& context);
+	/** @brief Suspends the preview while retaining its unsaved entries. */
+	void SuspendContextEdit();
+	/** @brief Removes the active preview and retains its unsaved edits for this game session. */
+	void ParkContextEdit();
+	/** @brief Whether any open or hidden toolbar holds unsaved scene edits. */
+	bool HasAnyPendingContextEdit() const { return !parkedContextEdits.empty() || HasPendingContextEdit(); }
+	/** @brief Commits the retained entries only after their atomic write succeeds. */
+	bool SaveContextEdit();
+	/** @brief Restores saved entries and invalidates the retained draft. */
+	void DiscardContextEdit();
+	/** @brief Whether a retained edit has changes that have not been explicitly saved. */
+	bool HasPendingContextEdit() const;
+	/** @brief Whether this feature owns the retained scene edit. */
+	bool IsContextEditing(std::string_view featureShortName) const;
+	/** @brief Whether the retained draft currently supplies the live scene entries. */
+	bool IsContextEditPreviewActive() const { return contextEdit && contextEdit->entries.IsActive(); }
+	/** @brief Whether an unsaved retained draft owns this feature and period. */
+	bool IsContextEditTarget(const SceneContextId& context, std::string_view featureShortName) const;
+	/** @brief Whether a hidden toolbar holds unsaved edits for this feature and period. */
+	bool IsParkedContextEditTarget(const SceneContextId& context, std::string_view featureShortName) const;
+	/** @brief Whether an unsaved retained draft owns this weather or location's shared period mode. */
+	bool IsContextEditModeTarget(const SceneContextId& context) const;
+
+	/** @brief Isolates settings callbacks until the replica's feature UI returns. */
+	class ReplicaSettingsGuard
+	{
+	public:
+		ReplicaSettingsGuard(Feature& feature, const SceneContextId& context);
+		~ReplicaSettingsGuard();
+		ReplicaSettingsGuard(const ReplicaSettingsGuard&) = delete;
+		ReplicaSettingsGuard& operator=(const ReplicaSettingsGuard&) = delete;
+		/** @brief Whether the feature's settings were captured before drawing. */
+		bool IsValid() const { return active; }
+		/** @brief Restores direct writes and routes eligible changes into the selected scene context. */
+		bool Finish();
+
+	private:
+		void RestoreSettings();
+		SceneSettingsManager* manager;
+		Feature& feature;
+		SceneContextId context;
+		json originalSettings;
+		std::uint64_t originalSceneValueRevision = 0;
+		bool active = false;
+		bool completed = false;
+		bool restored = false;
 	};
 
 	/// Whether a context can store entries per time-of-day period. Interior cannot.
@@ -672,7 +754,30 @@ public:
 		bool paused = false;
 		/// The source leaves this destination user entry's address unset, so an overwrite removes it.
 		bool removes = false;
+		std::optional<float> transitionSeconds;
+		SceneContextId source;
 	};
+
+	/// Source selections are ordered by the time the source was checked.
+	struct CopyRequest
+	{
+		SceneContextId source;
+		SceneContextId destination;
+		SettingSelection selection;
+		bool allSourcePeriods = false;
+		bool initializeEmptyModes = false;
+	};
+
+	struct PreparedCopy
+	{
+		SceneContextId destination;
+		std::vector<CopyCandidate> candidates;
+		bool initializeMode = false;
+	};
+
+	/// Resolves ordered requests against saved values before any destination changes.
+	std::vector<PreparedCopy> PrepareCopyBatch(std::span<const CopyRequest> requests, std::optional<EntrySource> layer,
+		std::string_view featureShortName = {}, const CopyFeatureFilter& features = {}) const;
 
 	/// Aggregate result of one transactional copy.
 	struct CopyResult
@@ -683,22 +788,51 @@ public:
 		size_t incompatible = 0;
 		bool hadConflicts = false;
 		bool cancelled = false;
+		bool blockedByPendingEdit = false;
 
 		/// Return whether the operation changed the destination.
 		bool Changed() const { return copied != 0 || overwritten != 0; }
 	};
 
 	/// Return non-empty contexts that contain compatible data for a destination.
-	std::vector<CopySource> GetCopySources(const SceneContextId& destination) const;
+	std::vector<CopySource> GetCopySources(const std::optional<SceneContextId>& destination, std::string_view featureShortName = {},
+		std::optional<EntrySource> sourceLayer = std::nullopt) const;
+	/// List saved values from an explicit source layer for the standalone copy picker.
+	std::vector<CopyCandidate> GetCopySourceSettings(const SceneContextId& source, EntrySource sourceLayer, bool allSourcePeriods = false) const;
 	/// Return every context a source can copy compatible data into, including pages with no
 	/// settings yet: every weather and known location, not just the ones already authored.
-	std::vector<CopySource> GetCopyDestinations(const SceneContextId& source) const;
+	std::vector<CopySource> GetCopyDestinations(const SceneContextId& source, std::string_view featureShortName = {},
+		std::optional<EntrySource> sourceLayer = std::nullopt, const SettingSelection& selection = std::nullopt,
+		bool allSourcePeriods = false, bool initializeEmptyModes = false) const;
 	/// Inspect the settings and conflicts in a proposed copy without mutating state.
 	std::vector<CopyCandidate> GetCopyCandidates(const SceneContextId& source,
-		const SceneContextId& destination) const;
-	/// Copy one source into several destinations as one mutation: one revision bump, one save, one reapply.
+		const SceneContextId& destination, std::string_view featureShortName = {}, const SettingSelection& selection = std::nullopt,
+		std::optional<EntrySource> sourceLayer = std::nullopt, bool allSourcePeriods = false) const;
+	/// Copy settings as one validated mutation and one save/reapply operation.
+	CopyResult CopySettings(const SceneContextId& source, const SceneContextId& destination,
+		CopyConflictPolicy conflictPolicy, std::string_view featureShortName = {});
+	/// Copy into several destinations in one save, optionally matching source periods and initializing empty scenes.
 	CopyResult CopySettingsBatch(const SceneContextId& source, std::span<const SceneContextId> destinations,
-		CopyConflictPolicy conflictPolicy, const CopyFeatureFilter& features = {});
+		CopyConflictPolicy conflictPolicy, std::string_view featureShortName = {}, const SettingSelection& selection = std::nullopt,
+		std::optional<EntrySource> sourceLayer = std::nullopt, bool allSourcePeriods = false,
+		bool initializeEmptyModes = false, const CopyFeatureFilter& features = {});
+	/// Applies one prepared snapshot with pending-edit protection across all destinations.
+	CopyResult ApplyCopyBatch(std::span<const PreparedCopy> copies, CopyConflictPolicy policy);
+	struct PresetSceneSetting
+	{
+		std::string key;
+		SceneContextId context;
+		SettingEntry entry;
+		std::optional<bool> timeOfDayEnabled;
+	};
+	/** @brief Stable selection key shared by the preset browser and exporter. */
+	static std::string GetSceneExportKey(const SceneContextId& context, const SettingEntry& entry);
+	/** @brief Reads compatible scene settings from an installed preset, including inactive legacy imports. */
+	std::vector<PresetSceneSetting> GetPresetSceneSettings(const std::string& packId) const;
+	/** @brief Lists the effective scene values the upstream exporter would bake. */
+	std::vector<PresetSceneSetting> GetSceneExportSettings(std::optional<EntrySource> source = std::nullopt);
+	/** @brief Copies selected preset settings into the matching personal scene contexts. */
+	CopyResult CopyPresetSceneSettings(const std::string& packId, std::span<const std::string> selected, CopyConflictPolicy policy);
 	/// Name one context the way the copy source list spells it.
 	std::string GetSceneContextDisplayName(const SceneContextId& context) const;
 
@@ -720,6 +854,8 @@ public:
 	/// Validate and update a group of context entries before applying any of them.
 	void UpdateContextEntryValues(const SceneContextId& context,
 		std::span<const EntryValueUpdate> updates, bool deferSave = false);
+	/** @brief Applies detached User Settings values as one scene edit, or validates them without changing the scene. */
+	bool ApplyContextUserValues(const SceneContextId& context, const std::map<SettingIdentity, json>& values, bool validateOnly = false);
 	/// Keeps a deferred save out of reach for another delay, so a drag held still does not write the
 	/// file mid-gesture. Nothing pending means nothing to hold.
 	void HoldDeferredSceneChanges();
@@ -735,10 +871,12 @@ public:
 	/// Clears a tombstone at an address, restoring whatever the lower layers supply.
 	void ClearContextTombstone(const SceneContextId& context, const std::string& featureShortName,
 		const std::vector<std::string>& settingPath, const std::string& settingKey);
-	/// Toggle the paused state of one context entry.
-	void TogglePauseContextEntry(const SceneContextId& context, size_t index);
+	/// Toggle one entry's pause state; installed-file pauses are session-only.
+	void TogglePauseContextEntry(const SceneContextId& context, size_t index, bool featureToolbar = false);
 	/// Revert one context entry's value to its originalValue.
 	void RevertContextEntryToDefault(const SceneContextId& context, size_t index);
+	/// Resolves the value beneath an entry, or the original value of a flat user entry.
+	std::optional<json> ResolveContextEntryDefault(const SceneContextId& context, const SettingEntry& entry);
 
 	/// Entries stored for one context, unfiltered by period. Empty when the context holds none.
 	std::span<const SettingEntry> GetContextEntries(const SceneContextId& context) const;
@@ -812,18 +950,24 @@ public:
 	{
 		size_t total = 0;
 		size_t paused = 0;
+		size_t presetSettings = 0;
 
 		/** @brief Whether every entry is paused; false for an empty context. */
 		bool AllPaused() const { return total != 0 && paused == total; }
 	};
 
 	/// Count the user entries belonging to one context, and how many of them are paused.
-	ContextEntrySummary GetContextUserEntrySummary(const SceneContextId& context) const;
-	/// Pause or resume every user entry in a context as one save.
-	void SetContextEntriesPaused(const SceneContextId& context, bool paused);
+	ContextEntrySummary GetContextUserEntrySummary(const SceneContextId& context, std::string_view featureShortName = {}, const SettingSelection& selection = std::nullopt) const;
+	/** @brief Summarizes a feature's saved scene settings for picker markers and filtering. */
+	ContextEntrySummary GetFeatureSceneSummary(std::string_view featureShortName, const SceneContextId& context, bool matchPeriod = true, const SettingSelection& selection = std::nullopt) const;
+	/** @brief Summarizes a feature across every target of one scene type. */
+	ContextEntrySummary GetFeatureSceneSummary(std::string_view featureShortName, SceneContextType type, const SettingSelection& selection = std::nullopt) const;
+	/// Pauses selected user entries or previews preset pauses until Save.
+	void SetContextEntriesPaused(const SceneContextId& context, bool paused, std::string_view featureShortName = {},
+		const SettingSelection& selection = std::nullopt, EntrySource source = EntrySource::User, bool featureToolbar = false);
 	/// Remove every user entry in a context as one save. Mod-authored overwrites are left alone,
 	/// as are raw entries this session could not resolve to a loaded feature.
-	void ClearContextEntries(const SceneContextId& context);
+	void ClearContextEntries(const SceneContextId& context, std::string_view featureShortName = {}, const SettingSelection& selection = std::nullopt);
 
 	/// Whether any user entry exists in any context, tombstones included.
 	bool HasAnyUserEntries() const;
@@ -831,6 +975,54 @@ public:
 	/** @brief Drops every user entry in every context, tombstones included.
 	 *  Suppressed mod values come back. Unresolved raw entries are left in the document. */
 	void ClearAllUserEntries();
+
+	/** @brief A scene category, optionally narrowed to one weather or location across all saved periods. */
+	struct EntryLayerScope
+	{
+		std::optional<SceneContextType> type;
+		std::optional<SceneContextId> target;
+		std::optional<TimeOfDayPeriod> period;
+		std::string feature;
+		SettingSelection selection;
+	};
+
+	enum class RestoreSource
+	{
+		Defaults,
+		Preset
+	};
+	/// Whether a scene setting belongs to the selected feature, period and control scope.
+	static bool IsInEntryScope(const SettingEntry& entry, const EntryLayerScope& scope);
+	/// Returns whether any setting in the selected source and scope matches.
+	bool AnySceneSetting(const EntryLayerScope& scope, EntrySource source, const std::function<bool(const SettingEntry&)>& predicate);
+	/// Visits installed values in the selected scene scope without changing them.
+	void VisitPresetSettings(const EntryLayerScope& scope, const std::function<void(const SettingEntry&)>& visit);
+	/// The feature's factory value for a setting valid in this scene.
+	std::optional<json> GetSceneDefault(const SettingEntry& entry) const;
+	/// Restores defaults for the selected User Settings through the normal scene save path.
+	void RestoreSceneDefaults(const EntryLayerScope& scope);
+
+	/** @brief Loaded files affected by a layer export or deletion. */
+	struct EntryLayerFileResult
+	{
+		enum class Error
+		{
+			None,
+			PendingEdit,
+			DataUnavailable,
+			InvalidName
+		};
+		size_t written = 0;
+		size_t failed = 0;
+		Error error = Error::None;
+	};
+
+	/** @brief Counts one source layer within the selected scene scope. */
+	ContextEntrySummary GetEntryLayerSummary(EntrySource source, const EntryLayerScope& scope);
+	/** @brief Pauses a scoped layer; installed-file pauses last until the next reload. */
+	void SetEntryLayerPaused(EntrySource source, bool paused, const EntryLayerScope& scope);
+	/** @brief Deletes scoped user entries or only the exact loaded backing files of installed entries. */
+	EntryLayerFileResult DeleteEntryLayer(EntrySource source, const EntryLayerScope& scope);
 
 	/// Enables location discovery once Skyrim form data is guaranteed to be available.
 	void OnDataLoaded();
@@ -964,19 +1156,23 @@ public:
 		std::map<RE::FormID, WeatherSceneConfig> weatherSceneConfigs;
 		std::map<std::string, LocationSceneConfig> locationSceneConfigs;
 		TransitionControlValues userTransitionControls;
+		ScenePresetPauses::State presetPauses;
+		std::optional<std::pair<SceneContextId, std::string>> presetPauseOwner;
 		json document;
 
-		bool operator==(const UserSettingsSnapshot& other) const { return document == other.document; }
+		bool operator==(const UserSettingsSnapshot& other) const
+		{
+			return document == other.document && presetPauses == other.presetPauses;
+		}
 	};
 
 	/** @brief Copies the user's scene settings, for undo. */
 	UserSettingsSnapshot CaptureUserSettings();
-
 	/** @brief Puts back scene settings CaptureUserSettings copied, then saves and reapplies them. */
 	void RestoreUserSettings(const UserSettingsSnapshot& snapshot);
 
 	/** @brief Whether an edit is waiting on the deferred save, or a failed save is being retried. */
-	bool HasUnsavedChanges() const { return deferredSceneChangesPending; }
+	bool HasUnsavedChanges() const { return deferredSceneChangesPending || HasAnyPendingContextEdit() || HasPendingPresetPauses(); }
 
 protected:
 	SceneSettingsManager();
@@ -991,6 +1187,12 @@ private:
 	std::map<SceneType, std::vector<json>> unresolvedUserEntries;
 	std::uint64_t entryPresentationRevision = 0;
 	json preservedUserSettingsRoot = json::object();
+	ScenePresetPauses::State savedPresetPauses;
+	ScenePresetPauses::State presetPauses;
+	static ScenePresetPauses::Key GetPresetPauseKey(const SettingEntry& entry);
+	bool SetPresetEntryPaused(SettingEntry& entry, bool paused, bool featureToolbar);
+	void ApplyPresetPauses(std::span<SettingEntry> sourceEntries) const;
+	void ApplyPresetPauses();
 	bool userSettingsDocumentLoaded = false;
 	bool userSettingsDocumentWritable = true;
 	Util::OnceFlag userSettingsWriteBlockedWarning;
@@ -1012,6 +1214,26 @@ private:
 	static constexpr int kMaxDeferredSaveRetries = 5;
 
 	std::atomic<bool> queuedLoadingTransition = false;
+	struct ContextEdit
+	{
+		SceneContextId context;
+		std::string feature;
+		std::vector<SettingIdentity> previewAddresses;
+		SceneEntryDraft<SettingEntry> entries;
+		ScenePresetPauses::Changes presetPauseChanges;
+		std::optional<bool> savedMode;
+		std::optional<bool> workingMode;
+		bool savedLocationAuthored = false;
+		bool workingLocationAuthored = false;
+		json savedDocument;
+		bool saving = false;
+	};
+	std::optional<ContextEdit> contextEdit;
+	std::map<std::pair<std::string, SceneContextId>, ContextEdit> parkedContextEdits;
+	/** @brief Current user-selected periodic mode; empty for an inherited or aperiodic mode. */
+	std::optional<bool> GetContextUserMode(const SceneContextId& context) const;
+	/** @brief Replaces only the user mode without writing or reapplying. */
+	void RestoreContextUserMode(const SceneContextId& context, std::optional<bool> mode);
 
 	/// Float epsilon - changes smaller than this skip the LoadSettings call.
 	static constexpr float kBlendEpsilon = 1e-3f;
@@ -1025,6 +1247,7 @@ private:
 	static constexpr float kLocationTransitionTickInterval = 1.0f / 30.0f;
 
 	int sceneLayerSuspendDepth = 0;
+	std::size_t replicaApplyDepth = 0;
 
 	// --- Per-Weather Scene storage ---
 	std::map<RE::FormID, WeatherSceneConfig> weatherSceneConfigs;
@@ -1097,6 +1320,7 @@ private:
 	/// A base snapshot was refused while settings showed defaults; the resolve reruns once that ends.
 	bool baselineSnapshotDeferred = false;
 	bool resolverSuspended = false;
+	std::set<std::string> featurePauseStates;
 	bool activeEntryCacheDirty = true;
 	bool hasActiveSceneEntries = false;
 	std::uint32_t lastUpdateFrame = std::numeric_limits<std::uint32_t>::max();
@@ -1197,8 +1421,9 @@ private:
 	/** @brief Loads location overwrites and user settings once game data is ready; false until then. */
 	bool TryEnsureLocationDataLoaded();
 	/** @brief The SceneManager.json document the user's settings amount to, over the preserved one.
-	 *  @param weatherLoaded, locationLoaded Whether those sections' data is loaded, and so can be written. */
-	json BuildUserSettingsDocument(bool weatherLoaded, bool locationLoaded);
+	 *  @param weatherLoaded, locationLoaded Whether those sections' data is loaded, and so can be written.
+	 *  @param snapshot Copied logical settings for undo; null reads the manager's live state. */
+	json BuildUserSettingsDocument(bool weatherLoaded, bool locationLoaded, const UserSettingsSnapshot* snapshot = nullptr);
 	/** @brief Discovers weather overwrites and loads the weather user settings. */
 	void LoadWeatherData();
 	/** @brief The weather's config, created empty when it has none. */
@@ -1216,7 +1441,7 @@ private:
 	RE::FormID GetEffectivePreviousWeatherId(const RE::Sky* sky, float weatherLerp) const;
 	/** @brief Samples the sky's current and outgoing weather and their blend factor. */
 	WeatherBlend GetWeatherBlend() const;
-	/** @brief The time-of-day layer's value for one period, user over overwrite, else the base value. */
+	/** @brief The time-of-day layer's effective value for one period, or the base value. */
 	json GetTimeOfDayPeriodFallbackValue(const json& baseValue, const std::string& featureShortName,
 		const std::vector<std::string>& settingPath, const std::string& settingKey, int periodIndex) const;
 
@@ -1249,7 +1474,7 @@ private:
 	 *  @param timeOfDayEnabled Selects the per-period set; otherwise each flat entry fills every period.
 	 *  @param type The scene type whose whitelist the entries are judged by. */
 	void CollectPeriodValueGroups(const std::vector<SettingEntry>& sourceEntries, bool timeOfDayEnabled,
-		SceneType type, PeriodSettingMap& values) const;
+		SceneType type, PeriodSettingMap& values, std::map<SettingAddress, float>* transitionDurations = nullptr) const;
 	/** @brief Time-of-day values grouped by address, cached per scene value revision. */
 	const PeriodSettingMap& BuildTimeOfDayValueGroups() const;
 	/** @brief One weather's values grouped by address, cached per scene value revision. */
@@ -1274,6 +1499,8 @@ private:
 	void ResolveTimeOfDaySettings(ResolvedSettingMap& resolved, const PeriodSettingMap& values) const;
 	/** @brief Blends current and outgoing weather over the time-of-day values. */
 	void ResolveWeatherSettings(ResolvedSettingMap& resolved, const PeriodSettingMap& timeOfDayValues) const;
+	/** @brief Previews only the retained feature through its selected context's existing resolver layers. */
+	void ApplyContextEditPreview(ResolvedSettingMap& resolved, bool interior);
 	/** @brief Walks the chain into flat overrides and per-period values, narrowest link winning. */
 	void ResolveLocationSettings(ResolvedSettingMap& resolved, PeriodSettingMap& periodValues,
 		const std::vector<LocationTarget>& locationTargets, bool collectTransitionDurations);
@@ -1286,12 +1513,7 @@ private:
 	/** @brief Records the entry's transition duration, or the global one, for its address. */
 	void RecordLocationTransitionDuration(const SettingEntry& entry, const SettingAddress& address,
 		std::map<SettingAddress, float>& transitionDurations) const;
-	/** @brief Writes one source's resolvable entries over resolved; a tombstone erases its address, so the
-	 *  layers beneath show through. */
-	void OverlayEntries(ResolvedSettingMap& resolved, const std::vector<SettingEntry>& sourceEntries,
-		SceneType type, EntrySource source,
-		std::map<SettingAddress, float>* transitionDurations = nullptr) const;
-	/// Overlay both sources, shipped overwrites first so user entries win.
+	/// Applies flat User Settings, presets and explicit suppressions in priority order.
 	void OverlayAllEntries(ResolvedSettingMap& resolved, const std::vector<SettingEntry>& sourceEntries,
 		SceneType type, std::map<SettingAddress, float>* transitionDurations = nullptr) const;
 	/** @brief The time-of-day value a weather entry stacks on; a flat entry uses the current period. */
@@ -1315,7 +1537,7 @@ private:
 		std::string_view formKey, std::optional<EntrySource> selectedSource = std::nullopt);
 
 	// --- Generic Scene Copy ---
-	/// The entry that wins for each setting in a context, user over overwrite.
+	/// The entry that wins for each setting in a context.
 	using EffectiveContextEntries = std::map<SettingIdentity, const SettingEntry*>;
 	/** @brief Whether the context's fields are consistent with its type. */
 	static bool IsValidSceneContext(const SceneContextId& context);
@@ -1323,11 +1545,20 @@ private:
 	static bool IsSameSceneContext(const SceneContextId& lhs, const SceneContextId& rhs);
 	/** @brief The winning entry per setting in one context; exports retain tombstones. */
 	static EffectiveContextEntries BuildEffectiveContextEntries(
-		const std::vector<SettingEntry>& contextEntries, const SceneContextId& context, bool includeDeleted = false);
+		const std::vector<SettingEntry>& contextEntries, const SceneContextId& context, bool includeDeleted = false,
+		std::optional<EntrySource> source = std::nullopt, bool includePausedUser = false);
+	/** @brief Resolves an exported scene's mode from its selected source layer. */
+	bool GetSceneExportTimeOfDayEnabled(const SceneContextId& context, std::optional<EntrySource> source) const;
+	/** @brief Whether a copy would read an unsaved preview or overwrite the retained dirty owner. */
+	bool CopyTouchesPendingEdit(const SceneContextId& destination,
+		std::span<const CopyCandidate> candidates, CopyConflictPolicy policy) const;
 	/** @brief The entry list backing a context, null when it has none. */
 	const std::vector<SettingEntry>* GetCopyContextEntries(const SceneContextId& context) const;
 	/** @brief Mutable GetCopyContextEntries, loading weather or location data first. */
 	std::vector<SettingEntry>* GetContextEntriesMut(const SceneContextId& context);
+	/** @brief Visits loaded entry lists once, with all periods retained in each list. */
+	bool VisitEntryLayers(const EntryLayerScope& scope,
+		const std::function<void(const SceneContextId&, std::vector<SettingEntry>&)>& visit);
 	/// As GetContextEntriesMut, but a weather or location context that has no config yet gets one.
 	std::vector<SettingEntry>* EnsureContextEntriesMut(const SceneContextId& context);
 	/** @brief Marks the user document section a context is stored in as needing a rewrite.
@@ -1336,22 +1567,21 @@ private:
 	void MarkContextUserSettingsModified(const SceneContextId& context, bool replaceMalformedEntries);
 	/** @brief One presentation bump, one mark and one save for a mutation spanning a whole context.
 	 *  @param deferSave Holds the save and the resolve until the edit settles. */
-	void CommitContextUserEntryMutation(const SceneContextId& context, bool deferSave = false,
-		bool replaceMalformedEntries = true);
+	void CommitContextUserEntryMutation(const SceneContextId& context, std::string_view feature, bool deferSave = false);
+	/// Whether edits to this feature and context belong to the active in-memory draft.
+	bool PreviewOwns(const SceneContextId& context, std::string_view feature) const;
 	/// The value a fresh entry pins: the layers beneath the context, or the feature's own value where
 	/// the context stacks on nothing.
 	std::optional<json> CaptureContextValue(const SceneContextId& context, const SettingAddress& address);
-	/// The value an entry reverts to: what it was created with, or, where the entry stacks on lower
-	/// layers, whatever those supply now.
-	std::optional<json> ResolveContextEntryDefault(const SceneContextId& context, const SettingEntry& entry);
 	/** @brief The source's winning entries, each checked for compatibility and conflict with the destination. */
 	std::vector<CopyCandidate> BuildCopyCandidates(const SceneContextId& source,
-		const SceneContextId& destination) const;
-	/// Deferring the commit lets a fan-out over the periods land as one save.
-	CopyResult CopySettingsToContext(const SceneContextId& source, const SceneContextId& destination,
-		CopyConflictPolicy conflictPolicy, bool deferCommit, const CopyFeatureFilter& features);
+		const SceneContextId& destination, std::string_view featureShortName, std::optional<EntrySource> sourceLayer) const;
+	CopyResult ApplyCopyCandidates(const SceneContextId& destination, std::span<const CopyCandidate> candidates, CopyConflictPolicy policy);
 	/// Whether a context holds entries or is on the user's location list.
 	bool IsSceneContextAuthored(const SceneContextId& context) const;
+	static bool IsNormalSourceScene(const SceneContextId& source, SceneContextId target);
+	/// An empty weather or location with no explicit mode can adopt the mode chosen for a copy.
+	bool CanInitializeCopyMode(const SceneContextId& context) const;
 	/// Whether a context is the live weather or a link of the player's location chain.
 	bool IsCurrentSceneContext(const SceneContextId& context) const;
 	/// Exact: an eased value moves by far less than any tolerance would forgive, and a skipped apply
@@ -1473,6 +1703,9 @@ private:
 	void SuspendSceneLayer();
 	/** @brief Ends one suspend; the outermost drops the cached feature snapshots and re-resolves. */
 	void ResumeSceneLayer();
+	/** @brief Stages validated callback changes before replacing one context's entry list. */
+	bool ApplyReplicaSettingsChanges(Feature& feature, const SceneContextId& context,
+		const json& originalSettings, const json& changedSettings);
 
 	// --- Overwrite discovery helper ---
 	/** @brief Loads every overwrite file in a directory into one scene type, tagged with a period. */

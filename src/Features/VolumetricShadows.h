@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Buffer.h"
+#include "Utils/LazyShader.h"
 
 /** @brief Provides downsampled VSM shadow maps for use by effects like particles and decals. */
 struct VolumetricShadows : Feature
@@ -13,7 +14,6 @@ public:
 	virtual inline std::string_view GetShaderDefineName() override { return "VOLUMETRIC_SHADOWS"; }
 	virtual std::string_view GetCategory() const override { return FeatureCategories::kLighting; }
 	virtual bool IsCore() const override { return true; }
-	/** @brief Indicates this feature appears in the settings menu. */
 	virtual bool IsInMenu() const override { return true; }
 
 	static constexpr uint32_t kSharedShadowMapShaderSlot = 18;
@@ -31,12 +31,10 @@ public:
 	bool HasShaderDefine(RE::BSShader::Type shaderType) override;
 
 	// Compute shaders
-	ID3D11ComputeShader* downsampleShadowMip0CS = nullptr;
-	ID3D11ComputeShader* downsampleShadowMip1CS = nullptr;
-	ID3D11ComputeShader* blurShadowHorizontalCS = nullptr;
-	ID3D11ComputeShader* blurShadowVerticalCS = nullptr;
-
-	ID3D11ShaderResourceView* shadowView = nullptr;
+	Util::LazyShader<ID3D11ComputeShader> downsampleShadowMip0CS;
+	Util::LazyShader<ID3D11ComputeShader> downsampleShadowMip1CS;
+	Util::LazyShader<ID3D11ComputeShader> blurShadowHorizontalCS;
+	Util::LazyShader<ID3D11ComputeShader> blurShadowVerticalCS;
 
 	// Downsampled shadow texture with 2 mip levels
 	ID3D11Texture2D* shadowCopyTexture = nullptr;
@@ -65,14 +63,21 @@ public:
 	virtual void SetupResources() override;
 	/** @brief Releases and recompiles all compute shaders. */
 	virtual void ClearShaderCache() override;
+	/** @brief Compiles (or re-lazily-compiles) the downsample and blur compute shaders. */
+	void CompileComputeShaders();
+	/** @brief Builds the shared VSM copy after directional shadow maps are rendered. */
+	virtual void EarlyPrepass() override;
 
 	/** @brief Copies and downsamples the directional shadow map, then applies Gaussian blur filtering. */
 	void CopyShadowLightData();
+	/** @brief Binds the current shared shadow map for pixel shaders. */
+	void SetShaderResources(ID3D11DeviceContext* a_context);
 
 	virtual void LoadSettings(json& o_json) override;
 	virtual void SaveSettings(json& o_json) override;
 	virtual void RestoreDefaultSettings() override;
 
+	virtual bool SupportsVR() override { return true; }
 	/** @brief Installs the engine hook for binding the shared shadow map SRV. */
 	virtual void PostPostLoad() override;
 

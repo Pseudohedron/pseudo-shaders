@@ -65,14 +65,14 @@ namespace Icons
 
 	[[nodiscard]] inline ImFont* GetFont(GlyphRef glyph) { return GetFont(glyph.family); }
 
-	/** @brief Push the glyph's standalone icon font for the enclosing scope, optionally scaled from its loaded size. */
+	/** @brief Push the glyph's icon font at the active text size and optional relative scale. */
 	class FontGuard
 	{
 	public:
 		explicit FontGuard(Family family, float scale = 1.0f)
 		{
 			if (ImFont* font = GetFont(family)) {
-				ImGui::PushFont(font, font->LegacySize * scale);
+				ImGui::PushFont(font, ImGui::GetStyle().FontSizeBase * scale);
 				pushed_ = true;
 			}
 		}
@@ -100,18 +100,11 @@ namespace Icons
 		return ImGui::CalcTextSize(glyph.utf8);
 	}
 
-	/**
-	 * @brief Top-left pos for AddText that centres the glyph in boxMin+boxSize (current font), pixel-snapped.
-	 * Centres the glyph's ink, measured from the atlas once per glyph and size.
-	 */
-	[[nodiscard]] inline ImVec2 GetCenteredGlyphPos(ImVec2 boxMin, ImVec2 boxSize, const char* utf8Glyph)
+	/** @brief Cached visible glyph bounds in baked-font units. */
+	[[nodiscard]] inline ImVec4 GetGlyphInkBounds(unsigned int c, ImFontBaked* baked)
 	{
-		unsigned int c = 0;
-		if (utf8Glyph && utf8Glyph[0] != '\0')
-			ImTextCharFromUtf8(&c, utf8Glyph, nullptr);
-		ImFontBaked* baked = ImGui::GetFontBaked();
 		if (c == 0 || !baked)
-			return boxMin;
+			return ImVec4(0, 0, 0, 0);
 		const ImFontGlyph* g = baked->FindGlyph(static_cast<ImWchar>(c));  // never null: falls back to the fallback glyph
 
 		// The quad comes from the font's glyph bbox, which can be looser than the ink (Tabler's all start at x=0)
@@ -145,7 +138,22 @@ namespace Icons
 			}
 		}
 
-		const ImVec4& b = ink.box;
+		return ink.box;
+	}
+
+	/**
+	 * @brief Top-left pos for AddText that centres the glyph in boxMin+boxSize (current font), pixel-snapped.
+	 * Centres the glyph's ink, measured from the atlas once per glyph and size.
+	 */
+	[[nodiscard]] inline ImVec2 GetCenteredGlyphPos(ImVec2 boxMin, ImVec2 boxSize, const char* utf8Glyph)
+	{
+		unsigned int c = 0;
+		if (utf8Glyph && utf8Glyph[0] != '\0')
+			ImTextCharFromUtf8(&c, utf8Glyph, nullptr);
+		ImFontBaked* baked = ImGui::GetFontBaked();
+		if (c == 0 || !baked)
+			return boxMin;
+		const ImVec4 b = GetGlyphInkBounds(c, baked);
 		const float scale = ImGui::GetFontSize() / baked->Size;
 		const float x = boxMin.x + (boxSize.x - (b.z - b.x) * scale) * 0.5f - b.x * scale;
 		const float y = boxMin.y + (boxSize.y - (b.w - b.y) * scale) * 0.5f - b.y * scale;
@@ -188,4 +196,5 @@ namespace Icons
 		FontGuard font(glyph);
 		ImGui::TextUnformatted(glyph.utf8);
 	}
+
 }

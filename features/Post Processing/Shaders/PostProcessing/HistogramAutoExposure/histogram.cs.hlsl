@@ -7,6 +7,7 @@
 #include "PostProcessing/HistogramAutoExposure/common.hlsli"
 
 #include "Common/Color.hlsli"
+#include "Common/SceneExposure.hlsli"
 
 RWStructuredBuffer<uint> RWBufferHistogram : register(u0);
 RWStructuredBuffer<float> RWBufferAdaptation : register(u1);
@@ -66,11 +67,12 @@ float4 ComputeBoxBounds(float2 dims)
 
 	// Precompute box bounds
 	float4 boxBounds = ComputeBoxBounds(dims);
+	float2 pixelCoord = pxCoord;
 
 	// Optimized box check using precomputed bounds
 	bool inBox = validSample &&
-	             (float(pxCoord.x) > boxBounds.x) && (float(pxCoord.x) < boxBounds.z) &&
-	             (float(pxCoord.y) > boxBounds.y) && (float(pxCoord.y) < boxBounds.w);
+	             (pixelCoord.x > boxBounds.x) && (pixelCoord.x < boxBounds.z) &&
+	             (pixelCoord.y > boxBounds.y) && (pixelCoord.y < boxBounds.w);
 
 	if (inBox) {
 		float3 color = TexColor[pxCoord].rgb;
@@ -101,19 +103,20 @@ float4 ComputeBoxBounds(float2 dims)
 [numthreads(256, 1, 1)] void CS_Average(uint gidx : SV_GroupIndex) {
 	if (gidx == 0) {
 		float totalWeight = 0.0;
-		[loop] for (uint i = FirstLuminanceBin; i < HistogramBins; ++i)
+		[unroll] for (uint i = FirstLuminanceBin; i < HistogramBins; ++i)
 		{
 			totalWeight += (float)RWBufferHistogram[i];
 		}
 
-		float avgLum = max(1e-5, RWBufferAdaptation[0]);
+		float previousLum = AdaptLerp >= 1.0 ? SceneExposure::kMiddleGrey : max(1e-5, RWBufferAdaptation[0]);
+		float avgLum = previousLum;
 		if (totalWeight > 0.0) {
 			float lowCut = totalWeight * LowPercent;
 			float highCut = totalWeight * HighPercent;
 			float weightedLogLum = 0.0;
 			float keptWeight = 0.0;
 
-			[loop] for (uint bin = FirstLuminanceBin; bin < HistogramBins; ++bin)
+			[unroll] for (uint bin = FirstLuminanceBin; bin < HistogramBins; ++bin)
 			{
 				float binWeight = (float)RWBufferHistogram[bin];
 
@@ -135,12 +138,12 @@ float4 ComputeBoxBounds(float2 dims)
 				avgLum = exp2(weightedLogLum / keptWeight);
 		}
 
-		[loop] for (uint clearBin = 0; clearBin < HistogramBins; ++clearBin)
+		[unroll] for (uint clearBin = 0; clearBin < HistogramBins; ++clearBin)
 		{
 			RWBufferHistogram[clearBin] = 0;
 		}
 
-		float adaptedLum = lerp(max(1e-5, RWBufferAdaptation[0]), avgLum, AdaptLerp);
+		float adaptedLum = lerp(previousLum, avgLum, AdaptLerp);
 		RWBufferAdaptation[0] = adaptedLum;
 	}
 }

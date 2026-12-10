@@ -1,5 +1,6 @@
 #include "ScenePageToolbar.h"
 
+#include <algorithm>
 #include <format>
 #include <string>
 
@@ -7,6 +8,7 @@
 #include "Menu/Icons/helpers/IconFonts.h"
 #include "Menu/Icons/helpers/SceneActionIcons.h"
 #include "SceneCopyModal.h"
+#include "SceneSettingsContextRules.h"
 #include "SceneTransitionField.h"
 #include "Utils/UI.h"
 
@@ -24,15 +26,16 @@ namespace
 	constexpr float kRightMargin = 8.0f;
 
 	/// Divider that keeps the transition label from reading as part of the control before the toolbar.
-	constexpr float kDividerThickness = 1.0f;
+	float DividerThickness() { return ThemeManager::Constants::SEPARATOR_THICKNESS * Util::GetUIScale(); }
 
 	/// Clear is page-local, so each page keys its own confirmation. Windows can show the same page,
 	/// so only the requesting window draws it: the popup opens under that window's ID stack.
 	struct PageConfirmation
 	{
-		void Request(const SceneContextId& a_page)
+		void Request(const SceneContextId& a_page, std::string_view a_feature)
 		{
 			context = a_page;
+			feature = a_feature;
 			requestingWindow = ImGui::GetCurrentWindow()->RootWindow->ID;
 			requested = true;
 			popup.Request();
@@ -41,9 +44,9 @@ namespace
 		/** @brief Runs a_confirmed on the requesting page once accepted, and drops the request as
 		 *  soon as the popup is gone, however it went. */
 		template <typename Action>
-		void Draw(const SceneContextId& a_page, Action&& a_confirmed)
+		void Draw(const SceneContextId& a_page, std::string_view a_feature, Action&& a_confirmed)
 		{
-			if (!requested || context != a_page || requestingWindow != ImGui::GetCurrentWindow()->RootWindow->ID)
+			if (!requested || context != a_page || feature != a_feature || requestingWindow != ImGui::GetCurrentWindow()->RootWindow->ID)
 				return;
 			if (popup.Draw())
 				a_confirmed();
@@ -54,6 +57,7 @@ namespace
 
 		Util::ConfirmationPopup popup;
 		SceneContextId context;
+		std::string feature;
 		ImGuiID requestingWindow = 0;
 		bool requested = false;
 	};
@@ -69,14 +73,14 @@ namespace
 	{
 		const float gap = ImGui::GetStyle().ItemSpacing.x;
 		ImGui::SameLine(0.0f, gap);
-		ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, kDividerThickness);
+		ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, DividerThickness());
 		ImGui::SameLine(0.0f, gap);
 	}
 
 	/// Width CompactDivider() occupies, so the toolbar can right-align before drawing anything.
 	float CompactDividerWidth()
 	{
-		return ImGui::GetStyle().ItemSpacing.x * 2.0f + kDividerThickness;
+		return ImGui::GetStyle().ItemSpacing.x * 2.0f + DividerThickness();
 	}
 
 	/// Icon-only buttons name their action in the tooltip's first line.
@@ -90,7 +94,7 @@ namespace
 	{
 		const auto& style = ImGui::GetStyle();
 		const float transitionWidth = a_hasTransitionField ?
-		                                  kDividerThickness + style.ItemSpacing.x +
+		                                  DividerThickness() + style.ItemSpacing.x +
 		                                      ImGui::CalcTextSize(TransitionLabel()).x + style.ItemInnerSpacing.x +
 		                                      SceneTransitionField::GetWidth() + style.ItemSpacing.x :
 		                                  0.0f;
@@ -113,7 +117,7 @@ namespace
 	void DrawTransitionField(SceneSettingsManager& a_manager)
 	{
 		const auto& style = ImGui::GetStyle();
-		ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, kDividerThickness);
+		ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical, DividerThickness());
 		ImGui::SameLine();
 
 		// Bare text is top-aligned, which would float it above the framed row it labels.
@@ -134,47 +138,55 @@ namespace
 
 	/// Pause / play toggle. The glyph shows what a click does: pause while anything applies, play
 	/// (highlighted) once all of it is held.
-	void DrawPauseToggle(SceneSettingsManager& a_manager, const SceneContextId& a_context, const EntrySummary& a_summary)
+	void DrawPauseToggle(SceneSettingsManager& a_manager, const SceneContextId& a_context, const EntrySummary& a_summary,
+		std::string_view featureShortName)
 	{
 		// A mixed page pauses rather than resumes: the button is a way out of that state, not into it.
 		const bool pauseTarget = !a_summary.AllPaused();
 		const std::string tooltip = pauseTarget ?
 		                                ActionTooltip(T(TKEY("scene_page_pause_all"), "Pause All"),
-											T(TKEY("scene_page_pause_all_tooltip"), "Holds back every override on this page without losing its value.")) :
+											featureShortName.empty() ? T(TKEY("scene_page_pause_all_tooltip"), "Holds back every override on this page without losing its value.") :
+																	   T(TKEY("scene_feature_pause_tooltip"), "Holds back your overrides for this feature in the selected scene without losing their values.")) :
 		                                ActionTooltip(T(TKEY("scene_page_resume_all"), "Resume All"),
-											T(TKEY("scene_page_resume_all_tooltip"), "Applies every override on this page again."));
+											featureShortName.empty() ? T(TKEY("scene_page_resume_all_tooltip"), "Applies every override on this page again.") :
+																	   T(TKEY("scene_feature_resume_tooltip"), "Applies your overrides for this feature in the selected scene again."));
 		ImGui::BeginDisabled(a_summary.total == 0);
 		if (Util::IconButton("##ScenePageToggle", pauseTarget ? SceneActionIcons::kPause : SceneActionIcons::kResume,
 				tooltip.c_str(), !pauseTarget))
-			a_manager.SetContextEntriesPaused(a_context, pauseTarget);
+			a_manager.SetContextEntriesPaused(a_context, pauseTarget, featureShortName);
 		ImGui::EndDisabled();
 	}
 
 	/// Copy to or from another context. Export is editor-wide, so it lives on the editor's action bar.
-	void DrawCopyAction(const SceneContextId& a_context, bool a_hasEntries)
+	void DrawCopyAction(const SceneContextId& a_context, bool a_hasEntries, std::string_view featureShortName)
 	{
 		// A page holding entries always has somewhere to offer them, so destinations are never walked just to grey the button.
 		const std::string tooltip = ActionTooltip(T(TKEY("scene_page_copy"), "Copy"),
 			T(TKEY("scene_page_copy_tooltip"),
 				"Copies settings between this page and other times of day, interiors, weathers or locations, with a "
 				"preview before anything changes."));
-		ImGui::BeginDisabled(!a_hasEntries && !SceneCopyModal::HasSources(a_context));
+		ImGui::BeginDisabled(!a_hasEntries && !SceneCopyModal::HasSources());
 		if (Util::IconButton("##ScenePageCopy", SceneActionIcons::kCopy, tooltip.c_str()))
-			SceneCopyModal::Open(a_context);
+			SceneCopyModal::Open(a_context, featureShortName);
 		ImGui::EndDisabled();
 	}
 
 	/// Clear-page button; the removal itself waits for the confirmation drawn by Draw.
-	void DrawClearAction(SceneSettingsManager& a_manager, const SceneContextId& a_context, const EntrySummary& a_summary)
+	void DrawClearAction(SceneSettingsManager& a_manager, const SceneContextId& a_context, const EntrySummary& a_summary,
+		std::string_view featureShortName)
 	{
 		const char* clearLabel = T(TKEY("scene_page_clear"), "Clear");
 		const std::string tooltip = ActionTooltip(clearLabel,
-			T(TKEY("scene_page_clear_tooltip"), "Removes every override this page holds."));
+			featureShortName.empty() ? T(TKEY("scene_page_clear_tooltip"), "Removes every override this page holds.") :
+									   T(TKEY("scene_feature_clear_tooltip"), "Removes your overrides for this feature in the selected scene. Mod overrides are left alone."));
 		ImGui::BeginDisabled(a_summary.total == 0);
 		if (Util::IconButton("##ScenePageClear", SceneActionIcons::kDelete, tooltip.c_str(), false,
 				Util::DestructiveIconColor())) {
 			auto count = a_summary.total;
 			auto pageName = a_manager.GetSceneContextDisplayName(a_context);
+			if (!featureShortName.empty())
+				if (auto* feature = Feature::FindFeatureByShortName(std::string(featureShortName)))
+					pageName = std::format("{} / {}", feature->GetDisplayName(), pageName);
 			clearConfirmation.popup.title = T(TKEY("scene_page_clear_title"), "Clear page");
 			clearConfirmation.popup.message = std::vformat(T(TKEY("scene_page_clear_message"),
 															   "Remove all {} settings from {}? Mod overrides are left alone.\n\n"
@@ -182,38 +194,45 @@ namespace
 				std::make_format_args(count, pageName));
 			clearConfirmation.popup.confirmLabel = clearLabel;
 			clearConfirmation.popup.cancelLabel = T(TKEY("cancel"), "Cancel");
-			clearConfirmation.Request(a_context);
+			clearConfirmation.Request(a_context, featureShortName);
 		}
 		ImGui::EndDisabled();
 	}
 }
 
-void ScenePageToolbar::Draw(const SceneContextId& context)
+void ScenePageToolbar::Draw(const SceneContextId& context, std::string_view featureShortName)
 {
 	auto* manager = SceneSettingsManager::GetSingleton();
 	if (!manager)
 		return;
 
-	const auto summary = manager->GetContextUserEntrySummary(context);
+	const auto summary = manager->GetContextUserEntrySummary(context, featureShortName);
+	const bool hasCopyEntries = std::ranges::any_of(manager->GetContextEntries(context), [&](const auto& entry) {
+		return SceneSettingsContextRules::EntryBelongsToContext(entry, context) &&
+		       (featureShortName.empty() || entry.featureShortName == featureShortName);
+	});
 	// The global duration only governs the location layer, so it is absent everywhere else.
-	const bool hasTransitionField = context.type == SceneContextType::Location;
+	const bool hasTransitionField = context.type == SceneContextType::Location && featureShortName.empty();
 	AlignToolbar(ToolbarWidth(hasTransitionField));
 
 	ImGui::PushID("ScenePageToolbar");
+	const char* featureId = featureShortName.empty() ? "" : featureShortName.data();
+	ImGui::PushID(featureId, featureId + featureShortName.size());
 
 	if (hasTransitionField) {
 		DrawTransitionField(*manager);
 		ImGui::SameLine();
 	}
-	DrawPauseToggle(*manager, context, summary);
+	DrawPauseToggle(*manager, context, summary, featureShortName);
 	CompactDivider();
-	DrawCopyAction(context, summary.total != 0);
+	DrawCopyAction(context, hasCopyEntries, featureShortName);
 	CompactDivider();
-	DrawClearAction(*manager, context, summary);
+	DrawClearAction(*manager, context, summary, featureShortName);
 
-	clearConfirmation.Draw(context, [&] { manager->ClearContextEntries(context); });
-	SceneCopyModal::Draw(context);
+	clearConfirmation.Draw(context, featureShortName, [&] { manager->ClearContextEntries(context, featureShortName); });
+	SceneCopyModal::Draw(context, featureShortName);
 
+	ImGui::PopID();
 	ImGui::PopID();
 }
 

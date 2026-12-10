@@ -1,14 +1,22 @@
 #pragma once
 
+// CommonLibVR's RE:: headers no longer transitively pull this in (they use their own
+// REX::W32 D3D11 reimplementation); the real Windows SDK types below need it directly.
+#include <d3d11.h>
+
 #include <atomic>
 #include <d3d11.h>
 
 struct CloudShadows;
+struct CloudRelight;
+struct ProceduralSun;
 struct DynamicCubemaps;
 struct VolumetricShadows;
+struct LODShadows;
 struct ExtendedMaterials;
 struct GrassCollision;
 struct GrassLighting;
+struct FoliageLighting;
 struct GrassOptimizations;
 struct HairSpecular;
 struct HorizonFix;
@@ -17,8 +25,9 @@ struct LightLimitFix;
 struct LinearLighting;
 struct LODBlending;
 struct InteriorSun;
+struct FurShells;
+struct DetailMaps;
 struct PhysicalSky;
-struct ProceduralSun;
 struct RainRefraction;
 struct ScreenSpaceGI;
 struct ScreenSpaceShadows;
@@ -31,22 +40,32 @@ struct TerrainHelper;
 struct TerrainShadows;
 struct TreeWind;
 struct UnifiedWater;
+struct VanillaFresnel;
 struct VolumetricLighting;
+struct VR;
 class ViewAtmosphere;
 struct WaterEffects;
+struct SceneSelector;
 struct PerformanceOverlay;
 struct WetnessEffects;
 struct ExtendedTranslucency;
 struct Upscaling;
 class Profiler;
 struct CSEditor;
+struct CSUtility;
+struct Wind;
+#if defined(ENABLE_EFFECTS11)
 struct Effects11;
+#endif
 struct ExponentialHeightFog;
 struct HDRDisplay;
 struct PostProcessing;
 struct ScreenshotFeature;
+struct SnowCover;
+struct SnowDeformation;
 struct Skin;
 struct SceneManager;
+struct ReverseZ;
 struct ProceduralAurora;
 
 class State;
@@ -103,11 +122,15 @@ namespace globals
 	namespace features
 	{
 		extern CloudShadows cloudShadows;
+		extern CloudRelight cloudRelight;
+		extern ProceduralSun proceduralSun;
 		extern DynamicCubemaps dynamicCubemaps;
 		extern VolumetricShadows volumetricShadows;
+		extern LODShadows lodShadows;
 		extern ExtendedMaterials extendedMaterials;
 		extern GrassCollision grassCollision;
 		extern GrassLighting grassLighting;
+		extern FoliageLighting foliageLighting;
 		extern GrassOptimizations grassOptimizations;
 		extern HairSpecular hairSpecular;
 		extern HorizonFix horizonFix;
@@ -116,8 +139,9 @@ namespace globals
 		extern LinearLighting linearLighting;
 		extern LODBlending lodBlending;
 		extern InteriorSun interiorSun;
+		extern FurShells furShells;
+		extern DetailMaps detailMaps;
 		extern PhysicalSky physicalSky;
-		extern ProceduralSun proceduralSun;
 		extern RainRefraction rainRefraction;
 		extern ScreenSpaceGI screenSpaceGI;
 		extern ScreenSpaceShadows screenSpaceShadows;
@@ -130,28 +154,43 @@ namespace globals
 		extern TerrainShadows terrainShadows;
 		extern TreeWind treeWind;
 		extern UnifiedWater unifiedWater;
+		extern VanillaFresnel vanillaFresnel;
 		extern VolumetricLighting volumetricLighting;
+		extern VR vr;
 		extern ViewAtmosphere viewAtmosphere;
 		extern WaterEffects waterEffects;
+		extern SceneSelector sceneSelector;
 		extern PerformanceOverlay performanceOverlay;
 		extern WetnessEffects wetnessEffects;
 		extern ExtendedTranslucency extendedTranslucency;
 		extern Upscaling upscaling;
 		extern HDRDisplay hdrDisplay;
+#if defined(ENABLE_EFFECTS11)
 		extern Effects11 effects11;
+#endif
 		extern DeveloperTools developerTools;
 		// Developer Tools components, not features: driven by developerTools.
 		extern RenderDoc renderDoc;
 		extern RemoteControl remoteControl;
 		extern ScreenshotFeature screenshotFeature;
 		extern CSEditor csEditor;
+		extern CSUtility csUtility;
+		extern Wind wind;
 		extern ExponentialHeightFog exponentialHeightFog;
 		extern TruePBR truePBR;
+		extern SnowCover snowCover;
+		extern SnowDeformation snowDeformation;
 		extern Skin skin;
-		extern SceneManager sceneManager;
+		extern ReverseZ reverseZ;
 		extern PostProcessing postProcessing;
+		extern SceneManager sceneManager;
 		extern ProceduralAurora proceduralAurora;
 
+		namespace llf
+		{
+			extern void** normalDepthBuffer;
+			extern void** readOnlyDepthBuffer;
+		}
 	}
 
 	/** @brief GPU constant buffer layout matching Skyrim's per-frame camera data. */
@@ -174,41 +213,93 @@ namespace globals
 		float4 DynamicResolutionParams2;
 	};
 
-	/** @brief Cached snapshot of per-frame camera data, captured between Map/Unmap of the per-frame constant buffer. */
-	struct FrameBufferCache
+	struct FrameBufferVR
 	{
-		FrameBuffer data;
+		// Must match HLSL VR layout exactly - packoffsets c0 to c86
+		Matrix CameraView[2];
+		Matrix CameraProj[2];
+		Matrix CameraViewProj[2];
+		Matrix CameraViewProjUnjittered[2];
+		Matrix CameraPreviousViewProjUnjittered[2];
+		Matrix CameraProjUnjittered[2];
+		Matrix CameraProjUnjitteredInverse[2];
+		Matrix CameraViewInverse[2];
+		Matrix CameraViewProjInverse[2];
+		Matrix CameraProjInverse[2];
+		float4 CameraPosAdjust[2];
+		float4 CameraPreviousPosAdjust[2];
+		float4 FrameParams;
+		float4 DynamicResolutionParams1;
+		float4 DynamicResolutionParams2;
+	};
 
-		/** Gets the camera view matrix. */
-		const Matrix& GetCameraView() const { return data.CameraView; }
-		/** Gets the camera projection matrix. */
-		const Matrix& GetCameraProj() const { return data.CameraProj; }
-		/** Gets the combined camera view-projection matrix. */
-		const Matrix& GetCameraViewProj() const { return data.CameraViewProj; }
-		/** Gets the unjittered camera view-projection matrix. */
-		const Matrix& GetCameraViewProjUnjittered() const { return data.CameraViewProjUnjittered; }
-		/** Gets the previous frame's unjittered view-projection matrix. */
-		const Matrix& GetCameraPreviousViewProjUnjittered() const { return data.CameraPreviousViewProjUnjittered; }
-		/** Gets the unjittered camera projection matrix. */
-		const Matrix& GetCameraProjUnjittered() const { return data.CameraProjUnjittered; }
-		/** Gets the inverse of the unjittered camera projection matrix. */
-		const Matrix& GetCameraProjUnjitteredInverse() const { return data.CameraProjUnjitteredInverse; }
-		/** Gets the inverse camera view matrix. */
-		const Matrix& GetCameraViewInverse() const { return data.CameraViewInverse; }
-		/** Gets the inverse camera view-projection matrix. */
-		const Matrix& GetCameraViewProjInverse() const { return data.CameraViewProjInverse; }
-		/** Gets the inverse camera projection matrix. */
-		const Matrix& GetCameraProjInverse() const { return data.CameraProjInverse; }
-		/** Gets the camera position adjustment vector. */
-		const float4& GetCameraPosAdjust() const { return data.CameraPosAdjust; }
-		/** Gets the previous frame's camera position adjustment vector. */
-		const float4& GetCameraPreviousPosAdjust() const { return data.CameraPreviousPosAdjust; }
-		/** Gets the frame parameters (timer, frame count, etc.). */
-		const float4& GetFrameParams() const { return data.FrameParams; }
-		/** Gets the first set of dynamic resolution parameters. */
-		const float4& GetDynamicResolutionParams1() const { return data.DynamicResolutionParams1; }
-		/** Gets the second set of dynamic resolution parameters. */
-		const float4& GetDynamicResolutionParams2() const { return data.DynamicResolutionParams2; }
+	union FrameBufferCache
+	{
+		FrameBuffer nonVR;
+		FrameBufferVR vr;
+
+		// Helper functions for VR-agnostic access to eye 0 (or single eye).
+		// Keep raw module VR checks in this header block to avoid relying on game::isVR declaration order.
+		const Matrix& GetCameraView(uint32_t eyeIndex = 0) const
+		{
+			return REL::Module::IsVR() ? vr.CameraView[eyeIndex] : nonVR.CameraView;
+		}
+		const Matrix& GetCameraProj(uint32_t eyeIndex = 0) const
+		{
+			return REL::Module::IsVR() ? vr.CameraProj[eyeIndex] : nonVR.CameraProj;
+		}
+		const Matrix& GetCameraViewProj(uint32_t eyeIndex = 0) const
+		{
+			return REL::Module::IsVR() ? vr.CameraViewProj[eyeIndex] : nonVR.CameraViewProj;
+		}
+		const Matrix& GetCameraViewProjUnjittered(uint32_t eyeIndex = 0) const
+		{
+			return REL::Module::IsVR() ? vr.CameraViewProjUnjittered[eyeIndex] : nonVR.CameraViewProjUnjittered;
+		}
+		const Matrix& GetCameraPreviousViewProjUnjittered(uint32_t eyeIndex = 0) const
+		{
+			return REL::Module::IsVR() ? vr.CameraPreviousViewProjUnjittered[eyeIndex] : nonVR.CameraPreviousViewProjUnjittered;
+		}
+		const Matrix& GetCameraProjUnjittered(uint32_t eyeIndex = 0) const
+		{
+			return REL::Module::IsVR() ? vr.CameraProjUnjittered[eyeIndex] : nonVR.CameraProjUnjittered;
+		}
+		const Matrix& GetCameraProjUnjitteredInverse(uint32_t eyeIndex = 0) const
+		{
+			return REL::Module::IsVR() ? vr.CameraProjUnjitteredInverse[eyeIndex] : nonVR.CameraProjUnjitteredInverse;
+		}
+		const Matrix& GetCameraViewInverse(uint32_t eyeIndex = 0) const
+		{
+			return REL::Module::IsVR() ? vr.CameraViewInverse[eyeIndex] : nonVR.CameraViewInverse;
+		}
+		const Matrix& GetCameraViewProjInverse(uint32_t eyeIndex = 0) const
+		{
+			return REL::Module::IsVR() ? vr.CameraViewProjInverse[eyeIndex] : nonVR.CameraViewProjInverse;
+		}
+		const Matrix& GetCameraProjInverse(uint32_t eyeIndex = 0) const
+		{
+			return REL::Module::IsVR() ? vr.CameraProjInverse[eyeIndex] : nonVR.CameraProjInverse;
+		}
+		const float4& GetCameraPosAdjust(uint32_t eyeIndex = 0) const
+		{
+			return REL::Module::IsVR() ? vr.CameraPosAdjust[eyeIndex] : nonVR.CameraPosAdjust;
+		}
+		const float4& GetCameraPreviousPosAdjust(uint32_t eyeIndex = 0) const
+		{
+			return REL::Module::IsVR() ? vr.CameraPreviousPosAdjust[eyeIndex] : nonVR.CameraPreviousPosAdjust;
+		}
+		const float4& GetFrameParams() const
+		{
+			return REL::Module::IsVR() ? vr.FrameParams : nonVR.FrameParams;
+		}
+		const float4& GetDynamicResolutionParams1() const
+		{
+			return REL::Module::IsVR() ? vr.DynamicResolutionParams1 : nonVR.DynamicResolutionParams1;
+		}
+		const float4& GetDynamicResolutionParams2() const
+		{
+			return REL::Module::IsVR() ? vr.DynamicResolutionParams2 : nonVR.DynamicResolutionParams2;
+		}
 	};
 
 	namespace game
@@ -218,6 +309,7 @@ namespace globals
 		extern RE::BSGraphics::Renderer* renderer;
 		extern RE::BSShaderManager::State* smState;
 		extern RE::TES* tes;
+		extern bool isVR;
 		extern RE::MemoryManager* memoryManager;
 		extern RE::INISettingCollection* iniSettingCollection;
 		extern RE::INIPrefSettingCollection* iniPrefSettingCollection;
@@ -228,6 +320,8 @@ namespace globals
 		extern RE::BSUtilityShader* utilityShader;
 		extern RE::PlayerCharacter* player;
 		extern RE::BGSGrassManager* grassManager;
+		extern RE::PlayerCamera* playerCamera;
+		extern RE::MenuTopicManager* menuTopicManager;
 		extern RE::Sky* sky;
 		extern RE::UI* ui;
 		extern RE::Calendar* calendar;
@@ -247,6 +341,11 @@ namespace globals
 
 		extern D3D11_MAPPED_SUBRESOURCE* mappedFrameBuffer;
 		extern FrameBufferCache frameBufferCached;
+
+		extern int32_t* frameCounter;
+		extern int* viewWidth;
+		extern int* viewHeight;
+		extern bool* drawStereo;
 	}
 
 	namespace rtti

@@ -1,11 +1,14 @@
 #pragma once
 
+#include "Utils/StringUtils.h"
+
 #include <ctime>
 #include <filesystem>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -59,16 +62,31 @@ public:
 	 * @brief The feature a Baseline file targets: the part of the file stem after the last underscore, or the whole stem
 	 * @return Empty for non-JSON, hidden or temporary files
 	 */
-	static std::string ParseBaselineFeatureName(const std::filesystem::path& filePath);
+	static std::string ParseBaselineFeatureName(const std::filesystem::path& filePath)
+	{
+		const auto filename = Util::PathToUtf8(filePath.filename());
+		if (filePath.extension() != ".json" || filename.empty() || filename[0] == '.' || filename[0] == '~') {
+			return {};
+		}
+
+		auto name = Util::PathToUtf8(filePath.stem());
+		if (const auto underscore = name.find_last_of('_'); underscore != std::string::npos) {
+			name.erase(0, underscore + 1);
+		}
+		return name;
+	}
 
 	/**
 	 * @brief Applies the enabled Baseline files to a feature's settings JSON
 	 * @param featureName The short name of the feature
-	 * @param featureJson The feature's JSON settings to modify; when non-empty it is taken as the
-	 *        canonical shape, and keys of files absent from it are dropped and reported
+	 * @param featureJson The feature settings to update and validate against, including declared settings maps.
 	 * @return Number of files applied
 	 */
 	size_t ApplyBaselines(const std::string& featureName, json& featureJson);
+	/** @brief Builds the validated partial contribution, optionally restricted to one enabled pack. */
+	json BuildFeatureBaseline(const std::string& featureName, const json& known, std::string_view packId = {});
+	/** @brief Records installed Base Settings suppliers independently of their enabled state. */
+	json BuildCustomizationSources();
 
 	/**
 	 * @brief Gets list of all discovered Baseline files
@@ -92,6 +110,8 @@ public:
 	 * @return True if the feature has Baseline files
 	 */
 	bool HasFeatureFiles(const std::string& featureName) const;
+	/** @brief Whether enabled, valid Base Settings contain values in the requested feature scope. */
+	bool HasSettings(const std::string& featureName = {}, std::span<const std::string> keys = {}) const;
 
 	/**
 	 * @brief Clears all cached files and forces rediscovery
@@ -188,7 +208,7 @@ private:
 	 * @param jsonData The JSON data to sanitize
 	 * @return Sanitized JSON data
 	 */
-	json SanitizeJsonData(const json& jsonData);
+	json SanitizeJsonData(const json& jsonData, const json& mapEntries);
 
 	/**
 	 * @brief Drops from a file the keys the feature does not serialize, warning about them, so the rest still applies.

@@ -8,6 +8,7 @@
 #include "PhysicalLensPresets.h"
 #include "PhysicalLensZoom.h"
 #include "PostProcessFeature.h"
+#include "Utils/StagingReadbackRing.h"
 
 struct PhysicalLens : PostProcessFeature
 {
@@ -91,10 +92,9 @@ private:
 	winrt::com_ptr<ID3D11ComputeShader> focusCS;
 	std::unique_ptr<Texture2D> focusTexture, previousFocus;
 	std::unique_ptr<ConstantBuffer> focusParameters;
-	std::array<winrt::com_ptr<ID3D11Texture2D>, 3> focusReadback;
-	std::array<bool, 3> focusPending{};
-	std::array<unsigned, 3> focusFrames{};
-	unsigned lastFocusFrame = ~0u, completedFocusFrame = 0;
+	Util::StagingReadbackRing<ID3D11Texture2D, 3> focusReadback;
+	unsigned lastFocusFrame = ~0u;
+	uint64_t completedFocusFrame = 0;
 	float resolvedFocusM = 10;
 	PhysicalLensOptics::Model cachedLens{};
 	int cachedPreset = -1;
@@ -128,7 +128,13 @@ private:
 	bool ghostWaveValid = false;
 	unsigned lastGhostFrame = ~0u;
 	bool UpdateGhostWave();
-	std::array<winrt::com_ptr<ID3D11RenderTargetView>, 2> channelTargets;
+	std::array<std::array<winrt::com_ptr<ID3D11RenderTargetView>, 2>, 2> channelTargets;
+	std::array<winrt::com_ptr<ID3D11UnorderedAccessView>, 2> outputUAVs, tileUAVs;
+	std::array<winrt::com_ptr<ID3D11UnorderedAccessView>, 2> regionUAVs, waveSourceUAVs, tailUAVs;
+	std::array<winrt::com_ptr<ID3D11ShaderResourceView>, 2> regionSRVs, waveSourceSRVs, tileSRVs;
+	std::unique_ptr<StructuredBuffer> rightSources;
+	std::unique_ptr<Texture2D> eyeInput;
+	ID3D11ShaderResourceView* EyeInputSRV(TextureInfo& input, const D3D11_TEXTURE2D_DESC& inputDesc, unsigned eye);
 	std::array<std::unique_ptr<ConstantBuffer>, 3> channelParameters;
 	winrt::com_ptr<ID3D11ComputeShader> extractCS, prepareCS, splitCS, selectCS, jobsCS, expandCS, traceCS, shadeCS, reduceCS, resolveCS;
 	winrt::com_ptr<ID3D11VertexShader> ghostVS;
@@ -144,6 +150,7 @@ private:
 	PhysicalLensImaging::CameraTableParameters cachedCameraTable{};
 	void UpdateCameraMapping(float aspect);
 	bool waveReady = false, waveValid = false;
+	unsigned setupWidth = 0, setupHeight = 0;
 	std::array<std::unique_ptr<Texture2D>, 3> waveTextures;
 	std::unique_ptr<Texture2D> waveMax, waveRadiance;
 	std::unique_ptr<StructuredBuffer> waveWorkTiles;

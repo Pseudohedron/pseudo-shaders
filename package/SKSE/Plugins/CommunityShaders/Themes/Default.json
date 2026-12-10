@@ -1,8 +1,8 @@
 {
     "DisplayName": "Default Dark",
-    "Description": "The classic Community Shaders dark theme with modern styling",
+    "Description": "The classic Open Shaders dark theme with modern styling",
     "Version": "1.0.0",
-    "Author": "Community Shaders Team",
+    "Author": "Open Shaders Team",
     "Theme": {
         "FontSize": 0.0,
         "FontName": "Jost/Jost-Regular.ttf",
@@ -16,8 +16,8 @@
             },
             {
                 "Family": "Jost",
-                "Style": "Light",
-                "File": "Jost/Jost-Light.ttf",
+                "Style": "Regular",
+                "File": "Jost/Jost-Regular.ttf",
                 "SizeScale": 1.3
             },
             {
@@ -49,7 +49,7 @@
         "Palette": {
             "Background": [0.075, 0.08, 0.095, 0.74],
             "Text": [0.93, 0.94, 0.96, 1.0],
-            "WindowBorder": [0.55, 0.58, 0.65, 0.0],
+            "WindowBorder": [0.55, 0.58, 0.65, 0.28],
             "FrameBorder": [0.14, 0.144, 0.158, 0.95],
             "Separator": [0.55, 0.58, 0.65, 0.22],
             "ResizeGrip": [0.55, 0.58, 0.65, 0.45]
@@ -75,7 +75,7 @@
             "ThumbActive": 0.8
         },
         "Style": {
-            "WindowBorderSize": 0.0,
+            "WindowBorderSize": 1.0,
             "ChildBorderSize": 0.0,
             "FrameBorderSize": 0.0,
             "WindowPadding": [10.0, 10.0],
@@ -114,15 +114,42 @@
         "Cursor": {
             "Scale": 1.0,
             "Types": {
-                "Arrow": { "HotspotX": 3.0, "HotspotY": 2.2 },
-                "TextInput": { "HotspotX": 12.0, "HotspotY": 12.0 },
-                "ResizeAll": { "HotspotX": 12.0, "HotspotY": 12.0 },
-                "ResizeNS": { "HotspotX": 12.0, "HotspotY": 12.0 },
-                "ResizeEW": { "HotspotX": 12.0, "HotspotY": 12.0 },
-                "ResizeNESW": { "HotspotX": 12.0, "HotspotY": 12.0 },
-                "ResizeNWSE": { "HotspotX": 12.0, "HotspotY": 12.0 },
-                "Hand": { "HotspotX": 10.6, "HotspotY": 2.2 },
-                "NotAllowed": { "HotspotX": 12.0, "HotspotY": 12.0 }
+                "Arrow": {
+                    "HotspotX": 3.0,
+                    "HotspotY": 2.2
+                },
+                "TextInput": {
+                    "HotspotX": 12.0,
+                    "HotspotY": 12.0
+                },
+                "ResizeAll": {
+                    "HotspotX": 12.0,
+                    "HotspotY": 12.0
+                },
+                "ResizeNS": {
+                    "HotspotX": 12.0,
+                    "HotspotY": 12.0
+                },
+                "ResizeEW": {
+                    "HotspotX": 12.0,
+                    "HotspotY": 12.0
+                },
+                "ResizeNESW": {
+                    "HotspotX": 12.0,
+                    "HotspotY": 12.0
+                },
+                "ResizeNWSE": {
+                    "HotspotX": 12.0,
+                    "HotspotY": 12.0
+                },
+                "Hand": {
+                    "HotspotX": 10.6,
+                    "HotspotY": 2.2
+                },
+                "NotAllowed": {
+                    "HotspotX": 12.0,
+                    "HotspotY": 12.0
+                }
             }
         },
         "FullPalette": [

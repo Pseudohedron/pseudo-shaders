@@ -1,4 +1,3 @@
-#include "Common/ColorManagement.hlsli"
 #include "Common/GBuffer.hlsli"
 #include "Common/Game.hlsli"
 #include "Common/Math.hlsli"
@@ -49,7 +48,7 @@ float3 GetScalingFactor(float3 albedo)
 	return 3.5f + 100.f * pow(abs(value), 4);
 }
 
-float4 BurleyNormalizedSS(uint2 DTid, float2 texCoord, float sssAmount, bool humanProfile, float4 originalSceneColor)
+float4 BurleyNormalizedSS(uint2 DTid, float2 texCoord, uint eyeIndex, float sssAmount, bool humanProfile, float4 originalSceneColor)
 {
 	float centerDepth = SharedData::GetScreenDepth(DepthTexture[DTid].x);
 
@@ -64,7 +63,7 @@ float4 BurleyNormalizedSS(uint2 DTid, float2 texCoord, float sssAmount, bool hum
 
 	float4 diffuseMeanFreePath = humanProfile ? MeanFreePathHuman : MeanFreePathBase;
 	// MFP channels are defined relative to color space primaries; convert to working gamut
-	diffuseMeanFreePath.xyz = Color::LinearSRGBToWorking(diffuseMeanFreePath.xyz);
+	diffuseMeanFreePath.xyz = Color::GamutTransform(diffuseMeanFreePath.xyz);
 	diffuseMeanFreePath.xyz = float3(max(diffuseMeanFreePath.x, 1e-5f), max(diffuseMeanFreePath.y, 1e-5f), max(diffuseMeanFreePath.z, 1e-5f));
 	diffuseMeanFreePath *= sssAmount;
 
@@ -75,7 +74,7 @@ float4 BurleyNormalizedSS(uint2 DTid, float2 texCoord, float sssAmount, bool hum
 	float3 d3d = diffuseMeanFreePath.xyz * dmfpForSampling / s3d;
 
 	const float3 normalVS = GBuffer::DecodeNormal(NormalTexture[DTid].xy);
-	const float3 normalWS = normalize(mul(FrameBuffer::CameraViewInverse, float4(normalVS, 0)).xyz);
+	const float3 normalWS = normalize(mul(FrameBuffer::CameraViewInverse[eyeIndex], float4(normalVS, 0)).xyz);
 
 	float3 weightSum = 0.0f;
 	float3 colorSum = 0.0f;
@@ -111,8 +110,9 @@ float4 BurleyNormalizedSS(uint2 DTid, float2 texCoord, float sssAmount, bool hum
 		uvOffset.y *= sin(theta);
 
 		float2 sampleUV = texCoord + uvOffset;
+		// Keep diffusion samples inside this eye and the dynamic-resolution render region.
 		float2 clampedUV = FrameBuffer::ClampDynamicResolutionAdjustedScreenPosition(sampleUV, texCoordNonDR);
-		uint2 samplePixcoord = min(uint2(clampedUV * SharedData::BufferDim.xy), uint2(SharedData::BufferDim.xy * FrameBuffer::DynamicResolutionParams1.xy) - 1);
+		uint2 samplePixcoord = (uint2)Stereo::ClampToEyeBounds(int2(clampedUV * SharedData::BufferDim.xy), eyeIndex, max(1.0, SharedData::BufferDim.xy * FrameBuffer::DynamicResolutionParams1.xy));
 		float maskSample = MaskTexture[samplePixcoord].x;
 		bool mask = maskSample > 1e-5f;
 
@@ -122,7 +122,7 @@ float4 BurleyNormalizedSS(uint2 DTid, float2 texCoord, float sssAmount, bool hum
 		float3 sampleColor = ColorTexture[samplePixcoord].xyz * maskSample;
 		float sampleDepth = SharedData::GetScreenDepth(DepthTexture[samplePixcoord].x);
 		float3 sampleNormalVS = GBuffer::DecodeNormal(NormalTexture[samplePixcoord].xy);
-		float3 sampleNormalWS = normalize(mul(FrameBuffer::CameraViewInverse, float4(sampleNormalVS, 0)).xyz);
+		float3 sampleNormalWS = normalize(mul(FrameBuffer::CameraViewInverse[eyeIndex], float4(sampleNormalVS, 0)).xyz);
 
 		float deltaDepth = (sampleDepth - centerDepth) * 10.f / GAME_UNIT_TO_CM;  // convert to mm
 		float radiusSampledInMM = sqrt(radius * radius + deltaDepth * deltaDepth);
@@ -138,8 +138,8 @@ float4 BurleyNormalizedSS(uint2 DTid, float2 texCoord, float sssAmount, bool hum
 	colorSum *= any(weightSum == 0.0f) ? 0.0f : (1.0f / weightSum);
 	colorSum = lerp(colorSum, originalIrradiance, saturate(centerWeight));
 
-	float3 color = SSSApplyAlbedo(colorSum, ColorManagement::SceneToLinear(originalSceneColor.rgb), surfaceAlbedo, SSS_SCATTER_MODE_POST);
-	color = ColorManagement::LinearToScene(color);
+	float3 color = SSSApplyAlbedo(colorSum, Color::SceneGammaToLinear(originalSceneColor.rgb), surfaceAlbedo, SSS_SCATTER_MODE_POST);
+	color = Color::SceneLinearToGamma(color);
 
 	float4 outColor = float4(color, originalSceneColor.w);
 	return outColor;

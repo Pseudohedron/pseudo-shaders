@@ -35,7 +35,7 @@ public:
 		float lastUsedTime = 0.0f;
 	};
 
-	/** @brief Draw the palette window (favourites + recently used colours). */
+	/** @brief Draws the colour palette. */
 	void Draw();
 
 	/**
@@ -44,7 +44,7 @@ public:
 	 */
 	void TrackColorUsage(const float3& color);
 
-	/** @brief Persist palette entries (colours, favorites) to the editor settings. */
+	/** @brief Persists colours and favourites to the editor settings. */
 	void Save();
 
 	/** @brief Load palette entries from the editor settings. */

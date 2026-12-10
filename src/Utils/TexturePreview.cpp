@@ -1,6 +1,7 @@
 #include "TexturePreview.h"
 
 #include "Globals.h"
+#include "GpuPass.h"
 #include "I18n/I18n.h"
 #include "Util.h"
 
@@ -59,7 +60,7 @@ void TexturePreview::Draw(ID3D11ShaderResourceView* srv, const char* id, const c
 		ImGui::Combo(T(TKEY("debug_texture_channel"), "Channel"), &view.channel, channels, IM_ARRAYSIZE(channels));
 		ImGui::DragFloat2(T(TKEY("debug_texture_range"), "Display range"), &view.range.x, 0.01f);
 		if (ImGui::Button(T(TKEY("debug_texture_reset_range"), "Reset display range")))
-			view.range = { 0.f, 1.f };
+			view.range = float2{ 0.f, 1.f };
 		ImGui::Text(T(TKEY("debug_texture_dimensions"), "%u x %u x %u"), width, height, depth);
 		const ImVec2 displaySize{ width * scale, height * scale };
 		if (!ImGui::IsRectVisible(displaySize)) {
@@ -102,6 +103,7 @@ ID3D11ShaderResourceView* TexturePreview::Render(ID3D11ShaderResourceView* srv, 
 		view.texture->CreateUAV({ .Format = desc.Format, .ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D, .Texture2D = { .MipSlice = 0 } });
 	}
 	constants->Update(data);
+	CS_GPU_PASS("TexturePreview::Render");
 	auto* context = globals::d3d::context;
 	winrt::com_ptr<ID3D11ComputeShader> oldShader;
 	winrt::com_ptr<ID3D11Buffer> oldCb;

@@ -1,3 +1,4 @@
+#include "Common/FloatBits.hlsli"
 #include "Common/PreExposure.hlsli"
 // Physical Glare — Scene composite with energy conservation
 // Community Shaders / Post Processing — Author: Jiaye, 2026
@@ -80,7 +81,7 @@ cbuffer GlareCB : register(b1)
 	float SphericalAberration;
 	uint UseAP1;
 	float KernelScale;
-	float _pad11;
+	uint EyeIndex;
 };
 
 groupshared float3 GlareTile[256];
@@ -125,7 +126,8 @@ float3 LoadGlare(int2 position)
 	if (tid.x >= (uint)ScreenWidth || tid.y >= (uint)ScreenHeight)
 		return;
 
-	float3 scene = TexScene[tid].rgb;
+	uint2 outPixel = uint2(tid.x + EyeIndex * (uint)ScreenWidth, tid.y);
+	float3 scene = TexScene[outPixel].rgb;
 
 	// Map screen UV [0,1] → IFFT UV [P, 1-P], reading only the centre
 	// region that contained the original scene within the zero-padded
@@ -137,7 +139,7 @@ float3 LoadGlare(int2 position)
 	float4 weightsX = CatmullRomWeights(fraction.x);
 	float4 weightsY = CatmullRomWeights(fraction.y);
 	int2 offset = base - 1 - tileStart;
-	float3 glare = 0;
+	float3 rawGlare = 0;
 
 	[branch] if (cached)
 	{
@@ -146,7 +148,7 @@ float3 LoadGlare(int2 position)
 			float3 filteredRow = 0;
 			[unroll] for (uint column = 0; column < 4; ++column)
 				filteredRow += GlareTile[(offset.y + row) * tileSize.x + offset.x + column] * weightsX[column];
-			glare += filteredRow * weightsY[row];
+			rawGlare += filteredRow * weightsY[row];
 		}
 	}
 	else
@@ -156,15 +158,15 @@ float3 LoadGlare(int2 position)
 			float3 filteredRow = 0;
 			[unroll] for (uint column = 0; column < 4; ++column)
 				filteredRow += LoadGlare(base - 1 + int2(column, row)) * weightsX[column];
-			glare += filteredRow * weightsY[row];
+			rawGlare += filteredRow * weightsY[row];
 		}
 	}
-	glare = max(0, glare);
 
-	// Sanitize extreme values
-#if !defined(ENABLE_LL)
+	// Check the raw sample before min()/max() -- both return the non-NaN/
+	// non-infinite operand, which would launder NaN/+Inf away unnoticed below.
+	float3 glare = !all(FloatBits::IsFinite(rawGlare)) ? float3(0, 0, 0) : rawGlare;
+	glare = max(0, glare);
 	glare = min(glare, 65000.0);
-#endif
 
 	// Energy-conserving glare contribution:
 	// Subtract the thresholded bright component and output the convolved
@@ -177,5 +179,5 @@ float3 LoadGlare(int2 position)
 	// Clamp to prevent negative values at Intensity > 1.0
 	output = max(output, 0);
 
-	RWTexOutput[tid] = float4(output, 1.0);
+	RWTexOutput[outPixel] = float4(output, 1.0);
 }

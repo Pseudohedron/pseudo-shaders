@@ -3,6 +3,7 @@
 #include "../EditorWindow.h"
 #include "../WeatherUtils.h"
 #include "Globals.h"
+#include "PrecipitationSettings.h"
 #include "RE/B/BSShaderManager.h"
 #include "RE/N/NiSourceTexture.h"
 #include "Utils/UI.h"
@@ -53,7 +54,7 @@ void PrecipitationWidget::DrawWidget()
 
 		bool changed = false;
 
-		if (Util::BeginPillTabBar("PrecipitationTabs")) {
+		if (BeginSettingsTabBar("PrecipitationTabs")) {
 			const ImGuiTabItemFlags particleFlags = GetTabFlagsForOverride(PrecipitationTab::kParticle);
 			const ImGuiTabItemFlags positionFlags = GetTabFlagsForOverride(PrecipitationTab::kPosition);
 			const ImGuiTabItemFlags textureFlags = GetTabFlagsForOverride(PrecipitationTab::kTexture);
@@ -187,17 +188,12 @@ void PrecipitationWidget::LoadSettings()
 		ReadSaved("particleDensity", settings.particleDensity);
 		if (js.contains("boxSize")) {
 			const double boxSize = js["boxSize"].get<double>();
-			if (std::isfinite(boxSize) && boxSize >= 1.0 && boxSize <= (std::numeric_limits<uint32_t>::max)()) {
-				settings.boxSize = static_cast<uint32_t>(boxSize);
-			} else if (boxSize > 0.0 && boxSize < (std::numeric_limits<float>::min)()) {
-				// Decode legacy subnormal values without the game's flush-to-zero mode.
-				const auto legacyBoxSize = static_cast<uint32_t>(std::round(std::ldexp(boxSize, 149)));
-				if (legacyBoxSize != 0)
-					settings.boxSize = legacyBoxSize;
-			} else {
+			if (const auto decoded = PrecipitationSerialization::ReadBoxSize(boxSize))
+				settings.boxSize = *decoded;
+			else
 				logger::warn("Precipitation {}: invalid box size {}, using the original value", GetEditorID(), boxSize);
-			}
 		}
+
 		if (js.contains("particleTexture")) {
 			if (!js["particleTexture"].is_string()) {
 				logger::warn("Precipitation {}: particleTexture is not a string, skipping", GetEditorID());
@@ -319,6 +315,7 @@ void PrecipitationWidget::RevertChanges()
 	lastCheckedBuffer.clear();
 	lastCheckedExists = false;
 	ApplyChanges();
+	TrackEdits();
 }
 
 std::vector<Widget::SearchResult> PrecipitationWidget::CollectSearchableSettings() const
@@ -328,4 +325,12 @@ std::vector<Widget::SearchResult> PrecipitationWidget::CollectSearchableSettings
 		{ PrecipitationTab::kPosition, { PrecipitationSetting::kCenterOffsetMin, PrecipitationSetting::kCenterOffsetMax, PrecipitationSetting::kStartRotationRange, PrecipitationSetting::kBoxSize, PrecipitationSetting::kParticleDensity } },
 		{ PrecipitationTab::kTexture, { PrecipitationSetting::kNumSubtexturesX, PrecipitationSetting::kNumSubtexturesY, PrecipitationSetting::kParticleTexture } },
 	});
+}
+
+void PrecipitationWidget::RestoreEdits(const UndoHistory::Snapshot& snapshot)
+{
+	settings = UndoHistory::Get<Settings>(snapshot);
+	strncpy_s(textureBuffer, sizeof(textureBuffer), settings.particleTexture.c_str(), _TRUNCATE);
+	ApplyChanges();
+	TrackEdits();
 }

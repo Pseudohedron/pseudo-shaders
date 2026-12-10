@@ -11,11 +11,15 @@
 class ExtendedEffect : public Effect
 {
 public:
-	/** @brief Loads per-weather values and builds the blending caches; runs after every compile. */
+	/** @brief Loads per-weather overrides and rebuilds the parsed-value cache. */
 	void LoadWeatherData();
+	/** @brief Blends cached weather values into the reflected shader variables. */
 	void ApplyWeatherBlending(float blendFactor, uint32_t currentWeatherID, uint32_t lastWeatherID);
+	/** @brief Updates the edited weather override and invalidates its saved value. */
 	void SyncWeatherVarFromUI(size_t index, uint32_t weatherID);
+	/** @brief Interpolates time-period parameters into their base shader variables. */
 	void ApplyTimeOfDayInterpolation();
+	/** @brief Writes modified per-weather shader settings. @return False when a weather file failed to write. */
 	bool SaveWeatherOverrides() override;
 
 	/** @brief Weather entry an edit of this variable is saved to, or null when it belongs to the base value. */
@@ -27,63 +31,65 @@ public:
 	/** @brief Re-parses the weather values after SetWeatherValue calls. */
 	void RefreshWeatherCaches() { RebuildWeatherCaches(); }
 
+	/** @brief Releases the effect and clears its dependent interpolation caches. */
 	void Unload() override;
+	/** @brief Evaluates the technique bindings against current parameter values. */
 	bool IsTechniqueEnabled(TechniqueInfo& info) override;
 
 	// Rendering
+	/** @brief Draws this effect using the shared shader parameter editor. */
 	void RenderImGui() override;
-	/**
-	 * @brief Draws the parameters of several effects as one annotation-ordered tree.
-	 * @param options Search and time-period filters; also reports whether anything changed. May be null.
-	 */
+	/** @brief Draws the parameters of several effects as one annotation-ordered tree. */
 	static void RenderMergedUI(std::span<Effect*> effects, UITree::FilterMode filter = UITree::FilterMode::All, UITree::ViewOptions* options = nullptr);
 
 private:
 	using WeatherValues = std::unordered_map<std::string, std::string>;
 	std::unordered_map<uint32_t, WeatherValues> weatherData;
 
-	/** @brief A weather-separated variable whose per-weather values are parsed once, not per frame. */
+	// Cache parsed weather values so per-frame blending performs no string parsing.
 	struct WeatherVarSlot
 	{
 		size_t index = 0;  ///< Index into uiVariables
 		std::string iniKey;
-		int components = 1;
+		int components = 1;            ///< 1 for Float, 2-4 for vectors
 		bool perComponent = false;     ///< Vector stored as KeyX/KeyY/... keys
-		bool exteriorWeather = false;  ///< Takes the base value indoors
+		bool exteriorWeather = false;  ///< separation == "ExteriorWeather"
 	};
-	/** @brief Parsed weather value; component c is used only when bit c of definedMask is set. */
 	struct ParsedWeatherValue
 	{
 		float values[4] = {};
-		uint8_t definedMask = 0;
+		uint8_t definedMask = 0;  ///< Bit c set when component c was present and parsed
 	};
 	std::vector<WeatherVarSlot> weatherVarSlots;
-	std::vector<int> weatherSlotOfVariable;                                           ///< uiVariables index -> slot, or -1
-	std::unordered_map<uint32_t, std::vector<ParsedWeatherValue>> parsedWeatherData;  ///< One entry per slot for each weatherData ID
+	std::vector<int> weatherSlotOfVariable;  ///< uiVariables index -> slot, or -1
+	std::unordered_map<uint32_t, std::vector<ParsedWeatherValue>> parsedWeatherData;
+	ID3DX11Effect* weatherCacheEffect = nullptr;
+	size_t weatherCacheVariableCount = 0;
 
-	/** @brief Collects the weather slots and parses every weather's values into them. */
+	void EnsureWeatherCaches();
 	void RebuildWeatherCaches();
-	/** @brief Parses one slot's value from a weather file; unparsable components are left undefined. */
-	static void ParseWeatherValue(const WeatherValues& values, const WeatherVarSlot& slot, ParsedWeatherValue& out);
+	void ParseWeatherValue(const WeatherValues& values, const WeatherVarSlot& slot, ParsedWeatherValue& out) const;
 
-	/** @brief Time-of-day variable in a group, with its index into the period weight table (-1 if unknown). */
+	// Time-of-day variables grouped by base variable, built once per compiled effect
 	struct TimeOfDayEntry
 	{
-		size_t index = 0;
-		int period = -1;
+		size_t index = 0;  ///< Index into uiVariables
+		int period = -1;   ///< Index into the period weight table, -1 for unknown periods
 	};
-	/** @brief Per-period variables that blend into one base effect variable. */
 	struct TimeOfDayGroup
 	{
 		ID3DX11EffectVariable* baseVariable = nullptr;
-		int components = 1;
+		int components = 1;  ///< 1 for Float, 2-4 for vectors
 		bool exteriorWeather = false;
 		std::vector<TimeOfDayEntry> entries;
 	};
 	std::vector<TimeOfDayGroup> timeOfDayGroups;
+	ID3DX11Effect* timeOfDayCacheEffect = nullptr;
+	size_t timeOfDayCacheVariableCount = 0;
 
-	/** @brief Groups the time-of-day variables by the base effect variable they blend into. */
+	void EnsureTimeOfDayGroups();
 	void RebuildTimeOfDayGroups();
+	static int GetPeriodIndex(const std::string& period);
 
 	/** @brief Dirty ini keys per weather file, each mapped to the weather ID whose values it was edited under.
 		Several weatherlist sections may share one FileName, so the source weather is tracked per key. */
@@ -93,8 +99,6 @@ private:
 	std::unordered_map<std::string, int> bindingCache;
 
 	int ResolveTechniqueBinding(const std::string& variableName);
-	/** @brief Index of a time period name in the period weight table, or -1 if unknown. */
-	static int GetPeriodIndex(const std::string& period);
 };
 
 using EffectBase = ExtendedEffect;

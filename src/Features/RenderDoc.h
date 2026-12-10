@@ -1,6 +1,7 @@
 #pragma once
 
-#include <chrono>
+#include "Feature.h"
+#include "Utils/BootSnapshot.h"
 #include <filesystem>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -38,6 +39,8 @@ public:
 
 	// Core RenderDoc functionality
 	bool IsAvailable() const { return renderDocApi != nullptr; }
+	/** @brief Reports the selected capture setting, independently of the boot-latched DLL state. */
+	bool IsCaptureEnabled() const { return settings.enableCapture; }
 	/** @brief True when renderdoc.dll is in the process, whether loaded by CS or injected by the RenderDoc UI. */
 	static bool IsLoaded();
 	void TriggerCapture();
@@ -57,6 +60,7 @@ public:
 
 	// Lifecycle and UI, driven by DeveloperTools
 	/** @brief Renders the RenderDoc tab of the Developer Tools panel. */
+	void SetupResources();
 	void DrawSettings();
 	void RestoreDefaultSettings();
 	void LoadSettings(json& o_json);
@@ -110,9 +114,28 @@ public:
 	std::string pendingCaptureComments;
 	mutable std::mutex pendingCommentsMutex;
 
-	// RenderDoc capture enable setting
-	bool enableRenderDocCapture = false;
-	uint32_t captureFrameCount = 1;
+	struct Settings
+	{
+		bool enableCapture = false;
+		uint32_t captureFrameCount = 1;
+	};
+	Settings settings;
+
+	// `enableCapture` is restart-gated: the renderdoc.dll only gets injected
+	// at Load(); toggling the checkbox mid-session stages the change for next
+	// launch but doesn't install/uninstall the API.
+	inline static constexpr Util::Settings::RestartTable<Settings, 1> kRestartFields{ {
+		UTIL_RESTART_FIELD(Settings, enableCapture, "RenderDoc Capture"),
+	} };
+	Util::Settings::BootSnapshot<Settings> bootSnapshot{ kRestartFields };
+
+	std::span<const Util::Settings::RestartFieldInfo> GetRestartRequiredFields() const
+	{
+		return { kRestartFields.data(), kRestartFields.size() };
+	}
+	const void* GetBootValue(std::string_view jsonKey) const { return bootSnapshot.RawBoot(jsonKey); }
+	const void* GetSettingsBlob() const { return &settings; }
+	size_t GetSettingsBlobSize() const { return sizeof(settings); }
 
 	/** @brief Hides the RenderDoc warning in the overlay. Session-only: deliberately never saved or loaded, so it resets on every launch. */
 	bool hideOverlay = false;

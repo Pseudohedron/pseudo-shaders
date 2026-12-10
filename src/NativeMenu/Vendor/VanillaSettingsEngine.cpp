@@ -3,6 +3,7 @@
 
 #include "NativeMenu/Vendor/VanillaSettingsEngine.h"
 
+#include "Globals.h"
 #include "NativeMenu/Vendor/ListRows.h"
 #include "NativeMenu/Vendor/Text.h"
 #include "Utils/Logging.h"
@@ -110,13 +111,17 @@ namespace NativeMenu::Vendor::VanillaSettingsEngine
 		// back into caller code that may register more.
 		std::recursive_mutex g_settingsMutex;
 
-		constexpr const char* kNativeTabs[] = { "Gameplay", "Display", "Audio" };
-		constexpr std::size_t kNativeTabCount = std::size(kNativeTabs);
+		constexpr const char* kFlatNativeTabs[] = { "Gameplay", "Display", "Audio" };
+		constexpr const char* kVRNativeTabs[] = { "Gameplay", "Display", "Audio", "VR", "VR Performance" };
+
+		const char* const* NativeTabs() { return globals::game::isVR ? kVRNativeTabs : kFlatNativeTabs; }
+		std::size_t NativeTabCount() { return globals::game::isVR ? std::size(kVRNativeTabs) : std::size(kFlatNativeTabs); }
 
 		int NativeTabIndex(const std::string& a_tab)
 		{
-			for (std::size_t i = 0; i < kNativeTabCount; ++i) {
-				if (a_tab == kNativeTabs[i])
+			const auto* tabs = NativeTabs();
+			for (std::size_t i = 0, count = NativeTabCount(); i < count; ++i) {
+				if (a_tab == tabs[i])
 					return static_cast<int>(i);
 			}
 			return -1;
@@ -147,9 +152,10 @@ namespace NativeMenu::Vendor::VanillaSettingsEngine
 				return {};
 			const auto index = static_cast<std::size_t>(a_index);
 
-			if (index < kNativeTabCount)
-				return kNativeTabs[index];
-			return index == kNativeTabCount && g_haveCustomTab ? g_customTab : std::string{};
+			const auto count = NativeTabCount();
+			if (index < count)
+				return NativeTabs()[index];
+			return index == count && g_haveCustomTab ? g_customTab : std::string{};
 		}
 
 		bool g_hooked = false;
@@ -255,12 +261,11 @@ namespace NativeMenu::Vendor::VanillaSettingsEngine
 			const auto hook = [&](const char* a_name, RE::FxDelegateHandler::CallbackFn*& a_original,
 								  RE::FxDelegateHandler::CallbackFn* a_replacement) {
 				RE::GString name(a_name);
-				RE::FxDelegate::CallbackDefn current{};
-				a_fxDelegate->callbacks.Get(name, &current);
-				if (current.callback == a_replacement)
+				auto* current = a_fxDelegate->callbacks.Get(name);
+				if (!current || current->callback == a_replacement)
 					return;
-				a_original = current.callback;
-				a_fxDelegate->callbacks.Set(name, RE::FxDelegate::CallbackDefn{ current.handler, a_replacement });
+				a_original = current->callback;
+				current->callback = a_replacement;
 			};
 
 			hook("OptionChange", g_originalOptionChange, &OnOptionChange);
@@ -829,8 +834,10 @@ namespace NativeMenu::Vendor::VanillaSettingsEngine
 			RE::GFxValue entryList;
 			if (!a_list.GetMember("EntriesA", &entryList) || !entryList.IsArray())
 				return;
-			if (HasOurEntries(entryList))
+			if (HasOurEntries(entryList)) {
+				g_optionsListTouched = true;
 				return;
+			}
 
 			std::uint32_t added = 0;
 			for (std::size_t i = 0; i < g_settings.size(); ++i) {
@@ -968,6 +975,9 @@ namespace NativeMenu::Vendor::VanillaSettingsEngine
 					return;
 
 				if (IsNativeTab(tab)) {
+					g_currentTab = tab;
+					g_haveCurrentTab = true;
+					g_showingCustomTab = false;
 					if (a_params.argCount >= 1 && a_params.args)
 						page.Invoke("onSettingsCategoryPress", nullptr, a_params.args, 1);
 					else
@@ -1027,7 +1037,7 @@ namespace NativeMenu::Vendor::VanillaSettingsEngine
 			RE::GFxValue entryList;
 			const bool haveEntryList = list.GetMember("entryList", &entryList) && entryList.IsArray();
 			const uint32_t entryCount = haveEntryList ? entryList.GetArraySize() : 0;
-			if (!haveEntryList || entryCount < kNativeTabCount) {
+			if (!haveEntryList || entryCount < NativeTabCount()) {
 				logger::debug("VanillaSettingsEngine: SettingsList.entryList found={} size={} - not populated yet",
 					haveEntryList, entryCount);
 				return;

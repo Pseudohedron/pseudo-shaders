@@ -1,7 +1,13 @@
 #include "Menu/MenuShortcuts.h"
 
+#include "Globals.h"
 #include "I18n/I18n.h"
+#include "Menu.h"
 #include "Menu/FeatureListRenderer.h"
+#include "Menu/Fonts.h"
+#include "Menu/MenuHeaderRenderer.h"
+#include "Menu/MenuLinks.h"
+#include "Utils/UI.h"
 
 #include <algorithm>
 
@@ -10,6 +16,9 @@ namespace MenuShortcuts
 	namespace
 	{
 		/// Fires while the main menu window, or a child of it, is focused, wherever in it Dispatch() runs.
+		bool helpRequested = false;
+		constexpr const char* kHelpPopupId = "##MenuShortcutHelp";
+
 		constexpr ImGuiInputFlags kRouteFlags = ImGuiInputFlags_RouteFocused | ImGuiInputFlags_RouteFromRootWindow;
 
 		const char* KeyName(ImGuiKey key)
@@ -56,7 +65,7 @@ namespace MenuShortcuts
 			add(Ids::kGeneral, ImGuiMod_Ctrl | ImGuiKey_3, [] { return T("menu.shortcuts.page_general", "Go to General"); }, {}, [open] { open(MenuPageIds::kGeneral); });
 		}
 
-		add(Ids::kOpenEditor, ImGuiMod_Ctrl | ImGuiKey_E, [] { return T("menu.shortcuts.open_editor", "Open the CS Editor"); }, actions.canOpenEditor, actions.openEditor);
+		add(Ids::kOpenEditor, ImGuiMod_Ctrl | ImGuiKey_E, [] { return T("menu.shortcuts.open_editor", "Open the OS Editor"); }, actions.canOpenEditor, actions.openEditor);
 		add(Ids::kHelp, ImGuiKey_F1, [] { return T("menu.shortcuts.help", "Help and shortcuts"); }, {}, actions.openHelp);
 
 		return table;
@@ -108,5 +117,64 @@ namespace MenuShortcuts
 			rows.push_back({ shortcut.label(), GetHint(table, shortcut.id) });
 		}
 		return rows;
+	}
+	void RequestHelp()
+	{
+		helpRequested = true;
+	}
+
+	void DrawHelp(const std::vector<Shortcut>& table)
+	{
+		if (std::exchange(helpRequested, false))
+			ImGui::OpenPopup(kHelpPopupId);
+		if (!ImGui::BeginPopup(kHelpPopupId))
+			return;
+
+		// Escape closes the popover, not the menu
+		if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+			globals::menu->ConsumeEscape();
+			ImGui::CloseCurrentPopup();
+		}
+
+		{
+			MenuFonts::FontRoleGuard heading(Menu::FontRole::Subheading);
+			ImGui::SeparatorText(T("menu.help.shortcuts", "Keyboard Shortcuts"));
+		}
+		if (ImGui::BeginTable("##HelpShortcuts", 2, ImGuiTableFlags_SizingFixedFit)) {
+			for (const auto& row : BuildHelpRows(table)) {
+				ImGui::TableNextRow();
+				ImGui::TableNextColumn();
+				ImGui::TextUnformatted(row.label);
+				ImGui::TableNextColumn();
+				ImGui::TextDisabled("%s", row.chords.c_str());
+			}
+			ImGui::EndTable();
+		}
+
+		{
+			MenuFonts::FontRoleGuard heading(Menu::FontRole::Subheading);
+			ImGui::SeparatorText(T("menu.help.help", "Help"));
+		}
+		for (size_t i = 0; i < MenuLinks::kAll.size(); ++i) {
+			const auto link = MenuLinks::kAll[i];
+			if (i > 0) {
+				ImGui::SameLine();
+				ImGui::TextDisabled("%s", "\xC2\xB7");  // middle dot
+				ImGui::SameLine();
+			}
+			ImGui::PushID(static_cast<int>(link));
+			if (ImGui::TextLink(MenuLinks::GetLabel(link)))
+				MenuLinks::Open(link);
+			ImGui::PopID();
+			Util::HoverTip(MenuLinks::GetUrl(link));
+		}
+
+		{
+			MenuFonts::FontRoleGuard heading(Menu::FontRole::Subheading);
+			ImGui::SeparatorText(T("menu.help.about", "About"));
+		}
+		ImGui::TextUnformatted(MenuHeaderRenderer::GetTitle().c_str());
+
+		ImGui::EndPopup();
 	}
 }

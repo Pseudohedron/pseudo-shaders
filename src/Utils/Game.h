@@ -3,11 +3,163 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
+#include <string_view>
+#include <vector>
+
+#include "Globals.h"
+
+/**
+ @def GET_INSTANCE_MEMBER
+ @brief Set variable in current namespace based on instance member from GetRuntimeData or GetVRRuntimeData.
+
+ @warning The class must have both a GetRuntimeData() and GetVRRuntimeData() function.
+
+ @param a_value The instance member value to access (e.g., renderTargets).
+ @param a_source The instance of the class (e.g., state).
+ @result The a_value will be set as a variable in the current namespace. (e.g., auto& renderTargets = state->renderTargets;)
+ */
+#define GET_INSTANCE_MEMBER(a_value, a_source)                                     \
+	/* Keep raw runtime check: this macro can be used before globals::ReInit(). */ \
+	auto& a_value = !REL::Module::IsVR() ? a_source->GetRuntimeData().a_value : a_source->GetVRRuntimeData().a_value;
+
+/**
+ @def GET_INSTANCE_MEMBER_PTR
+ @brief Return refptr to runtimedata in current namespace based on instance member from GetRuntimeData or GetVRRuntimeData.
+
+ @warning The class must have both a GetRuntimeData() and GetVRRuntimeData() function.
+
+ @param a_value The instance member value to access (e.g., renderTargets).
+ @param a_source The instance of the class (e.g., state).
+ @result The a_value will be returned as a refptr. (e.g., &state->renderTargets;)
+ */
+#define GET_INSTANCE_MEMBER_PTR(a_value, a_source)                                 \
+	/* Keep raw runtime check: this macro can be used before globals::ReInit(). */ \
+	&(!REL::Module::IsVR() ? a_source->GetRuntimeData().a_value : a_source->GetVRRuntimeData().a_value)
+
+/**
+ @def GET_INSTANCE_MEMBER_VRPTR
+ @brief Like GET_INSTANCE_MEMBER, for classes whose GetVRRuntimeData() returns
+ a pointer instead of a reference (e.g. ImageSpaceManager).
+
+ @warning The class must have GetRuntimeData() (reference) and GetVRRuntimeData() (pointer).
+
+ @param a_value The instance member value to access (e.g., BSImagespaceShaderApplyReflections).
+ @param a_source The instance of the class (e.g., imageSpaceManager).
+ @result The a_value will be set as a variable in the current namespace.
+ */
+#define GET_INSTANCE_MEMBER_VRPTR(a_value, a_source)                               \
+	/* Keep raw runtime check: this macro can be used before globals::ReInit(). */ \
+	auto& a_value = !REL::Module::IsVR() ? a_source->GetRuntimeData().a_value : a_source->GetVRRuntimeData()->a_value;
+
+/**
+ @def CALL_WITH_RUNTIME_DATA
+ @brief Invoke a_fn with a_source's VR-or-flat RuntimeData, picking by IsVR(). Use when
+ GetRuntimeData()/GetVRRuntimeData() return differently-laid-out struct types (so a single
+ ternary can't unify them) but the same logic still applies to either -- a_fn must be a
+ generic callable (e.g. a lambda taking `auto&`).
+
+ @warning The class must have both a GetRuntimeData() and GetVRRuntimeData() function.
+
+ @param a_source The instance of the class (e.g., shadowState).
+ @param a_fn A generic callable invoked with the resolved runtime data.
+ */
+#define CALL_WITH_RUNTIME_DATA(a_source, a_fn)                                                \
+	/* do/while(0): makes this act like one statement, safe inside a caller's own if/else. */ \
+	do {                                                                                      \
+		/* Keep raw runtime check: this macro can be used before globals::ReInit(). */        \
+		if (!REL::Module::IsVR())                                                             \
+			(a_fn)((a_source)->GetRuntimeData());                                             \
+		else                                                                                  \
+			(a_fn)((a_source)->GetVRRuntimeData());                                           \
+	} while (0)
+
+namespace Util::EnvironmentControls
+{
+	inline constexpr float kDefaultTimeScale = 20.0f;
+	inline constexpr float kHoursPerDay = 24.0f;
+
+	/// Select a weather, retargeting an existing lock and ending any temporary preview.
+	void ChangeWeather(RE::TESWeather* weather, bool instant);
+	/// Release locks and return to the engine's default weather.
+	void ResetWeather();
+	/// Refresh an edited current weather without releasing an active lock.
+	void RefreshWeather(RE::TESWeather* weather);
+	/// Hold the dominant weather during a slider interaction, ending any temporary preview.
+	void BeginGameHourScrub();
+	/// Release the slider's temporary weather lock, preserving any earlier explicit lock.
+	void EndGameHourScrub();
+	/// Set the hour and end any preview; optionally defer sky synchronization while scrubbing.
+	bool SetGameHour(float hour, bool synchronize = true);
+	/// Update the running or saved timescale and end any temporary preview.
+	void SetTimeScale(float timeScale);
+
+	/// Report successful installation of the existing engine weather guards.
+	void SetWeatherLockAvailable();
+	/// Return whether engine weather changes can be guarded.
+	bool IsWeatherLockAvailable();
+	/// Return the weather held by either editor, or nullptr.
+	RE::TESWeather* GetLockedWeather();
+	/// Replace a preview with an explicit weather lock; nullptr releases the lock.
+	void SetLockedWeather(RE::TESWeather* weather);
+	/// Maintain shared weather and preview-time locks once per frame.
+	void MaintainLocks();
+	/// Pause game time, ending any temporary preview first.
+	void PauseTime();
+	/// Restore game-time progression, ending any temporary preview first.
+	void ResumeTime();
+	/// Return whether the shared time control is paused.
+	bool IsTimePaused();
+	/** @brief True while the time pause belongs to a preview and ends with it. */
+	bool IsTimePausedByPreview();
+	/// Return the timescale to restore when resuming.
+	float GetSavedTimeScale();
+	/// Reset the running or saved timescale to its default.
+	void ResetTimeScale();
+	/// Keep time running across loading, sleep/wait and fast-travel menus.
+	void SetTimeRunningForMenu(bool needsRunningTime);
+	/// Start or retarget a weather/time lock; time-only previews hold current weather and Stop restores prior controls.
+	bool StartPreview(RE::TESWeather* weather, std::optional<float> hour);
+	/// Release the preview and restore the controls that preceded it, not the old game hour.
+	void StopPreview();
+	/// Return whether a temporary weather or time lock is active.
+	bool IsPreviewActive();
+}
+
+namespace Util::SceneTravel
+{
+	/** @brief Cache location-to-cell fallbacks after plugin records finish loading. */
+	void CacheLocationDestinations();
+	/** @brief Resolve a cell, worldspace or location to its validated console travel command. */
+	std::optional<std::string> GetCommand(RE::TESForm* destination, std::string_view cellEditorId = {});
+	/** @brief Queue travel on the game thread; return false if the destination is unavailable. */
+	bool Go(RE::TESForm* destination, std::string_view cellEditorId = {});
+}
 
 namespace Util
 {
+	inline constexpr float kFallbackCameraAspect = 16.0f / 9.0f;
+
+	/// Eyes packed side by side in per-frame render targets: 2 in VR, 1 flat.
+	inline uint32_t EyeCount() { return globals::game::isVR ? 2u : 1u; }
+
+	/// Width of one eye in a packed target that is `fullWidth` wide.
+	template <class T>
+	inline T EyeWidth(T fullWidth)
+	{
+		return fullWidth / static_cast<T>(EyeCount());
+	}
+
+	/**
+	 * @brief Address of the per-frame call inside the engine's main update that main-thread hooks wrap.
+	 *        Several features chain a thunk here, so the address is resolved in one place.
+	 */
+	[[nodiscard]] std::uintptr_t MainUpdateCallSite();
+
 	/** @brief Forces weather and refreshes its cloud passes and sky model. */
 	void ForceWeather(RE::Sky* a_sky, RE::TESWeather* a_weather, bool a_override);
+	/** @brief Holds settled weather without resetting the sky, forcing only a different or transitioning weather. */
+	void ReapplyWeatherLock(RE::Sky* a_sky, RE::TESWeather* a_weather);
 
 	/** @brief Pending celestial synchronization requests consumed by the sky update hook. */
 	struct CelestialTransitionRequest
@@ -29,6 +181,8 @@ namespace Util
 	/** @brief Returns the latest completed celestial-transition generation. */
 	[[nodiscard]] std::uint32_t GetCompletedCelestialTransitionGeneration();
 
+	void StoreTransform3x4NoScale(DirectX::XMFLOAT3X4& Dest, const RE::NiTransform& Source);
+
 	float4 TryGetWaterData(float offsetX, float offsetY);
 	float4 GetCameraData();
 	bool GetTemporal();
@@ -37,8 +191,46 @@ namespace Util
 	// Disable vanilla TAA (bUseTAA:Display). CS drives TAA itself.
 	void DisableVanillaTAA();
 	float GetVerticalFOVRad();
+	/** @brief Returns the visible sun disc's opacity, or zero when hidden. */
+	float GetSunVisibility();
+	/** @brief Returns the sun's normalized world direction from its current local position. */
+	RE::NiPoint3 GetSunDirection();
+	/** @brief Returns a moon's normalized world direction, including celestial synchronization. */
+	RE::NiPoint3 GetMoonDirection(const RE::Moon* moon);
 
-	RE::NiPoint3 GetEyePosition();
+	/** @brief Requests the optional True Directional Movement target API. */
+	void RequestTargetLockAPI();
+	/** @brief Returns the current TDM target handle, or an empty handle when unavailable. */
+	RE::ActorHandle GetTargetLockTarget();
+	/** @brief Returns the dialogue speaker handle, falling back to the last speaker. */
+	RE::ObjectRefHandle GetDialogueTarget();
+	/** @brief Returns the reference currently selected in the console. */
+	RE::NiPointer<RE::TESObjectREFR> GetSelectedConsoleReference();
+	/** @brief Returns the per-eye viewport aspect ratio, falling back to 16:9 before initialization. */
+	float GetCameraAspectRatio();
+	/** @brief Returns the flat camera's world FOV in degrees, or null when unavailable or in VR. */
+	float* GetWorldFOV();
+	/** @brief Gets the camera position using runtime-specific camera states. */
+	RE::NiPoint3 GetCameraPosition();
+	/** @brief Returns the head or reference position of a non-null reference. */
+	RE::NiPoint3 GetReferenceFocusPosition(RE::TESObjectREFR* a_ref);
+	/** @brief Returns camera-to-reference focus distance in game units. */
+	float GetCameraDistanceToReference(RE::TESObjectREFR* a_ref);
+	/** @brief Projects a flat-runtime reference into top-left depth texture coordinates. */
+	bool GetReferenceFocusCoord(RE::TESObjectREFR* a_ref, float2& a_focusCoord);
+	/** @brief Projects a flat-runtime world position into top-left normalized screen coordinates. */
+	bool GetWorldFocusCoord(const RE::NiPoint3& position, float2& a_focusCoord);
+
+	RE::NiPoint3 GetAverageEyePosition();
+	RE::NiPoint3 GetEyePosition(int eyeIndex);
+	RE::BSGraphics::ViewData GetCameraData(int eyeIndex);
+	/** @brief The world camera's camera-table entry: the jittered one the scene draws with, else the unjittered one; null if neither exists. */
+	RE::BSGraphics::CameraStateData* FindWorldCameraEntry();
+
+	/** @brief Whether the engine is accumulating the first-person view. */
+	bool IsFirstPersonPass();
+	/** @brief Distance from the first eye to the near side of the geometry's bound; 0 in the first-person view. */
+	float GetPassDistance(const RE::BSGeometry& a_geometry);
 
 	float2 ConvertToDynamic(float2 a_size, bool a_ignoreLock = false);
 
@@ -240,7 +432,42 @@ namespace Util
 	/** @brief Tangent of a sky billboard angular half-width, or the fallback when its bound is unavailable. */
 	float GetBillboardHalfTan(const RE::NiAVObject* a_billboard, const RE::NiPoint3& a_viewer, float a_fallback);
 
+	/** @brief Borrow the first scene owner (or first actor owner) in a bounded, AV-guarded parent walk; readSucceeded distinguishes faults. */
+	[[nodiscard]] RE::TESObjectREFR* FindSceneOwner(const RE::NiAVObject* object, bool actorOnly = false, bool* readSucceeded = nullptr) noexcept;
+
+	/** @brief Borrow the player's actual parent cell on the game thread, or nullptr. */
+	[[nodiscard]] const RE::TESObjectCELL* GetPlayerCell();
+
+	/** @brief Game-thread snapshot of the player's spatial location. Form pointers are borrowed. */
+	struct PlayerSpatialLocation
+	{
+		const RE::TESObjectCELL* cell;
+		const RE::TESWorldSpace* worldspace;  ///< Null for interiors or an unavailable exterior worldspace.
+		RE::NiPoint3 position;
+	};
+	[[nodiscard]] std::optional<PlayerSpatialLocation> GetPlayerSpatialLocation();
+
 	bool IsInterior();
+	/** @brief Returns the active interior cell or exterior worldspace's editor ID, or an empty view. */
+	std::string_view GetCurrentWorldspaceOrCellEditorID();
+	/** @brief Identifies object LOD tree geometry from its name and shader flags. */
+	bool IsObjectLODTree(const char* name, const RE::BSShaderProperty* property);
+	/** @brief Returns whether a reference is flora or a tree with a harvestable item. */
+	bool IsHarvestableFlora(RE::TESObjectREFR* a_ref);
+	/** @brief Returns the smallest sphere enclosing both bounds. */
+	RE::NiBound MergeBounds(const RE::NiBound& a_lhs, const RE::NiBound& a_rhs);
+	/** @brief Returns the calendar's zero-based month including the elapsed fraction of that month. */
+	float GetFractionalGameMonth(const RE::Calendar& calendar);
+	/** @brief Returns finite particle density times gravity velocity, or zero without precipitation data. */
+	float GetPrecipitationIntensity(const RE::TESWeather* weather);
+	/** @brief Identifies models under the architecture or dungeons asset directories. */
+	bool IsArchitecturalModel(const RE::TESModel* model);
+	/** @brief Returns whether a base form is a supported placed-fire candidate. */
+	bool IsPlacedFireCandidate(RE::TESBoundObject* a_base);
+	/** @brief Identifies additive fire geometry from effect material and particle data. */
+	bool IsFireGeometry(RE::BSGeometry* a_geometry);
+	/** @brief Finds fire geometry and appends visible positive-radius bounds, preserving ancestor culling. */
+	void CollectFireGeometry(RE::NiAVObject* a_object, bool a_hidden, bool& a_hasFire, std::vector<RE::NiBound>& a_samples);
 
 	/** @brief Sun disc visibility in [0, 1] from its sky shader blend alpha; 0 when the sun is missing or hidden. */
 	float GetSunVisibility(const RE::Sun* a_sun);
@@ -268,6 +495,26 @@ namespace Util
 	 * @param y Output parameter for the cell Y coordinate.
 	 */
 	void WorldToCell(const RE::NiPoint3& worldPos, int32_t& x, int32_t& y);
+
+	/** @brief Side length of an exterior cell in world units. */
+	inline constexpr float ExteriorCellSize = 4096.0f;
+
+	/** @brief The square block of exterior cells the engine currently keeps loaded around the player. */
+	struct ExteriorGrid
+	{
+		int32_t originX;  ///< Cell X of the grid's first column.
+		int32_t originY;  ///< Cell Y of the grid's first row.
+		uint32_t width;   ///< Cells per side.
+	};
+
+	/** @brief The loaded exterior grid, or nullopt in an interior, without a worldspace, or before the grid exists. */
+	[[nodiscard]] std::optional<ExteriorGrid> GetExteriorGrid();
+
+	/**
+	 * @brief Terrain of the attached cell at grid column x, row y, or nullptr when its land mesh is not loaded.
+	 * @param a_grid A grid from GetExteriorGrid.
+	 */
+	[[nodiscard]] const RE::TESObjectLAND* GetLoadedLand(const ExteriorGrid& a_grid, uint32_t x, uint32_t y);
 
 	/**
 	 * @brief Derives inward-facing world-space frustum planes from a camera frustum and transform.
