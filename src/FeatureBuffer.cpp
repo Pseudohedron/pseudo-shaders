@@ -16,6 +16,7 @@
 #include "Features/GrassLighting.h"
 #include "Features/HairSpecular.h"
 #include "Features/HairBacklighting.h"
+#include "Features/WaterCustomization.h"
 #include "Features/HorizonFix.h"
 #include "Features/IBL.h"
 #include "Features/LODBlending.h"
@@ -47,8 +48,8 @@ std::pair<unsigned char*, size_t> _GetFeatureBufferData(Ts... feat_datas)
 	// non-owning and must NOT be deleted by the caller.
 	constexpr size_t totalSize = (... + sizeof(Ts));
 	static_assert(((sizeof(Ts) % 16 == 0) && ...));
-	// Match the FeatureData b6 layout, including its unconditional trailing snow reservation.
-	static_assert(totalSize == 3936);
+	// Keep FeatureData b6 byte offsets stable even when Snow Cover is not loaded.
+	static_assert(totalSize == 4000);
 	alignas(16) static thread_local std::array<unsigned char, totalSize> storage;
 	size_t offset = 0;
 
@@ -106,5 +107,6 @@ std::pair<unsigned char*, size_t> GetFeatureBufferData(bool a_inWorld)
 		globals::features::viewAtmosphere.settings,
 		globals::features::proceduralAurora.GetCommonBufferData(),
 		globals::features::snowCover.GetCommonBufferData(a_inWorld),
-		globals::features::hairBacklighting.settings);
+		globals::features::hairBacklighting.settings,
+		globals::features::waterCustomization.GetCommonBufferData());
 }

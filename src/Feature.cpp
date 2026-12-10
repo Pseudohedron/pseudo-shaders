@@ -27,6 +27,7 @@
 #include "Features/HDRDisplay.h"
 #include "Features/HairSpecular.h"
 #include "Features/HairBacklighting.h"
+#include "Features/WaterCustomization.h"
 #include "Features/HorizonFix.h"
 #include "Features/IBL.h"
 #include "Features/InteriorSun.h"
@@ -302,6 +303,7 @@ namespace
 			&globals::features::lodBlending,
 			&globals::features::hairSpecular,
 			&globals::features::hairBacklighting,
+			&globals::features::waterCustomization,
 			&globals::features::interiorSun,
 			&globals::features::detailMaps,
 			&globals::features::furShells,
