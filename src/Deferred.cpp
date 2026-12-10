@@ -18,6 +18,7 @@
 #include "Features/IBL.h"
 #include "Features/LightLimitFix/ShadowCasterManager.h"
 #include "Features/PhysicalSky.h"
+#include "Features/RadianceCascades.h"
 #include "Features/ScreenSpaceGI.h"
 #include "Features/Skylighting.h"
 #include "Features/SubsurfaceScattering.h"
@@ -465,6 +466,11 @@ void Deferred::DeferredPasses()
 		ssgi.DrawSSGI();
 	auto [ssgi_ao, ssgi_y, ssgi_cocg, ssgi_gi_spec] = ssgi.GetOutputTextures();
 
+	// Its light and AO are applied in the composite below; run after SSGI, which also sets the game's SSAO switch.
+	auto& radianceCascades = globals::features::radianceCascades;
+	if (radianceCascades.loaded)
+		radianceCascades.Draw();
+
 	auto dispatchCount = Util::GetScreenDispatchCount(true);
 
 	auto& sss = globals::features::subsurfaceScattering;
@@ -481,6 +487,8 @@ void Deferred::DeferredPasses()
 
 	// Matches SKYLIGHTING_COVERAGE_REGISTER in DeferredCompositeCS.hlsl; t16-t20 are physical sky
 	constexpr UINT SKYLIGHTING_COVERAGE_SLOT = 21;
+	// Match RcTexture and RcAmbientTexture in DeferredCompositeCS.hlsl.
+	constexpr UINT RADIANCE_CASCADES_SLOT = 28;
 
 	// Deferred Composite
 	{
@@ -493,7 +501,7 @@ void Deferred::DeferredPasses()
 			Util::AsReal(albedo.SRV),                                                                        // t1  AlbedoTexture
 			Util::AsReal(normalRoughness.SRV),                                                               // t2  NormalRoughnessTexture
 			Util::AsReal(masks.SRV),                                                                         // t3  MasksTexture
-			dynamicCubemaps.loaded || globals::game::isVR ? Util::GetCurrentSceneDepthSRV(false) : nullptr,  // t4  DepthTexture (24/32-bit; HLSL type baked at compile via TERRAIN_BLENDING)
+			dynamicCubemaps.loaded || radianceCascades.loaded || globals::game::isVR ? Util::GetCurrentSceneDepthSRV(false) : nullptr,  // t4  DepthTexture (24/32-bit; HLSL type baked at compile via TERRAIN_BLENDING)
 			dynamicCubemaps.loaded ? Util::AsReal(reflectance.SRV) : nullptr,                                // t5  ReflectanceTexture
 			dynamicCubemaps.loaded ? dynamicCubemaps.envTexture->srv.get() : nullptr,                        // t6  EnvTexture
 			dynamicCubemaps.loaded ? dynamicCubemaps.envReflectionsTexture->srv.get() : nullptr,             // t7  EnvReflectionsTexture
@@ -528,6 +536,11 @@ void Deferred::DeferredPasses()
 
 		ID3D11ShaderResourceView* springDebugSRV = globals::features::wind.GetGrassWindSpringDebugSRV();
 		context->CSSetShaderResources(27, 1, &springDebugSRV);
+		ID3D11ShaderResourceView* rcSrvs[2]{
+			radianceCascades.loaded ? radianceCascades.GetCompositeSRV() : nullptr,         // t28 RcTexture
+			radianceCascades.loaded ? radianceCascades.GetCompositeAmbientSRV() : nullptr,  // t29 RcAmbientTexture
+		};
+		context->CSSetShaderResources(RADIANCE_CASCADES_SLOT, ARRAYSIZE(rcSrvs), rcSrvs);
 
 		ID3D11UnorderedAccessView* uavs[3]{ Util::AsReal(main.UAV), Util::AsReal(normals.UAV), Util::AsReal(motionVectors.UAV) };
 		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(uavs), uavs, nullptr);
@@ -540,6 +553,8 @@ void Deferred::DeferredPasses()
 
 		ID3D11ShaderResourceView* nullSRV = nullptr;
 		context->CSSetShaderResources(27, 1, &nullSRV);
+		ID3D11ShaderResourceView* nullRcSrvs[2]{};
+		context->CSSetShaderResources(RADIANCE_CASCADES_SLOT, ARRAYSIZE(nullRcSrvs), nullRcSrvs);
 	}
 
 	// VR: Bilateral stereo blend (the reprojection color-overwrite path is gone —
@@ -957,6 +972,9 @@ ID3D11ComputeShader* Deferred::GetComputeMainComposite()
 	if (globals::features::terrainBlending.loaded)
 		defines.push_back({ "TERRAIN_BLENDING", nullptr });
 
+	if (globals::features::radianceCascades.loaded)
+		defines.push_back({ "RADIANCE_CASCADES", nullptr });
+
 	return mainCompositeCS.Get(L"Data\\Shaders\\DeferredCompositeCS.hlsl", defines, "cs_5_0");
 }
 
@@ -992,6 +1010,9 @@ ID3D11ComputeShader* Deferred::GetComputeMainCompositeInterior()
 	// (R24_UNORM_X8_TYPELESS game depth) to `Texture2D<float>` (R32_FLOAT blendedDepth).
 	if (globals::features::terrainBlending.loaded)
 		defines.push_back({ "TERRAIN_BLENDING", nullptr });
+
+	if (globals::features::radianceCascades.loaded)
+		defines.push_back({ "RADIANCE_CASCADES", nullptr });
 
 	return mainCompositeInteriorCS.Get(L"Data\\Shaders\\DeferredCompositeCS.hlsl", defines, "cs_5_0");
 }

@@ -39,6 +39,7 @@
 #include "Features/ProceduralNightSky.h"
 #include "Features/CameraFX.h"
 #include "Features/NightEye.h"
+#include "Features/RadianceCascades.h"
 #include "Features/ProceduralSun.h"
 #include "Features/RainRefraction.h"
 #include "Features/RemoteControl.h"
@@ -159,6 +160,7 @@ namespace globals
 		ProceduralNightSky proceduralNightSky{};
 		CameraFX cameraFX{};
 		NightEye nightEye{};
+		RadianceCascades radianceCascades{};
 
 		namespace llf
 		{

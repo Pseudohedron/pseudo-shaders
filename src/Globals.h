@@ -73,6 +73,7 @@ struct ProceduralLightning;
 struct ProceduralNightSky;
 struct CameraFX;
 struct NightEye;
+struct RadianceCascades;
 
 class State;
 class Deferred;
@@ -197,6 +198,7 @@ namespace globals
 		extern ProceduralNightSky proceduralNightSky;
 		extern CameraFX cameraFX;
 		extern NightEye nightEye;
+		extern RadianceCascades radianceCascades;
 
 		namespace llf
 		{

@@ -980,6 +980,13 @@ namespace SharedData
 		float4 Neutral;
 	};
 
+	struct RadianceCascadesSettings
+	{
+		uint ReplaceAmbient;  // 1 while the composite replaces the game's ambient this frame
+		float AmbientKept;    // share of the game's ambient the composite leaves in place
+		float2 pad;
+	};
+
 	cbuffer FeatureData : register(b6)
 	{
 		GrassLightingSettings grassLightingSettings;
@@ -1020,6 +1027,7 @@ namespace SharedData
 		WaterCustomizationSettings waterCustomizationSettings;
 		ProceduralNightSkySettings proceduralNightSkySettings;
 		NightEyeSettings nightEyeSettings;
+		RadianceCascadesSettings radianceCascadesSettings;
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);

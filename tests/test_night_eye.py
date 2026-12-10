@@ -51,10 +51,10 @@ class NightEyeTests(unittest.TestCase):
             return re.findall(r"\b(float4)\s+(\w+);", text)
         self.assertEqual(fields(c), fields(h))
         self.assertEqual(len(fields(c)) * 16, 80)
-        self.assertRegex(shared, r"ProceduralNightSkySettings proceduralNightSkySettings;\s*NightEyeSettings nightEyeSettings;\s*\};")
+        self.assertRegex(shared, r"ProceduralNightSkySettings proceduralNightSkySettings;\s*NightEyeSettings nightEyeSettings;\s*RadianceCascadesSettings radianceCascadesSettings;\s*\};")
         packed = read("src/FeatureBuffer.cpp")
-        self.assertIn("static_assert(totalSize == 4144)", packed)
-        self.assertRegex(packed, r"proceduralNightSky.GetCommonBufferData\(\),\s*globals::features::nightEye.GetCommonBufferData\(\)\);")
+        self.assertIn("static_assert(totalSize == 4160)", packed)
+        self.assertRegex(packed, r"proceduralNightSky.GetCommonBufferData\(\),\s*globals::features::nightEye.GetCommonBufferData\(\),\s*globals::features::radianceCascades.GetCommonBufferData\(\)\);")
 
     def test_mask_slot_excludes_landscape_and_fur_and_rebinds_each_draw(self):
         shader = read("features/Night Eye/Shaders/NightEye/NightEye.hlsli")

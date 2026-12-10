@@ -1,6 +1,7 @@
 
 #include "Common/BRDF.hlsli"
 #include "Common/Color.hlsli"
+#include "Common/ColorManagement.hlsli"
 #include "Common/FrameBuffer.hlsli"
 #include "Common/GBuffer.hlsli"
 #include "Common/Math.hlsli"
@@ -94,6 +95,57 @@ void SampleSSGISpecular(uint2 pixCoord, sh2 lobe, inout float ao, out float3 il,
 }
 #endif
 
+#if defined(RADIANCE_CASCADES)
+// Radiance Cascades GI at full resolution: rgb irradiance / pi (linear), AO in w. Bound only while it
+// lights the scene; an unbound slot reports zero size, which turns the whole path off.
+Texture2D<float4> RcTexture : register(t28);
+// Visibility of the game's ambient traced by Radiance Cascades; bound only while it stands in for the AO there.
+Texture2D<unorm float3> RcAmbientTexture : register(t29);
+
+bool RcActive()
+{
+	uint w, h;
+	RcTexture.GetDimensions(w, h);
+	return w > 0;
+}
+
+bool RcAmbientActive()
+{
+	uint w, h;
+	RcAmbientTexture.GetDimensions(w, h);
+	return w > 0;
+}
+
+bool IsSkinMask(float2 mask)
+{
+	return mask.x > 0.0 && mask.y < 1.5;
+}
+
+// Skin is smoothed over a wider footprint than the cascades' own filter, so the half-resolution grid does not show on faces.
+float4 SampleRcSkin(uint2 pixCoord, out float3 ambient)
+{
+	const int2 maxCoord = int2(SharedData::BufferDim.xy) - 1;
+	const float centerDepth = SharedData::GetScreenDepth(DepthTexture[pixCoord]);
+	float4 sum = 0.0;
+	ambient = 0.0;
+	float totalWeight = 0.0;
+	[unroll] for (int y = -3; y <= 3; y += 3)
+	{
+		[unroll] for (int x = -3; x <= 3; x += 3)
+		{
+			const int2 tap = clamp(int2(pixCoord) + int2(x, y), 0, maxCoord);
+			const float difference = abs(SharedData::GetScreenDepth(DepthTexture[tap]) - centerDepth) / max(centerDepth * 0.01, 1.0);
+			const float weight = exp2(-difference * difference) * (IsSkinMask(MasksTexture[tap].xy) ? 1.0 : 0.05);
+			sum += RcTexture[tap] * weight;
+			ambient += RcAmbientTexture[tap] * weight;
+			totalWeight += weight;
+		}
+	}
+	ambient /= max(totalWeight, EPSILON_DIVISION);
+	return sum / max(totalWeight, EPSILON_DIVISION);
+}
+#endif
+
 #if defined(IBL)
 #	if !defined(DYNAMIC_CUBEMAPS)
 #		undef IBL
@@ -144,6 +196,46 @@ void SampleSSGISpecular(uint2 pixCoord, sh2 lobe, inout float ao, out float3 il,
 	float3 linDiffuseColor = Color::IrradianceToLinear(diffuseColor);
 	float3 normalWS = normalize(mul(FrameBuffer::CameraViewInverse[eyeIndex], float4(normalVS, 0)).xyz);
 
+#if defined(RADIANCE_CASCADES)
+	const bool rcActive = abs(depth - FrameBuffer::FarPlaneDepth()) > 1e-6 && RcActive();
+	float rcAo = 1.0;
+	float3 rcIndirect = 0.0;
+	if (rcActive) {
+		float3 tracedAmbient = RcAmbientTexture[dispatchID.xy];
+		float4 rc;
+		[branch] if (IsSkinMask(MasksTexture[dispatchID.xy].xy))
+			rc = SampleRcSkin(dispatchID.xy, tracedAmbient);
+		else
+			rc = RcTexture[dispatchID.xy];
+		float3 rcLinAlbedo = Color::IrradianceToLinear(albedo / Color::PBRLightingScale);
+		float rcVertexAO = 1.0 - Masks2Texture[dispatchID.xy].x;
+		rcAo = saturate(rc.a / max(rcVertexAO, EPSILON_DIVISION));
+		float3 multiBounceAo = MultiBounceAO(rcLinAlbedo, rcAo);
+		// Replace Ambient: the cascades supply the bounced light themselves, so the ambient gets the plain
+		// traced visibility and only the kept share of the game's term.
+		const bool replaceAmbient = SharedData::radianceCascadesSettings.ReplaceAmbient != 0;
+		float3 ambientVisibility = replaceAmbient ? rcAo : multiBounceAo;
+		[branch] if (RcAmbientActive())
+		{
+			float tracedLuminance = max(Color::RGBToLuminance(tracedAmbient), EPSILON_DIVISION);
+			float tracedVisibility = saturate(tracedLuminance / max(rcVertexAO, EPSILON_DIVISION));
+			ambientVisibility = min(1.0, (replaceAmbient ? tracedVisibility : MultiBounceAO(rcLinAlbedo, tracedVisibility)) * (tracedAmbient / tracedLuminance));
+		}
+		if (replaceAmbient)
+			ambientVisibility *= SharedData::radianceCascadesSettings.AmbientKept;
+
+		// The ambient's share of the diffuse target is its luminance (Masks.z) over the target's, split off with the target's own colour so no chroma is left behind as direct light.
+		const float diffuseLuma = Color::RGBToYCoCg(diffuseColor).x;
+		const float ambientShare = diffuseLuma > 0.0 ? saturate(MasksTexture[dispatchID.xy].z / diffuseLuma) : 0.0;
+		float3 rcAmbientColor = diffuseColor * ambientShare;
+		diffuseColor -= rcAmbientColor;
+		diffuseColor += ColorManagement::SceneColor::ScaleByLinear(rcAmbientColor, ambientVisibility);
+		linDiffuseColor = Color::IrradianceToLinear(diffuseColor);
+		// Added after the AO above: the trace already accounts for occlusion.
+		rcIndirect = rc.rgb * rcLinAlbedo;
+	}
+#endif
+
 #if defined(SKYLIGHTING)
 #	if defined(VR)
 	float3 positionMS = positionWS.xyz + FrameBuffer::CameraPosAdjust[eyeIndex].xyz - FrameBuffer::CameraPosAdjust[0].xyz;
@@ -189,6 +281,10 @@ void SampleSSGISpecular(uint2 pixCoord, sh2 lobe, inout float ao, out float3 il,
 	directionalAmbientColor = Color::YCoCgToRGB(directionalAmbientColor);
 	directionalAmbientColor = max(0, directionalAmbientColor);
 
+#	if defined(RADIANCE_CASCADES)
+	// Radiance Cascades already shaded the diffuse and its ambient above.
+	if (!rcActive)
+#	endif
 	{
 		float maxScale = 1.0;
 		if (directionalAmbientColor.x > 0.0)
@@ -205,9 +301,12 @@ void SampleSSGISpecular(uint2 pixCoord, sh2 lobe, inout float ao, out float3 il,
 		diffuseColor = Color::IrradianceToGamma(linDiffuseColor);
 		diffuseColor += Color::IrradianceToGamma(Color::IrradianceToLinear(directionalAmbientColor) * multiBounceSSGIAo);
 		linDiffuseColor = Color::IrradianceToLinear(diffuseColor);
+		linDiffuseColor += ssgiIl * linAlbedo;
 	}
+#endif
 
-	linDiffuseColor += ssgiIl * linAlbedo;
+#if defined(RADIANCE_CASCADES)
+	linDiffuseColor += rcIndirect;
 #endif
 
 	float3 color = linDiffuseColor + specularColor;
@@ -311,6 +410,11 @@ void SampleSSGISpecular(uint2 pixCoord, sh2 lobe, inout float ao, out float3 il,
 		}
 
 		finalIrradiance += ssgiIlSpecular;
+#	endif
+
+#	if defined(RADIANCE_CASCADES)
+		if (rcActive)
+			finalIrradiance *= SpecularOcclusion(saturate(dot(normalWS, V)), roughness * roughness, rcAo);
 #	endif
 
 		color += reflectance * finalIrradiance;

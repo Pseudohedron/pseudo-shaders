@@ -27,6 +27,7 @@
 #include "Features/ProceduralSun.h"
 #include "Features/ProceduralNightSky.h"
 #include "Features/NightEye.h"
+#include "Features/RadianceCascades.h"
 #include "Features/RainRefraction.h"
 #include "Features/Skin.h"
 #include "Features/Skylighting.h"
@@ -51,7 +52,7 @@ std::pair<unsigned char*, size_t> _GetFeatureBufferData(Ts... feat_datas)
 	constexpr size_t totalSize = (... + sizeof(Ts));
 	static_assert(((sizeof(Ts) % 16 == 0) && ...));
 	// Keep FeatureData b6 byte offsets stable even when Snow Cover is not loaded.
-	static_assert(totalSize == 4144);
+	static_assert(totalSize == 4160);
 	alignas(16) static thread_local std::array<unsigned char, totalSize> storage;
 	size_t offset = 0;
 
@@ -112,5 +113,6 @@ std::pair<unsigned char*, size_t> GetFeatureBufferData(bool a_inWorld)
 		globals::features::hairBacklighting.settings,
 		globals::features::waterCustomization.GetCommonBufferData(),
 		globals::features::proceduralNightSky.GetCommonBufferData(),
-		globals::features::nightEye.GetCommonBufferData());
+		globals::features::nightEye.GetCommonBufferData(),
+		globals::features::radianceCascades.GetCommonBufferData());
 }
