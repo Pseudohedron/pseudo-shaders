@@ -35,6 +35,7 @@
 #include "Features/PhysicalSky.h"
 #include "Features/PostProcessing.h"
 #include "Features/ProceduralAurora.h"
+#include "Features/ProceduralLightning.h"
 #include "Features/ProceduralSun.h"
 #include "Features/RainRefraction.h"
 #include "Features/RemoteControl.h"
@@ -151,6 +152,7 @@ namespace globals
 		PostProcessing postProcessing{};
 		SceneManager sceneManager{};
 		ProceduralAurora proceduralAurora{};
+		ProceduralLightning proceduralLightning{};
 
 		namespace llf
 		{

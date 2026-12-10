@@ -39,6 +39,7 @@
 #include "Features/PhysicalSky.h"
 #include "Features/PostProcessing.h"
 #include "Features/ProceduralAurora.h"
+#include "Features/ProceduralLightning.h"
 #include "Features/RainRefraction.h"
 #include "Features/ReverseZ.h"
 #include "Features/SceneManager.h"
@@ -287,6 +288,7 @@ namespace
 			&globals::features::cloudRelight,
 			&globals::features::proceduralSun,
 			&globals::features::proceduralAurora,
+			&globals::features::proceduralLightning,
 			&globals::features::waterEffects,
 			&globals::features::performanceOverlay,
 			&globals::features::subsurfaceScattering,
