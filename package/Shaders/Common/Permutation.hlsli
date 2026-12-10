@@ -78,6 +78,8 @@ namespace Permutation
 		static const uint IsSun = (1 << 4);
 		static const uint SuppressExternalEmittance = (1 << 5);
 		static const uint AdditiveLighting = (1 << 6);
+		static const uint IsStarField = (1 << 7);
+		static const uint IsGalaxyLayer = (1 << 8);
 		static const uint IsAurora = (1 << 10);
 		static const uint IsMoon = (1 << 11);
 		static const uint NoSkyScattering = (1 << 9);

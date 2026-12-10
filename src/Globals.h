@@ -70,6 +70,7 @@ struct SceneManager;
 struct ReverseZ;
 struct ProceduralAurora;
 struct ProceduralLightning;
+struct ProceduralNightSky;
 
 class State;
 class Deferred;
@@ -191,6 +192,7 @@ namespace globals
 		extern SceneManager sceneManager;
 		extern ProceduralAurora proceduralAurora;
 		extern ProceduralLightning proceduralLightning;
+		extern ProceduralNightSky proceduralNightSky;
 
 		namespace llf
 		{

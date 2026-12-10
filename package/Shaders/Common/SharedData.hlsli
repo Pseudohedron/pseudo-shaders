@@ -955,6 +955,22 @@ namespace SharedData
 		float pad0;
 	};
 
+	struct ProceduralNightSkySettings
+	{
+		uint enabled;
+		float starIntensity;
+		float starTwinkle;
+		float radianceLimit;
+		float galaxyIntensity;
+		float galaxyDust;
+		uint galaxyProcedural;
+		uint galaxyStyle;
+		float3 shootingStarHead;
+		float shootingStarIntensity;
+		float3 shootingStarTail;
+		float shootingStarWidth;
+	};
+
 	cbuffer FeatureData : register(b6)
 	{
 		GrassLightingSettings grassLightingSettings;
@@ -993,6 +1009,7 @@ namespace SharedData
 		SnowCoverSettings snowCoverSettings;
 		HairBacklightingSettings hairBacklightingSettings;
 		WaterCustomizationSettings waterCustomizationSettings;
+		ProceduralNightSkySettings proceduralNightSkySettings;
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);

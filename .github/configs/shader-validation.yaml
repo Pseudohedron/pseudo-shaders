@@ -224,6 +224,7 @@ file_common_defines:
             - LIGHT_LIMIT_FIX
             - LOD_BLENDING
             - PROCEDURAL_AURORA
+            - PROCEDURAL_NIGHT_SKY
             - PROCEDURAL_SUN
             - SCREEN_SPACE_SHADOWS
             - SKYLIGHTING
@@ -13091,6 +13092,7 @@ shaders:
                   - LIGHT_LIMIT_FIX
                   - LOD_BLENDING
                   - PROCEDURAL_AURORA
+                  - PROCEDURAL_NIGHT_SKY
                   - PROCEDURAL_SUN
                   - PSHADER
                   - SCREEN_SPACE_SHADOWS
@@ -13195,6 +13197,7 @@ shaders:
                   - LIGHT_LIMIT_FIX
                   - LOD_BLENDING
                   - PROCEDURAL_AURORA
+                  - PROCEDURAL_NIGHT_SKY
                   - PROCEDURAL_SUN
                   - SCREEN_SPACE_SHADOWS
                   - SKYLIGHTING

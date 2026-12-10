@@ -22,7 +22,7 @@ class WaterCustomizationTests(unittest.TestCase):
         self.assertEqual(fields(cpp_fields), fields(hlsl_fields))
         self.assertEqual(len(fields(cpp_fields)) * 4, 64)
         feature_data = self.block(r"cbuffer FeatureData.*?\{(.*?)\};", shared)
-        self.assertTrue(feature_data.strip().endswith("WaterCustomizationSettings waterCustomizationSettings;"))
+        self.assertIn("HairBacklightingSettings hairBacklightingSettings;\n\t\tWaterCustomizationSettings waterCustomizationSettings;\n\t\tProceduralNightSkySettings proceduralNightSkySettings;", feature_data)
 
     def test_default_settings_are_neutral(self):
         header = (ROOT / "src/Features/WaterCustomization.h").read_text()
