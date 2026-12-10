@@ -495,10 +495,43 @@ void NightEye::DataLoaded()
 	queryElapsed = kQueryInterval;
 }
 
+bool NightEye::CanGradeScene() const
+{
+	if (!postProcessReady.load(std::memory_order_acquire) || !globals::game::renderer || !globals::d3d::device)
+		return false;
+	const auto target = globals::features::cameraFX.GetSceneTarget();
+	if (!target.texture || !target.rtv)
+		return false;
+
+	D3D11_TEXTURE2D_DESC description{};
+	D3D11_RENDER_TARGET_VIEW_DESC viewDescription{};
+	target.texture->GetDesc(&description);
+	target.rtv->GetDesc(&viewDescription);
+	if (description.SampleDesc.Count != 1 || description.ArraySize != 1 || viewDescription.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || viewDescription.Texture2D.MipSlice != 0)
+		return false;
+	if (std::memcmp(&description, &inputDescription, sizeof(description)) == 0 && inputFormat == viewDescription.Format)
+		return inputTexture && inputView;
+
+	// A null output pointer validates the description without allocating the scene copy.
+	description.Usage = D3D11_USAGE_DEFAULT;
+	description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+	description.CPUAccessFlags = 0;
+	description.MiscFlags = 0;
+	return SUCCEEDED(globals::d3d::device->CreateTexture2D(&description, nullptr, nullptr));
+}
+
 bool NightEye::ReplacesImageSpaceModifier(const RE::TESImageSpaceModifier* a_modifier) const
 {
-	return loaded && settings.Enabled && postProcessReady.load(std::memory_order_acquire) && a_modifier &&
-	       std::ranges::find(imageSpaceModifiers, a_modifier) != imageSpaceModifiers.end();
+	return loaded && settings.Enabled && a_modifier &&
+	       std::ranges::find(imageSpaceModifiers, a_modifier) != imageSpaceModifiers.end() && IsGradeAvailable();
+}
+
+bool NightEye::IsGradeAvailable() const
+{
+	auto* state = globals::state;
+	if (!state || state->frameCount < gradeRetryFrame.load(std::memory_order_acquire))
+		return false;
+	return CanGradeScene();
 }
 
 bool NightEye::IsVisionModifier(const RE::TESImageSpaceModifier* a_modifier) const
@@ -536,10 +569,12 @@ void NightEye::DrawBeforeInterface()
 		return;
 	lastDrawnFrame = state->frameCount;
 
-	const auto target = globals::features::cameraFX.GetSceneTarget();
-	if (!target.texture || !target.rtv)
+	// The same availability decision gates the vanilla modifier, so vanilla and the grade never both run or both drop out.
+	if (state->frameCount < gradeRetryFrame.load(std::memory_order_acquire))
 		return;
-	RenderPostProcess(target.texture, target.rtv);
+	const auto target = globals::features::cameraFX.GetSceneTarget();
+	if (!target.texture || !target.rtv || !RenderPostProcess(target.texture, target.rtv))
+		gradeRetryFrame.store(state->frameCount + kGradeRetryFrames, std::memory_order_release);
 }
 
 void NightEye::GameLoaded()
@@ -666,15 +701,17 @@ void NightEye::SetupGeometry(RE::BSRenderPass* a_pass)
 	}
 }
 
-void NightEye::RenderPostProcess(ID3D11Texture2D* a_texture, ID3D11RenderTargetView* a_view)
+bool NightEye::RenderPostProcess(ID3D11Texture2D* a_texture, ID3D11RenderTargetView* a_view)
 {
-	if (!loaded || !parameters || !sampler || !blendState || !rasterizerState || !depthStencilState || activation <= 0.0f || !PrepareShaders())
-		return;
+	if (!loaded || !parameters || !sampler || !blendState || !rasterizerState || !depthStencilState || activation <= 0.0f)
+		return true;
+	if (!PrepareShaders())
+		return false;
 
 	auto* texture = a_texture;
 	auto* view = a_view;
 	if (!texture || !view || !PrepareInput(texture, view))
-		return;
+		return false;
 
 	const float direction = settings.AnaglyphSwap ? -1.0f : 1.0f;
 	const bool floatInput = inputFormat == DXGI_FORMAT_R16G16B16A16_FLOAT || inputFormat == DXGI_FORMAT_R32G32B32A32_FLOAT;
@@ -722,6 +759,7 @@ void NightEye::RenderPostProcess(ID3D11Texture2D* a_texture, ID3D11RenderTargetV
 		context->Draw(3, 0);
 	}
 	globals::profiler->EndPass();
+	return true;
 }
 
 void NightEye::LoadEyeshineMaskTable()

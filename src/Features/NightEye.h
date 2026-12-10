@@ -113,6 +113,7 @@ struct NightEye : Feature
 	bool IsEffectActive() const { return active.load(std::memory_order_acquire); }
 	/** @brief Returns the current Night Eye blend, from 0 when inactive to 1 when fully faded in. */
 	float GetActivation() const { return activation; }
+	/** @brief Returns true only when the Night Eye grade will draw this frame, so vanilla Night Eye applies otherwise. */
 	bool ReplacesImageSpaceModifier(const RE::TESImageSpaceModifier* a_modifier) const;
 	bool IsVisionModifier(const RE::TESImageSpaceModifier* a_modifier) const;
 
@@ -132,7 +133,9 @@ private:
 	void QueryGame(bool a_actorVision);
 	bool PrepareShaders();
 	bool PrepareInput(ID3D11Texture2D* a_output, ID3D11RenderTargetView* a_view);
-	void RenderPostProcess(ID3D11Texture2D* a_texture, ID3D11RenderTargetView* a_view);
+	bool CanGradeScene() const;
+	bool IsGradeAvailable() const;
+	bool RenderPostProcess(ID3D11Texture2D* a_texture, ID3D11RenderTargetView* a_view);
 	void LoadEyeshineMaskTable();
 	void LoadEyeshineMaskTextures();
 	bool IsEyeGeometry(RE::BSRenderPass* a_pass);
@@ -141,7 +144,10 @@ private:
 	std::vector<const RE::EffectSetting*> effects;
 	std::vector<const RE::TESImageSpaceModifier*> imageSpaceModifiers;
 	std::vector<const RE::TESImageSpaceModifier*> visionModifiers;
+	static constexpr std::uint32_t kGradeRetryFrames = 120;
 	std::atomic<bool> postProcessReady{ false };
+	// Frame before which a failed grade keeps vanilla Night Eye applied.
+	std::atomic<std::uint32_t> gradeRetryFrame{ 0 };
 	std::atomic<bool> active{ false };
 	std::atomic<bool> queryPending{ false };
 	std::atomic<std::shared_ptr<const Affiliations>> affiliations;

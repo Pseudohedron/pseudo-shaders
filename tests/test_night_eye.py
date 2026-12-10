@@ -17,8 +17,22 @@ class NightEyeTests(unittest.TestCase):
         self.assertIn("NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT", cpp)
         self.assertRegex(cpp, r"GetCommonBufferData\(\) const\s*\{\s*if \(!loaded \|\| !settings.Enabled \|\| !ImageSpaceModifiers::IsSupported\(\)\)\s*return \{\};")
         self.assertIn("if (!loaded || !settings.Enabled || !ImageSpaceModifiers::IsSupported() || activation <= 0.0f", cpp)
-        self.assertIn("return loaded && settings.Enabled && postProcessReady.load", cpp)
+        self.assertIn("return loaded && settings.Enabled && a_modifier &&", cpp)
         self.assertIn("func(a_manager, a_multiply, a_add, a_mod, a_strength);", read("src/Features/ImageSpaceModifiers.cpp"))
+
+    def test_vanilla_night_eye_applies_when_the_grade_cannot_run(self):
+        cpp = read("src/Features/NightEye.cpp")
+        replaces = cpp.split("bool NightEye::ReplacesImageSpaceModifier", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("IsGradeAvailable()", replaces)
+        available = cpp.split("bool NightEye::IsGradeAvailable", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("gradeRetryFrame", available)
+        self.assertIn("CanGradeScene()", available)
+        can = cpp.split("bool NightEye::CanGradeScene", 1)[1].split("\n}\n", 1)[0]
+        for check in ("postProcessReady", "SampleDesc.Count != 1", "D3D11_RTV_DIMENSION_TEXTURE2D", "CreateTexture2D(&description, nullptr, nullptr)"):
+            self.assertIn(check, can)
+        draw = cpp.split("void NightEye::DrawBeforeInterface", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("gradeRetryFrame.store", draw)
+        self.assertIn("!RenderPostProcess(", draw)
 
     def test_four_new_bits_are_unique_mirrored_and_keep_existing_positions(self):
         cpp = read("src/State.h").split("enum class ExtraShaderDescriptors : uint32_t", 1)[1].split("};", 1)[0]
