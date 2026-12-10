@@ -4,6 +4,7 @@
 #include "PCH.h"
 
 #include "Buffer.h"
+#include "CameraFX.h"
 #if defined(ENABLE_EFFECTS11)
 #	include "Effects11.h"
 #endif
@@ -258,6 +259,7 @@ namespace
 		{
 			globals::features::screenshotFeature.SnapshotCleanScene();
 			globals::features::hdrDisplay.SetUIBuffer();
+			globals::features::cameraFX.DrawBeforeInterface();
 			func(a1);
 		}
 		static inline REL::Relocation<decltype(thunk)> func;

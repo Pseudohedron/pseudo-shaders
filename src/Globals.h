@@ -71,6 +71,7 @@ struct ReverseZ;
 struct ProceduralAurora;
 struct ProceduralLightning;
 struct ProceduralNightSky;
+struct CameraFX;
 
 class State;
 class Deferred;
@@ -193,6 +194,7 @@ namespace globals
 		extern ProceduralAurora proceduralAurora;
 		extern ProceduralLightning proceduralLightning;
 		extern ProceduralNightSky proceduralNightSky;
+		extern CameraFX cameraFX;
 
 		namespace llf
 		{

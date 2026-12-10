@@ -98,6 +98,11 @@ namespace Util
 		return a_tau > T(0) ? T(1) - std::exp(-a_deltaTime / a_tau) : T(1);
 	}
 
+	inline float Approach(float current, float target, float riseRate, float fallRate, float step) noexcept
+	{
+		return target > current ? std::min(target, current + riseRate * step) : std::max(target, current - fallRate * step);
+	}
+
 	/** @brief True when every component of the vector is finite. */
 	[[nodiscard]] inline bool IsFinite(const DirectX::SimpleMath::Vector3& a_value) noexcept
 	{

@@ -37,6 +37,7 @@
 #include "Features/ProceduralAurora.h"
 #include "Features/ProceduralLightning.h"
 #include "Features/ProceduralNightSky.h"
+#include "Features/CameraFX.h"
 #include "Features/ProceduralSun.h"
 #include "Features/RainRefraction.h"
 #include "Features/RemoteControl.h"
@@ -155,6 +156,7 @@ namespace globals
 		ProceduralAurora proceduralAurora{};
 		ProceduralLightning proceduralLightning{};
 		ProceduralNightSky proceduralNightSky{};
+		CameraFX cameraFX{};
 
 		namespace llf
 		{

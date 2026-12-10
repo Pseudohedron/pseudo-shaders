@@ -41,6 +41,7 @@
 #include "Features/ProceduralAurora.h"
 #include "Features/ProceduralLightning.h"
 #include "Features/ProceduralNightSky.h"
+#include "Features/CameraFX.h"
 #include "Features/RainRefraction.h"
 #include "Features/ReverseZ.h"
 #include "Features/SceneManager.h"
@@ -291,6 +292,7 @@ namespace
 			&globals::features::proceduralAurora,
 			&globals::features::proceduralLightning,
 			&globals::features::proceduralNightSky,
+			&globals::features::cameraFX,
 			&globals::features::waterEffects,
 			&globals::features::performanceOverlay,
 			&globals::features::subsurfaceScattering,
