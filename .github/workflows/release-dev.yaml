@@ -279,5 +279,5 @@ jobs:
                   commit: ${{ github.sha }}
                   name: "Open Shaders (dev) — latest build ${{ needs.build.outputs.version }}"
                   prerelease: "true"
-                  artifacts: "${{ github.workspace }}/dist/CommunityShaders_AIO-*.7z"
+                  artifacts: "${{ github.workspace }}/dist/*_AIO-*.7z"
                   body-file: ${{ steps.changelog.outputs.body-file }}

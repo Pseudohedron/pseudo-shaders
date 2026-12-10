@@ -65,6 +65,12 @@ option(
     "Zip the base mod and addons to their own 7z file in dist."
     ON
 )
+set(
+    AIO_ARCHIVE_PREFIX
+    "PseudoPshaders"
+    CACHE STRING
+    "Filename prefix of the AIO archive (<prefix>_AIO-<timestamp>)."
+)
 option(
     AIO_ZIP_TO_DIST
     "Zip the base mod and addons to a AIO 7z file in dist."
@@ -1480,9 +1486,9 @@ if(AIO_ZIP_TO_DIST)
     # keeps the UTC timestamp as before, but the command writes a stable
     # stamp file that CMake can track as OUTPUT.
     if(SEVENZ_EXECUTABLE)
-        set(TARGET_AIO_ZIP "${PROJECT_NAME}_AIO-${UTC_NOW}.7z")
+        set(TARGET_AIO_ZIP "${AIO_ARCHIVE_PREFIX}_AIO-${UTC_NOW}.7z")
     else()
-        set(TARGET_AIO_ZIP "${PROJECT_NAME}_AIO-${UTC_NOW}.zip")
+        set(TARGET_AIO_ZIP "${AIO_ARCHIVE_PREFIX}_AIO-${UTC_NOW}.zip")
     endif()
     set(AIO_ARCHIVE "${CMAKE_SOURCE_DIR}/dist/${TARGET_AIO_ZIP}")
     set(AIO_ZIP_STAMP "${CMAKE_CURRENT_BINARY_DIR}/aio_package.stamp")
@@ -1707,9 +1713,9 @@ endif()
 # release-ready bundle as the automated path. Prefers a real 7z binary;
 # falls back to CMake's built-in tar-as-zip when 7z isn't installed.
 if(SEVENZ_EXECUTABLE)
-    set(AIO_PACKAGE "${DIST_PATH}/${PROJECT_NAME}_AIO-${UTC_NOW}.7z")
+    set(AIO_PACKAGE "${DIST_PATH}/${AIO_ARCHIVE_PREFIX}_AIO-${UTC_NOW}.7z")
 else()
-    set(AIO_PACKAGE "${DIST_PATH}/${PROJECT_NAME}_AIO-${UTC_NOW}.zip")
+    set(AIO_PACKAGE "${DIST_PATH}/${AIO_ARCHIVE_PREFIX}_AIO-${UTC_NOW}.zip")
 endif()
 set(AIO_MANUAL_STAGE_DIR "${CMAKE_CURRENT_BINARY_DIR}/aio_manual_stage")
 set(_aio_manual_cmds

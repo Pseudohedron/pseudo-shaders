@@ -160,7 +160,7 @@ jobs:
                   set -euo pipefail
                   # -print -quit (not `find | head -1`): avoids a SIGPIPE-triggered
                   # nonzero `find` exit under pipefail if more than one match exists.
-                  aio_7z=$(find dist -maxdepth 1 -name 'CommunityShaders_AIO-*.7z' -print -quit)
+                  aio_7z=$(find dist -maxdepth 1 -name '*_AIO-*.7z' -print -quit)
                   if [ -z "$aio_7z" ]; then
                     echo "::warning::No AIO archive in dist/; skipping FOMOD package."
                     exit 0
@@ -193,7 +193,7 @@ jobs:
 
                   # The clang-cl lane's AIO supplies the optional experimental DLL; a missing or
                   # unextractable artifact just means the FOMOD has no clang-cl page.
-                  clang_aio=$(find clang-dist -maxdepth 1 \( -name 'CommunityShaders_AIO-*.7z' -o -name 'CommunityShaders_AIO-*.zip' \) -print -quit 2>/dev/null || true)
+                  clang_aio=$(find clang-dist -maxdepth 1 \( -name '*_AIO-*.7z' -o -name '*_AIO-*.zip' \) -print -quit 2>/dev/null || true)
                   if [ -n "$clang_aio" ]; then
                     mkdir -p fomod-work/clang
                     if 7z x -y -ofomod-work/clang "$clang_aio" 'SKSE/Plugins/CommunityShaders.dll' >/dev/null; then

@@ -28,7 +28,7 @@ on:
                 required: false
                 default: ""
             artifact_pattern:
-                description: "Artifact glob pattern. Defaults: `CommunityShaders_AIO-*.7z` in aio mode, `CommunityShaders-*.7z` (core .7z) in matrix mode."
+                description: "Artifact glob pattern. Defaults: `*_AIO-*.7z` in aio mode, `CommunityShaders-*.7z` (core .7z) in matrix mode."
                 required: false
                 default: ""
             mod_filename:
@@ -173,7 +173,7 @@ jobs:
                   # already-working upload pipeline's logic.
                   if [ "$MODE" = "aio" ]; then
                     EFFECTIVE_MOD_ID="${INPUT_NEXUS_MOD_ID:-180419}"
-                    EFFECTIVE_ARTIFACT="${INPUT_ARTIFACT_PATTERN:-CommunityShaders_AIO-*.7z}"
+                    EFFECTIVE_ARTIFACT="${INPUT_ARTIFACT_PATTERN:-*_AIO-*.7z}"
                     EFFECTIVE_FILENAME="${INPUT_MOD_FILENAME:-Open Shaders}"
                   else
                     EFFECTIVE_MOD_ID="${INPUT_NEXUS_MOD_ID:-86492}"

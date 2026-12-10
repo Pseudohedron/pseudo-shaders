@@ -209,7 +209,7 @@ jobs:
                   # semantic-release's floor for every RC cut from dev.
                   commit: ${{ github.event.pull_request.head.sha }}
                   prerelease: true
-                  artifacts: "${{ github.workspace }}/dist/CommunityShaders_AIO-*.7z"
+                  artifacts: "${{ github.workspace }}/dist/*_AIO-*.7z"
                   body-file: release-notes.md
                   download-artifact: "false"
 
@@ -224,7 +224,7 @@ jobs:
                   # step above for why dev-reachable preview tags break releases.
                   commit: ${{ github.event.pull_request.head.sha }}
                   prerelease: true
-                  artifacts: "${{ github.workspace }}/dist/CommunityShaders_AIO-*.7z"
+                  artifacts: "${{ github.workspace }}/dist/*_AIO-*.7z"
                   generate-release-notes: "true"
                   download-artifact: "false"
 

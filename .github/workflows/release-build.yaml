@@ -51,7 +51,7 @@ jobs:
                   RELEASE_TAG: ${{ github.event.release.tag_name }}
               run: |
                   set -euo pipefail
-                  if gh release view "$RELEASE_TAG" --json assets -q '.assets[].name' 2>/dev/null | grep -q '^CommunityShaders_AIO-.*\.7z$'; then
+                  if gh release view "$RELEASE_TAG" --json assets -q '.assets[].name' 2>/dev/null | grep -q '_AIO-.*\.7z$'; then
                     echo "AIO archive already attached to $RELEASE_TAG -- skipping rebuild."
                     echo "needs-build=false" >> "$GITHUB_OUTPUT"
                   else
@@ -144,7 +144,7 @@ jobs:
         uses: ./.github/workflows/nexus-upload.yaml
         with:
             tag: ${{ github.event.release.tag_name }}
-            # aio mode (the default) ships CommunityShaders_AIO-*.7z to the fork
+            # aio mode (the default) ships *_AIO-*.7z to the fork
             # page (180419); leave artifact_pattern unset so it uses that default
             # rather than the CORE archive. Real upload (dry_run=false): the
             # reusable workflow skips a version already on Nexus, so re-runs are safe.
