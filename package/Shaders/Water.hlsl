@@ -997,8 +997,9 @@ WaterNormalData GetWaterNormal(PS_INPUT input, float distanceFactor, float norma
 	return result;
 }
 
+float GetScreenDepthWater(float2 screenPosition, uint a_useVR = 0);
+
 #			if !defined(LOD) && NUM_SPECULAR_LIGHTS == 0 && defined(DEPTH) && !defined(VERTEX_ALPHA_DEPTH) && !defined(UNDERWATER) && !defined(VR)
-float GetScreenDepthWater(float2 screenPosition, uint a_useVR);
 
 static const uint kTraceSteps = 20;
 static const uint kTraceRefineSteps = 4;
@@ -1138,7 +1139,7 @@ float3 GetWaterSpecularColor(PS_INPUT input, float3 normal, float3 viewDirection
 
 static const float ShoreFadeDepth = 12.0;
 
-float GetScreenDepthWater(float2 screenPosition, uint a_useVR = 0)
+float GetScreenDepthWater(float2 screenPosition, uint a_useVR)
 {
 	float depth = FrameBuffer::ToStandardDepth(DepthTex.Load(float3(screenPosition, 0)).x);
 #			if defined(VR)  // VR appears to use hard coded values
