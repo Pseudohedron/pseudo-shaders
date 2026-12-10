@@ -3,6 +3,7 @@
 #include "Features/Effects11.h"
 #include "Features/HDRDisplay.h"
 #include "Features/ImageSpaceModifiers.h"
+#include "Features/NightEye.h"
 #include "Features/LinearLighting.h"
 #include "Features/PostProcessing.h"
 #include "Features/ReverseZ.h"
@@ -1185,6 +1186,8 @@ float CameraFX::GetSceneEncoding(bool a_hdrTarget) const
 
 void CameraFX::DrawBeforeInterface()
 {
+	// HDR and upscaling can enter here before Night Eye's interface detour.
+	globals::features::nightEye.DrawBeforeInterface();
 	if (!loaded)
 		return;
 	if (!settings.Enabled) {

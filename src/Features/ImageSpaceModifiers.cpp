@@ -1,6 +1,7 @@
 #include "ImageSpaceModifiers.h"
 
 #include "Features/CameraFX.h"
+#include "Features/NightEye.h"
 #include "Utils/VersionedRelocation.h"
 
 #include <mutex>
@@ -30,6 +31,14 @@ namespace ImageSpaceModifiers
 		{
 			static void thunk(RE::ImageSpaceManager* a_manager, const RE::ImageSpaceBaseData* a_multiply, const RE::ImageSpaceBaseData* a_add, const RE::ImageSpaceModData* a_mod, float a_strength)
 			{
+				auto& nightEye = globals::features::nightEye;
+				if (nightEye.ReplacesImageSpaceModifier(currentModifier)) {
+					if (a_strength > 0.f && nightEye.IsVisionModifier(currentModifier)) {
+						const std::scoped_lock guard(lock);
+						nightEyeActive = true;
+					}
+					return;
+				}
 				if (a_multiply && a_add && a_mod && globals::features::cameraFX.TakesOverModifiers()) {
 					CameraFXModifiers::Record(currentModifier, *a_multiply, *a_add, *a_mod, a_strength);
 					RE::ImageSpaceBaseData multiply = *a_multiply;

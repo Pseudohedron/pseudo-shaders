@@ -34,7 +34,25 @@ file_common_defines:
         VSHADER: *id002
     Effect.hlsl:
         CSHADER: *id001
-        PSHADER: *id002
+        PSHADER:
+            - NIGHT_EYE
+            - CLOUD_SHADOWS
+            - DYNAMIC_CUBEMAPS
+            - EFFECTS11
+            - EXP_HEIGHT_FOG
+            - IBL
+            - LIGHT_LIMIT_FIX
+            - LOD_BLENDING
+            - SCREEN_SPACE_SHADOWS
+            - SKYLIGHTING
+            - SSS
+            - TERRAIN_BLENDING
+            - TERRAIN_SHADOWS
+            - UNIFIED_WATER
+            - VANILLA_FRESNEL
+            - VOLUMETRIC_SHADOWS
+            - WATER_EFFECTS
+            - WETNESS_EFFECTS
         VSHADER: *id002
     ISApplyVolumetricLighting.hlsl:
         CSHADER: *id001
@@ -117,6 +135,7 @@ file_common_defines:
         CSHADER: *id001
         PSHADER:
             - HAIR_BACKLIGHTING
+            - NIGHT_EYE
             - CLOUD_SHADOWS
             - CS_HAIR
             - CS_SKIN
@@ -374,7 +393,28 @@ shaders:
     - file: Effect.hlsl
       configs:
           PSHADER:
-              common_defines: *id010
+              common_defines:
+                  - NIGHT_EYE
+                  - CLOUD_SHADOWS
+                  - D3DCOMPILE_DEBUG
+                  - D3DCOMPILE_SKIP_OPTIMIZATION
+                  - DYNAMIC_CUBEMAPS
+                  - EFFECTS11
+                  - EXP_HEIGHT_FOG
+                  - IBL
+                  - LIGHT_LIMIT_FIX
+                  - LOD_BLENDING
+                  - PSHADER
+                  - SCREEN_SPACE_SHADOWS
+                  - SKYLIGHTING
+                  - SSS
+                  - TERRAIN_BLENDING
+                  - TERRAIN_SHADOWS
+                  - UNIFIED_WATER
+                  - VANILLA_FRESNEL
+                  - VOLUMETRIC_SHADOWS
+                  - WATER_EFFECTS
+                  - WETNESS_EFFECTS
               entries:
                   - entry: Effect:Pixel:0
                     defines: *id001
@@ -11419,6 +11459,7 @@ shaders:
       configs:
           PSHADER:
               common_defines:
+                  - NIGHT_EYE
                   - CLOUD_SHADOWS
                   - CS_HAIR
                   - CS_SKIN

@@ -971,6 +971,15 @@ namespace SharedData
 		float shootingStarWidth;
 	};
 
+	struct NightEyeSettings
+	{
+		float4 Eye;
+		float4 Actor;
+		float4 Enemy;
+		float4 Ally;
+		float4 Neutral;
+	};
+
 	cbuffer FeatureData : register(b6)
 	{
 		GrassLightingSettings grassLightingSettings;
@@ -1010,6 +1019,7 @@ namespace SharedData
 		HairBacklightingSettings hairBacklightingSettings;
 		WaterCustomizationSettings waterCustomizationSettings;
 		ProceduralNightSkySettings proceduralNightSkySettings;
+		NightEyeSettings nightEyeSettings;
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);

@@ -25,10 +25,10 @@ class ProceduralNightSkyTests(unittest.TestCase):
         sizes = {"uint": 4, "float": 4, "float3": 12}
         self.assertEqual(sum(sizes[t] for t, _ in fields(cpp)), 64)
         self.assertIn("sizeof(PerFrameData) == 64", header)
-        self.assertRegex(shared, r"WaterCustomizationSettings waterCustomizationSettings;\s*ProceduralNightSkySettings proceduralNightSkySettings;\s*\};")
+        self.assertRegex(shared, r"WaterCustomizationSettings waterCustomizationSettings;\s*ProceduralNightSkySettings proceduralNightSkySettings;\s*NightEyeSettings nightEyeSettings;\s*\};")
         packed = read("src/FeatureBuffer.cpp")
-        self.assertIn("static_assert(totalSize == 4064)", packed)
-        self.assertRegex(packed, r"waterCustomization.GetCommonBufferData\(\),\s*globals::features::proceduralNightSky.GetCommonBufferData\(\)\);")
+        self.assertIn("static_assert(totalSize == 4144)", packed)
+        self.assertRegex(packed, r"waterCustomization.GetCommonBufferData\(\),\s*globals::features::proceduralNightSky.GetCommonBufferData\(\),\s*globals::features::nightEye.GetCommonBufferData\(\)\);")
 
     def test_default_off_and_runtime_passthrough(self):
         header = read("src/Features/ProceduralNightSky.h")
