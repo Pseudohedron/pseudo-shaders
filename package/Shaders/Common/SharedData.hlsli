@@ -845,7 +845,6 @@ namespace SharedData
 		float2 pad1;
 	};
 
-#if defined(SNOW_COVER) && (defined(PSHADER) || defined(COMPUTESHADER))
 	struct SnowCoverSettings
 	{
 		float Month;
@@ -902,7 +901,6 @@ namespace SharedData
 		uint LandscapeGridWidth;
 		uint LandscapeMaterialMode;
 	};
-#endif
 
 	struct ProceduralAuroraSettings
 	{
@@ -958,9 +956,7 @@ namespace SharedData
 		RainRefractionSettings rainRefractionSettings;
 		ViewAtmosphereSettings viewAtmosphereSettings;
 		ProceduralAuroraSettings proceduralAuroraSettings;
-#if defined(SNOW_COVER) && (defined(PSHADER) || defined(COMPUTESHADER))
 		SnowCoverSettings snowCoverSettings;
-#endif
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);
