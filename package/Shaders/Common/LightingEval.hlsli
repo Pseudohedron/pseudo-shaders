@@ -10,6 +10,9 @@
 #elif defined(GRASS_LIGHTING)
 #	include "Common/PBRMath.hlsli"
 #endif
+#if defined(HAIR) && defined(HAIR_BACKLIGHTING)
+#	include "HairBacklighting/HairBacklighting.hlsli"
+#endif
 #if defined(WETNESS_EFFECTS)
 #	include "WetnessEffects/WetnessEffects.hlsli"
 #endif
@@ -148,10 +151,16 @@ void EvaluateLighting(DirectContext context, MaterialProperties material, float3
 	lightingOutput = (DirectLightingOutput)0;
 #if defined(TRUE_PBR)
 	PBR::GetDirectLightInput(lightingOutput, context, material, tbnTr, uv);
+#	if defined(HAIR) && defined(HAIR_BACKLIGHTING)
+	HairBacklighting::AddDirectLight(lightingOutput, context, tbnTr[2], material.BaseColor);
+#	endif
 #elif defined(LIGHTING)
 #	if defined(CS_HAIR_SHADING)
 	if (SharedData::hairSpecularSettings.Enabled) {
 		Hair::GetHairDirectLight(lightingOutput, context, material, tbnTr, uv);
+#		if defined(HAIR_BACKLIGHTING)
+		HairBacklighting::AddDirectLight(lightingOutput, context, tbnTr[2], material.BaseColor);
+#		endif
 		return;
 	}
 #	endif
@@ -169,6 +178,9 @@ void EvaluateLighting(DirectContext context, MaterialProperties material, float3
 	const float NdotL = dot(context.worldNormal, context.lightDir);
 	float3 diffuseLightColor = context.lightColor * context.detailedShadow;
 	lightingOutput.diffuse = LightDisk::DiffuseCosine(NdotL, context.lightDisk) * diffuseLightColor * Color::VanillaNormalization();
+#	if defined(HAIR) && defined(HAIR_BACKLIGHTING)
+	HairBacklighting::AddDirectLight(lightingOutput, context, tbnTr[2], material.BaseColor);
+#	endif
 #	if defined(TREE_ANIM)
 	[branch] if (SharedData::foliageLightingSettings.EnableFoliageScattering != 0)
 	{

@@ -15,6 +15,7 @@
 #include "Features/GrassCollision.h"
 #include "Features/GrassLighting.h"
 #include "Features/HairSpecular.h"
+#include "Features/HairBacklighting.h"
 #include "Features/HorizonFix.h"
 #include "Features/IBL.h"
 #include "Features/LODBlending.h"
@@ -45,6 +46,9 @@ std::pair<unsigned char*, size_t> _GetFeatureBufferData(Ts... feat_datas)
 	// instead of allocating/freeing every UpdateSharedData call. The returned pointer is
 	// non-owning and must NOT be deleted by the caller.
 	constexpr size_t totalSize = (... + sizeof(Ts));
+	static_assert(((sizeof(Ts) % 16 == 0) && ...));
+	// Match the FeatureData b6 layout, including its unconditional trailing snow reservation.
+	static_assert(totalSize == 3936);
 	alignas(16) static thread_local std::array<unsigned char, totalSize> storage;
 	size_t offset = 0;
 
@@ -101,5 +105,6 @@ std::pair<unsigned char*, size_t> GetFeatureBufferData(bool a_inWorld)
 		globals::features::rainRefraction.GetCommonBufferData(),
 		globals::features::viewAtmosphere.settings,
 		globals::features::proceduralAurora.GetCommonBufferData(),
-		globals::features::snowCover.GetCommonBufferData(a_inWorld));
+		globals::features::snowCover.GetCommonBufferData(a_inWorld),
+		globals::features::hairBacklighting.settings);
 }

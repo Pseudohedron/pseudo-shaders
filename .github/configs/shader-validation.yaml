@@ -116,6 +116,7 @@ file_common_defines:
     Lighting.hlsl:
         CSHADER: *id001
         PSHADER:
+            - HAIR_BACKLIGHTING
             - CLOUD_SHADOWS
             - CS_HAIR
             - CS_SKIN

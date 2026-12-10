@@ -19,6 +19,7 @@ struct GrassLighting;
 struct FoliageLighting;
 struct GrassOptimizations;
 struct HairSpecular;
+struct HairBacklighting;
 struct HorizonFix;
 struct IBL;
 struct LightLimitFix;
@@ -133,6 +134,7 @@ namespace globals
 		extern FoliageLighting foliageLighting;
 		extern GrassOptimizations grassOptimizations;
 		extern HairSpecular hairSpecular;
+		extern HairBacklighting hairBacklighting;
 		extern HorizonFix horizonFix;
 		extern IBL ibl;
 		extern LightLimitFix lightLimitFix;
