@@ -1186,6 +1186,8 @@ float CameraFX::GetSceneEncoding(bool a_hdrTarget) const
 
 void CameraFX::DrawBeforeInterface()
 {
+	if (REL::Module::IsVR())
+		return;
 	// HDR and upscaling can enter here before Night Eye's interface detour.
 	globals::features::nightEye.DrawBeforeInterface();
 	if (!loaded)

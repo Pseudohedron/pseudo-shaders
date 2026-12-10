@@ -17,6 +17,7 @@ class CameraFXTests(unittest.TestCase):
         self.assertIn("return loaded && settings.Enabled && settings.ReplaceModifiers && ImageSpaceModifiers::IsSupported()", cpp)
         draw = cpp.split("void CameraFX::DrawBeforeInterface()", 1)[1]
         self.assertLess(draw.index("if (!settings.Enabled)"), draw.index("GetSceneTarget()"))
+        self.assertLess(draw.index("if (REL::Module::IsVR())"), draw.index("nightEye.DrawBeforeInterface();"))
         shared = read("src/Features/ImageSpaceModifiers.cpp")
         self.assertIn("func(a_manager, a_multiply, a_add, a_mod, a_strength);", shared)
         self.assertIn("globals::features::cameraFX.TakesOverModifiers()", shared)
