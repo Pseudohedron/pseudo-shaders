@@ -492,12 +492,19 @@ public:
 		IsSun = 1 << 4,
 		SuppressExternalEmittance = 1 << 5,
 		AdditiveLighting = 1 << 6,
+		IsStarField = 1 << 7,
+		IsGalaxyLayer = 1 << 8,
 		IsAurora = 1 << 10,
 		IsMoon = 1 << 11,
 		ProjectedTextureIsSRGB = 1 << 12,
 		GrassPBR = 1 << 13,
 		NoSkyScattering = 1 << 9,  ///< Cloud layer drawn without Effects11 cloud scattering
 		IsSecunda = 1 << 14,
+		NightEyeEyeshine = 1u << 15,
+		NightEyeMask = 1u << 16,
+		// Two-bit affiliation: 0 nonactor, 1 neutral, 2 enemy, 3 ally.
+		NightEyeActorLow = 1u << 17,
+		NightEyeActorHigh = 1u << 18,
 		// --- Open Shaders fork-only flags below: reserved high end, not upstream's sequence. ---
 		IsEye = 1u << 31,
 		IsCharacterRainSurface = 1u << 30,

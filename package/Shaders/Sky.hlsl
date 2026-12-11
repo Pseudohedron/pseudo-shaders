@@ -80,6 +80,9 @@ struct VS_OUTPUT
 
 #if defined(HORIZFADE)
 	float TexCoord2: TEXCOORD2;
+#	if defined(PROCEDURAL_NIGHT_SKY)
+	float3 StarDirection: TEXCOORD7;
+#	endif
 #endif
 
 #if defined(TEX) || defined(DITHER) || defined(HORIZFADE)
@@ -226,6 +229,9 @@ VS_OUTPUT main(VS_INPUT input)
 	vsout.TexCoord2.x = saturate((1.0 / 17.0) * eyeHeightDelta);
 	vsout.Color.xyz = BlendColor[0].xyz * VParams;
 	vsout.Color.w = BlendColor[0].w;
+#		if defined(PROCEDURAL_NIGHT_SKY)
+	vsout.StarDirection = input.Position.xyz;
+#		endif
 
 #	else  // MOONMASK HORIZFADE
 
@@ -412,6 +418,10 @@ float GetPhysSkyCloudShadow(float3 viewDir, uint2 pxCoord)
 
 #	if defined(EFFECTS11) && (defined(CLOUDS) || defined(EFFECTS11_CELESTIAL_EXTINCTION) || defined(EFFECTS11_SKY_GRADIENT))
 #		include "Effects11/SkyScattering.hlsli"
+#	endif
+
+#	if defined(PROCEDURAL_NIGHT_SKY) && defined(HORIZFADE)
+#		include "ProceduralNightSky/ProceduralNightSky.hlsli"
 #	endif
 
 float3 ComposeSkyColor(float3 skyColor, float3 textureColor, float3 skyOffset, bool composeAuthoredSky)
@@ -743,6 +753,23 @@ PS_OUTPUT main(PS_INPUT input)
 	                                       1.5 * ComposeSkyColor(input.Color.xyz, baseColor.xyz, skyScale, false);
 	psout.Color.xyz *= skyBrightnessMultiplier;
 	psout.Color.w = input.TexCoord2.x * (baseColor.w * input.Color.w);
+#			if defined(PROCEDURAL_NIGHT_SKY)
+	float3 starDirection = normalize(input.StarDirection);
+	float starPixelAngle = length(fwidth(starDirection));
+	bool proceduralNightSkyActive = SharedData::proceduralNightSkySettings.enabled && (Permutation::ExtraShaderDescriptor & (Permutation::ExtraFlags::InWorld | Permutation::ExtraFlags::InReflection));
+	bool proceduralStarField = proceduralNightSkyActive && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsStarField);
+	if (proceduralNightSkyActive && (Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsGalaxyLayer))
+		psout.Color.xyz *= SharedData::proceduralNightSkySettings.galaxyIntensity;
+	[branch] if (proceduralStarField)
+	{
+		float3 starTint = 1.5 * Color::Sky(input.Color.xyz) * input.Color.w * skyBrightnessMultiplier;
+#				if defined(EFFECTS11)
+		if (SharedData::enbSettings.Enable)
+			starTint *= SharedData::enbSettings.StarsIntensity;
+#				endif
+		psout.Color = ProceduralNightSky::Shade(starDirection, normalize(input.WorldPosition.xyz), starPixelAngle, starTint, input.TexCoord2.x);
+	}
+#			endif
 #		else
 
 	float3 vertexColor = input.Color.xyz;

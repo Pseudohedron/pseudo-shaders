@@ -30,6 +30,7 @@
 #include "Features/LinearLighting.h"
 #include "Features/PerformanceOverlay.h"
 #include "Features/PostProcessing.h"
+#include "Features/ProceduralNightSky.h"
 #include "Features/RainRefraction.h"
 #include "Features/RemoteControl/NvPerf.h"
 #include "Features/SceneManager.h"
@@ -97,12 +98,20 @@ void State::UpdateLightingShaderPermutation(RE::BSRenderPass* a_pass)
 
 void State::UpdateSkyShaderPermutation(RE::BSRenderPass* a_pass)
 {
+	permutationData.ExtraShaderDescriptor &= ~(static_cast<uint32_t>(ExtraShaderDescriptors::IsStarField) | static_cast<uint32_t>(ExtraShaderDescriptors::IsGalaxyLayer));
 	permutationData.ExtraShaderDescriptor &= ~(static_cast<uint32_t>(State::ExtraShaderDescriptors::IsSun) | static_cast<uint32_t>(State::ExtraShaderDescriptors::IsMoon) | static_cast<uint32_t>(State::ExtraShaderDescriptors::IsSecunda) | static_cast<uint32_t>(State::ExtraShaderDescriptors::NoSkyScattering));
 
 	if (!a_pass || !a_pass->shaderProperty)
 		return;
 
 	auto* skyProperty = static_cast<const RE::BSSkyShaderProperty*>(a_pass->shaderProperty);
+	if (skyProperty->uiSkyObjectType == RE::BSSkyShaderProperty::SkyObject::SO_STARS && globals::features::proceduralNightSky.loaded) {
+		const auto layer = globals::features::proceduralNightSky.GetStarsLayer(a_pass->geometry);
+		if (layer == ProceduralNightSky::StarsLayer::StarField)
+			permutationData.ExtraShaderDescriptor |= static_cast<uint32_t>(ExtraShaderDescriptors::IsStarField);
+		else if (layer == ProceduralNightSky::StarsLayer::Galaxy)
+			permutationData.ExtraShaderDescriptor |= static_cast<uint32_t>(ExtraShaderDescriptors::IsGalaxyLayer);
+	}
 	if (skyProperty->uiSkyObjectType == RE::BSSkyShaderProperty::SkyObject::SO_CLOUDS) {
 		// Bottled Shaders keeps cloud layer 28 out of the scattering
 		constexpr std::uint16_t kNoScatteringCloudLayer = 28;

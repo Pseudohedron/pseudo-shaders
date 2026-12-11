@@ -19,6 +19,8 @@ struct GrassLighting;
 struct FoliageLighting;
 struct GrassOptimizations;
 struct HairSpecular;
+struct HairBacklighting;
+struct WaterCustomization;
 struct HorizonFix;
 struct IBL;
 struct LightLimitFix;
@@ -67,6 +69,11 @@ struct Skin;
 struct SceneManager;
 struct ReverseZ;
 struct ProceduralAurora;
+struct ProceduralLightning;
+struct ProceduralNightSky;
+struct CameraFX;
+struct NightEye;
+struct RadianceCascades;
 
 class State;
 class Deferred;
@@ -133,6 +140,8 @@ namespace globals
 		extern FoliageLighting foliageLighting;
 		extern GrassOptimizations grassOptimizations;
 		extern HairSpecular hairSpecular;
+		extern HairBacklighting hairBacklighting;
+		extern WaterCustomization waterCustomization;
 		extern HorizonFix horizonFix;
 		extern IBL ibl;
 		extern LightLimitFix lightLimitFix;
@@ -185,6 +194,11 @@ namespace globals
 		extern PostProcessing postProcessing;
 		extern SceneManager sceneManager;
 		extern ProceduralAurora proceduralAurora;
+		extern ProceduralLightning proceduralLightning;
+		extern ProceduralNightSky proceduralNightSky;
+		extern CameraFX cameraFX;
+		extern NightEye nightEye;
+		extern RadianceCascades radianceCascades;
 
 		namespace llf
 		{

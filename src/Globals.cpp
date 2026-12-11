@@ -22,6 +22,8 @@
 #include "Features/GrassOptimizations.h"
 #include "Features/HDRDisplay.h"
 #include "Features/HairSpecular.h"
+#include "Features/HairBacklighting.h"
+#include "Features/WaterCustomization.h"
 #include "Features/HorizonFix.h"
 #include "Features/IBL.h"
 #include "Features/InteriorSun.h"
@@ -33,6 +35,11 @@
 #include "Features/PhysicalSky.h"
 #include "Features/PostProcessing.h"
 #include "Features/ProceduralAurora.h"
+#include "Features/ProceduralLightning.h"
+#include "Features/ProceduralNightSky.h"
+#include "Features/CameraFX.h"
+#include "Features/NightEye.h"
+#include "Features/RadianceCascades.h"
 #include "Features/ProceduralSun.h"
 #include "Features/RainRefraction.h"
 #include "Features/RemoteControl.h"
@@ -100,6 +107,8 @@ namespace globals
 		LinearLighting linearLighting{};
 		LODBlending lodBlending{};
 		HairSpecular hairSpecular{};
+		HairBacklighting hairBacklighting{};
+		WaterCustomization waterCustomization{};
 		HorizonFix horizonFix{};
 		InteriorSun interiorSun{};
 		FurShells furShells{};
@@ -147,6 +156,11 @@ namespace globals
 		PostProcessing postProcessing{};
 		SceneManager sceneManager{};
 		ProceduralAurora proceduralAurora{};
+		ProceduralLightning proceduralLightning{};
+		ProceduralNightSky proceduralNightSky{};
+		CameraFX cameraFX{};
+		NightEye nightEye{};
+		RadianceCascades radianceCascades{};
 
 		namespace llf
 		{

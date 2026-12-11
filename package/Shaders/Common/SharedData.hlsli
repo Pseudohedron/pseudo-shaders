@@ -845,7 +845,6 @@ namespace SharedData
 		float2 pad1;
 	};
 
-#if defined(SNOW_COVER) && (defined(PSHADER) || defined(COMPUTESHADER))
 	struct SnowCoverSettings
 	{
 		float Month;
@@ -902,7 +901,6 @@ namespace SharedData
 		uint LandscapeGridWidth;
 		uint LandscapeMaterialMode;
 	};
-#endif
 
 	struct ProceduralAuroraSettings
 	{
@@ -921,6 +919,72 @@ namespace SharedData
 		float CurtainSize;        // curtain width and height relative to the default
 		float CurtainCount;       // curtains drawn, 1 .. 7; a fraction fades the last one in or out
 		float3 BodyDisplayColor;  // main curtain color in display space
+	};
+
+	struct HairBacklightingSettings
+	{
+		uint Enable;
+		float Strength;
+		float ScatterWidth;
+		float EdgeFalloff;
+		float InteriorGlow;
+		float Absorption;
+		float DarkBoost;
+		float DarkThreshold;
+		float HeadOcclusion;
+		uint3 pad;
+	};
+
+	struct WaterCustomizationSettings
+	{
+		float Brightness;
+		float ReflectionAmount;
+		float RefractionAmount;
+		float SunSpecularMultiplier;
+		float WaveAmplitude;
+		float FresnelMin;
+		float FresnelMax;
+		float Muddiness;
+		float CausticsStrength;
+		float CausticsTiling;
+		float CausticsSpeed;
+		float CausticsDispersion;
+		float ParallaxStrength;
+		uint ParallaxQuality;
+		uint TracedReflections;
+		float pad0;
+	};
+
+	struct ProceduralNightSkySettings
+	{
+		uint enabled;
+		float starIntensity;
+		float starTwinkle;
+		float radianceLimit;
+		float galaxyIntensity;
+		float galaxyDust;
+		uint galaxyProcedural;
+		uint galaxyStyle;
+		float3 shootingStarHead;
+		float shootingStarIntensity;
+		float3 shootingStarTail;
+		float shootingStarWidth;
+	};
+
+	struct NightEyeSettings
+	{
+		float4 Eye;
+		float4 Actor;
+		float4 Enemy;
+		float4 Ally;
+		float4 Neutral;
+	};
+
+	struct RadianceCascadesSettings
+	{
+		uint ReplaceAmbient;  // 1 while the composite replaces the game's ambient this frame
+		float AmbientKept;    // share of the game's ambient the composite leaves in place
+		float2 pad;
 	};
 
 	cbuffer FeatureData : register(b6)
@@ -958,9 +1022,12 @@ namespace SharedData
 		RainRefractionSettings rainRefractionSettings;
 		ViewAtmosphereSettings viewAtmosphereSettings;
 		ProceduralAuroraSettings proceduralAuroraSettings;
-#if defined(SNOW_COVER) && (defined(PSHADER) || defined(COMPUTESHADER))
 		SnowCoverSettings snowCoverSettings;
-#endif
+		HairBacklightingSettings hairBacklightingSettings;
+		WaterCustomizationSettings waterCustomizationSettings;
+		ProceduralNightSkySettings proceduralNightSkySettings;
+		NightEyeSettings nightEyeSettings;
+		RadianceCascadesSettings radianceCascadesSettings;
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);

@@ -26,6 +26,8 @@
 #include "Features/GrassOptimizations.h"
 #include "Features/HDRDisplay.h"
 #include "Features/HairSpecular.h"
+#include "Features/HairBacklighting.h"
+#include "Features/WaterCustomization.h"
 #include "Features/HorizonFix.h"
 #include "Features/IBL.h"
 #include "Features/InteriorSun.h"
@@ -37,6 +39,11 @@
 #include "Features/PhysicalSky.h"
 #include "Features/PostProcessing.h"
 #include "Features/ProceduralAurora.h"
+#include "Features/ProceduralLightning.h"
+#include "Features/ProceduralNightSky.h"
+#include "Features/CameraFX.h"
+#include "Features/NightEye.h"
+#include "Features/RadianceCascades.h"
 #include "Features/RainRefraction.h"
 #include "Features/ReverseZ.h"
 #include "Features/SceneManager.h"
@@ -285,6 +292,11 @@ namespace
 			&globals::features::cloudRelight,
 			&globals::features::proceduralSun,
 			&globals::features::proceduralAurora,
+			&globals::features::proceduralLightning,
+			&globals::features::proceduralNightSky,
+			&globals::features::cameraFX,
+			&globals::features::nightEye,
+			&globals::features::radianceCascades,
 			&globals::features::waterEffects,
 			&globals::features::performanceOverlay,
 			&globals::features::subsurfaceScattering,
@@ -300,6 +312,8 @@ namespace
 			&globals::features::viewAtmosphere,
 			&globals::features::lodBlending,
 			&globals::features::hairSpecular,
+			&globals::features::hairBacklighting,
+			&globals::features::waterCustomization,
 			&globals::features::interiorSun,
 			&globals::features::detailMaps,
 			&globals::features::furShells,
