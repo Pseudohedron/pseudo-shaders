@@ -308,6 +308,54 @@ void RadianceCascades::SetupResources()
 	auto device = globals::d3d::device;
 	passCB = eastl::make_unique<ConstantBuffer>(ConstantBufferDesc<PassCB>(), "RadianceCascades::PassCB");
 
+	D3D11_SAMPLER_DESC samplerDesc = {
+		.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT,
+		.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
+		.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
+		.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
+		.MaxAnisotropy = 1,
+		.MinLOD = 0,
+		.MaxLOD = D3D11_FLOAT32_MAX
+	};
+	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, pointSampler.put()));
+	Util::SetResourceName(pointSampler.get(), "RadianceCascades::PointSampler");
+	samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, linearSampler.put()));
+	Util::SetResourceName(linearSampler.get(), "RadianceCascades::LinearSampler");
+
+	samplerDesc.AddressU = samplerDesc.AddressV = samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, wrapSampler.put()));
+	Util::SetResourceName(wrapSampler.get(), "RadianceCascades::LinearWrapSampler");
+}
+
+bool RadianceCascades::EnsureResources()
+{
+	if (unavailable)
+		return false;
+	if (texPacked && shadersCompiled)
+		return true;
+	try {
+		if (!texPacked)
+			AllocateResources();
+		if (!shadersCompiled)
+			CompileShaders();
+	} catch (const std::exception& e) {
+		logger::error("[RadianceCascades] Resource setup failed: {}", e.what());
+		texPacked.reset();  // marks the allocation incomplete so a retry starts over
+		unavailable = true;
+		return false;
+	}
+	if (!ShadersReady()) {
+		unavailable = true;
+		return false;
+	}
+	return true;
+}
+
+void RadianceCascades::AllocateResources()
+{
+	auto device = globals::d3d::device;
+
 	D3D11_TEXTURE2D_DESC mainDesc{};
 	REX::W32::AsReal(globals::game::renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN].texture)->GetDesc(&mainDesc);
 	outputSize[0] = std::max(1u, mainDesc.Width / 2);
@@ -363,28 +411,8 @@ void RadianceCascades::SetupResources()
 	texCascadeShare[0] = MakeTexture(cascadeTexSize[0], cascadeTexSize[1], DXGI_FORMAT_R16_FLOAT, 1, "RadianceCascades::CascadeShareA");
 	texCascadeShare[1] = MakeTexture(cascadeTexSize[0], cascadeTexSize[1], DXGI_FORMAT_R16_FLOAT, 1, "RadianceCascades::CascadeShareB");
 
-	D3D11_SAMPLER_DESC samplerDesc = {
-		.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT,
-		.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP,
-		.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
-		.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP,
-		.MaxAnisotropy = 1,
-		.MinLOD = 0,
-		.MaxLOD = D3D11_FLOAT32_MAX
-	};
-	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, pointSampler.put()));
-	Util::SetResourceName(pointSampler.get(), "RadianceCascades::PointSampler");
-	samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, linearSampler.put()));
-	Util::SetResourceName(linearSampler.get(), "RadianceCascades::LinearSampler");
-
-	samplerDesc.AddressU = samplerDesc.AddressV = samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
-	DX::ThrowIfFailed(device->CreateSamplerState(&samplerDesc, wrapSampler.put()));
-	Util::SetResourceName(wrapSampler.get(), "RadianceCascades::LinearWrapSampler");
-
 	SetupFarResources();
 	SetupInteriorResources();
-	CompileShaders();
 }
 
 void RadianceCascades::SetupInteriorResources()
@@ -760,7 +788,9 @@ bool RadianceCascades::TerrainHeightmapReady() const
 
 void RadianceCascades::ClearShaderCache()
 {
-	CompileShaders();
+	// Recompiled on the render thread by the next enabled Draw.
+	shadersCompiled = false;
+	unavailable = false;
 }
 
 void RadianceCascades::CompileShaders()
@@ -810,6 +840,7 @@ void RadianceCascades::CompileShaders()
 		logger::warn("[RadianceCascades] An albedo map shader failed to compile; off-screen bounce uses the Bounce Albedo setting.");
 	if (!ShadersReady())
 		logger::warn("[RadianceCascades] A near layer shader failed to compile; the feature stays inactive.");
+	shadersCompiled = true;
 }
 
 void RadianceCascades::BuildRadianceMips()
@@ -868,6 +899,12 @@ void RadianceCascades::Draw()
 {
 	packedReady = false;
 	ambientReady = false;
+
+	// A failed setup is retried only after the feature has been switched off and on again, or the shader cache cleared.
+	if (!settings.Enabled)
+		unavailable = false;
+	else if (!globals::state->isMapMenuOpen)
+		EnsureResources();
 
 	// The game's SSAO would darken a second time under this AO; it is taken over only while this lights the scene.
 	auto imageSpaceManager = RE::ImageSpaceManager::GetSingleton();

@@ -182,6 +182,9 @@ private:
 	static_assert(sizeof(PassCB) % 16 == 0, "PassCB must be 16-byte aligned");
 
 	void CompileShaders();
+	/// Allocates the render targets and compiles the shaders on first use while enabled; false when unavailable.
+	bool EnsureResources();
+	void AllocateResources();
 	/// Clamps settings read from disk or the menu into their valid ranges.
 	void ValidateSettings();
 	bool ShadersReady() const { return prepCS && cascadeCS && resolveCS && packCS; }
@@ -275,6 +278,8 @@ private:
 	bool ambientReady = false;
 	bool ambientHasHistory = false;
 	int current = 0;  ///< Which of the history pairs is written this frame.
+	bool shadersCompiled = false;
+	bool unavailable = false;  ///< Lazy setup failed; stays off until re-enabled or the shader cache is cleared.
 	bool hasHistory = false;
 	bool packedReady = false;
 	std::optional<bool> gameSAO;  ///< The game's own SSAO switch before this took it over; set only while this lights the scene.

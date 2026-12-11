@@ -57,6 +57,33 @@ class RadianceCascadesTests(unittest.TestCase):
         self.assertIn("saoBlur->enableSAO = *gameSAO;", cpp)
         self.assertIn("gameSAO.reset();", cpp)
 
+    def test_resources_and_shaders_are_allocated_lazily(self):
+        cpp = read("src/Features/RadianceCascades.cpp").replace("\r\n", "\n")
+        setup = re.search(r"void RadianceCascades::SetupResources\(\)\n\{(.*?)\n\}\n", cpp, re.S)[1]
+        self.assertNotIn("MakeTexture", setup)
+        self.assertNotIn("CompileShaders", setup)
+        self.assertNotIn("SetupInteriorResources", setup)
+        clear = re.search(r"void RadianceCascades::ClearShaderCache\(\)\n\{(.*?)\n\}\n", cpp, re.S)[1]
+        self.assertNotIn("CompileShaders();", clear)
+        ensure = re.search(r"bool RadianceCascades::EnsureResources\(\)\n\{(.*?)\n\}\n", cpp, re.S)[1]
+        self.assertIn("AllocateResources();", ensure)
+        self.assertIn("CompileShaders();", ensure)
+        self.assertIn("unavailable = true;", ensure)
+        draw = re.search(r"void RadianceCascades::Draw\(\)\n\{(.*?)\n\}\n", cpp, re.S)[1]
+        self.assertRegex(draw, r"if \(!settings\.Enabled\)\s*unavailable = false;\s*else if \(!globals::state->isMapMenuOpen\)\s*EnsureResources\(\);")
+        self.assertEqual(cpp.count("CompileShaders();"), 1)
+        self.assertEqual(cpp.count("AllocateResources();"), 1)
+
+    def test_deferred_binds_rc_only_when_resources_are_ready(self):
+        cpp = read("src/Features/RadianceCascades.cpp")
+        self.assertRegex(cpp, r"return packedReady \? texPacked->srv\.get\(\) : nullptr;")
+        self.assertRegex(cpp, r"return packedReady && ambientReady \? texPackedAmbient->srv\.get\(\) : nullptr;")
+        self.assertIn("return loaded && settings.Enabled && settings.LightScene && ShadersReady();", cpp)
+        self.assertIn("packedReady = true;", cpp)
+        deferred = read("src/Deferred.cpp")
+        self.assertIn("radianceCascades.loaded ? radianceCascades.GetCompositeSRV() : nullptr", deferred)
+        self.assertIn("radianceCascades.loaded ? radianceCascades.GetCompositeAmbientSRV() : nullptr", deferred)
+
     def test_registered_and_policy_entries(self):
         self.assertIn("&globals::features::radianceCascades,", read("src/Feature.cpp"))
         self.assertIn("RadianceCascades radianceCascades{};", read("src/Globals.cpp"))
