@@ -169,7 +169,7 @@ namespace PresetContent
 		const auto first = Util::PathToUtf8(*relative.begin());
 		return first == "InteriorOnly" || first == "TimeOfDay" || first == "Weather" || first == "Locations";
 	}
-	/** @brief Whether a relative file identifies one OS Editor record document. */
+	/** @brief Whether a relative file identifies one CS Editor record document. */
 	inline bool IsRecordFile(const std::filesystem::path& relative)
 	{
 		return !relative.empty() && !relative.has_root_path() && relative.extension() == ".json" &&

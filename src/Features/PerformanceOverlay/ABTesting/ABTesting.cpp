@@ -45,14 +45,12 @@ std::string ABTestingManager::GetSettingsPathDisplayName(std::string path)
 		}
 	}
 
-	ReplaceAll(path, "CSEditorToggleKey", "OS Editor Toggle Key");
-	ReplaceAll(path, "ShowCSPasses", "Show OS Passes");
+	ReplaceAll(path, "CSEditorToggleKey", "CS Editor Toggle Key");
+	ReplaceAll(path, "ShowCSPasses", "Show CS Passes");
 	ReplaceAll(path, "Community Shaders", Plugin::DISPLAY_NAME);
 	ReplaceAll(path, "CommunityShaders", Plugin::DISPLAY_NAME);
-	ReplaceAll(path, "CS Editor", "OS Editor");
-	ReplaceAll(path, "CS Utility", "OS Utility");
-	ReplaceAll(path, "CSEditor", "OS Editor");
-	ReplaceAll(path, "CSUtility", "OS Utility");
+	ReplaceAll(path, "CSEditor", "CS Editor");
+	ReplaceAll(path, "CSUtility", "CS Utility");
 	return path;
 }
 

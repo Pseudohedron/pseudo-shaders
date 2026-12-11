@@ -164,7 +164,7 @@ void PerformanceOverlay::DrawSettings()
 		ImGui::Checkbox(T(TKEY("show_draw_calls"), "Show Draw Calls"), &this->settings.ShowDrawCalls);
 		columns.Next();
 		ImGui::Checkbox(T(TKEY("show_vram"), "Show VRAM Usage"), &this->settings.ShowVRAM);
-		ImGui::Checkbox(T(TKEY("show_cs_passes"), "Show OS Render Passes"), &this->settings.ShowCSPasses);
+		ImGui::Checkbox(T(TKEY("show_cs_passes"), "Show CS Render Passes"), &this->settings.ShowCSPasses);
 		ImGui::Checkbox(T(TKEY("show_render_targets"), "Show Render Targets"), &this->settings.ShowRenderTargets);
 		if (auto _tt = Util::HoverTooltipWrapper()) {
 			ImGui::TextUnformatted(T(TKEY("show_render_targets_tooltip"), "Draw calls and GPU time per render target the game draws into, including\nshadow maps. GPU time runs from the first draw into a target to the next draw\ninto another, idle time included, so passes issued in between count toward the\nearlier target; the frame's last target ends at Present."));
@@ -1954,7 +1954,7 @@ std::pair<std::vector<DrawCallRow>, std::vector<DrawCallRow>> PerformanceOverlay
 		totalTestCostPerCall = itTotal->second.costPerCall;
 	}
 	DrawCallRow csPassesRow = {
-		T(TKEY("cs_passes"), "OS Passes:"), magic_enum::enum_integer(SpecialShaderType::CSPasses), kDrawCallsNotApplicable, csPassesTime, csPercent,
+		T(TKEY("cs_passes"), "CS Passes:"), magic_enum::enum_integer(SpecialShaderType::CSPasses), kDrawCallsNotApplicable, csPassesTime, csPercent,
 		0.0f,
 		std::string(T(TKEY("tip_cs_passes"), "GPU time spent in {brand} compute passes (profiled).")),
 		true, std::nullopt, std::nullopt
@@ -2636,7 +2636,7 @@ void PerformanceOverlay::RegisterUxActions()
 		[](Feature*, const json&) { ABTestingManager::GetSingleton()->ClearQueue(); });
 
 	FEATURE_QUERY("abTestStatus",
-		"Live comparison and benchmark state and results: enabled, comparisonRunning, queue (labels waiting for the next run), queueNotice (presets not added to the queue and why, such as needing a restart), liveNotice (why a live comparison start was refused), comparison (the label running now), comparisonIndex, comparisonCount, frameBudgetMs, runs[] (label, valid, meanAMs, meanBMs, deltaMs, uncertaintyMs against the bracketing A intervals, frameMeanAMs, frameMeanBMs, frameDeltaMs, frameUncertaintyMs over wall-clock frame time, fpsA and fpsB derived from it (0 when the frame series has no usable samples), percentOfBudget, headroomOnly (the frame time held and only the GPU cost moved, so the verdict is GPU headroom), verdict faster/slower/noChange, note) from startSettingComparison and startPresetComparison; intervalSeconds, usingTestConfig, warmingUp, durationSeconds, frames, intervals; drawCalls[] with mean and median frame time in ms for A and B and the B-minus-A delta (the per-shader-type rows read 0 in VR; the OS Passes row carries the GPU time there); settingsDiff[] (path, a, b); and in VR a compositor object with SteamVR frame timing per variant (mean application GPU = pre-submit plus post-submit scene time, total render GPU which also includes compositor work, compositor GPU and CPU, client frame interval, dropped frames, and frames the compositor reprojected for a CPU or GPU reason) plus deltaApplicationGpuMs and deltaTotalRenderGpuMs. compositor.available is false when the runtime returns no frame timing. Params: none.",
+		"Live comparison and benchmark state and results: enabled, comparisonRunning, queue (labels waiting for the next run), queueNotice (presets not added to the queue and why, such as needing a restart), liveNotice (why a live comparison start was refused), comparison (the label running now), comparisonIndex, comparisonCount, frameBudgetMs, runs[] (label, valid, meanAMs, meanBMs, deltaMs, uncertaintyMs against the bracketing A intervals, frameMeanAMs, frameMeanBMs, frameDeltaMs, frameUncertaintyMs over wall-clock frame time, fpsA and fpsB derived from it (0 when the frame series has no usable samples), percentOfBudget, headroomOnly (the frame time held and only the GPU cost moved, so the verdict is GPU headroom), verdict faster/slower/noChange, note) from startSettingComparison and startPresetComparison; intervalSeconds, usingTestConfig, warmingUp, durationSeconds, frames, intervals; drawCalls[] with mean and median frame time in ms for A and B and the B-minus-A delta (the per-shader-type rows read 0 in VR; the CS Passes row carries the GPU time there); settingsDiff[] (path, a, b); and in VR a compositor object with SteamVR frame timing per variant (mean application GPU = pre-submit plus post-submit scene time, total render GPU which also includes compositor work, compositor GPU and CPU, client frame interval, dropped frames, and frames the compositor reprojected for a CPU or GPU reason) plus deltaApplicationGpuMs and deltaTotalRenderGpuMs. compositor.available is false when the runtime returns no frame timing. Params: none.",
 		ABTestStatus);
 }
 #undef I18N_KEY_PREFIX

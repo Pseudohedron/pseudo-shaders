@@ -481,7 +481,7 @@ void SceneManager::RegisterUxActions()
 				throw std::runtime_error("Preset copy was refused or could not be saved");
 		}));
 	FEATURE_RENDER_COMMAND("copyPresetRecords",
-		"Copy selected preset record values into personal OS Editor JSON files. Args: id, file=relative Forms payload path, settings=[JSON pointer leaves], overwrite=false skips existing personal values, true replaces selected personal values. Preset files remain unchanged. Refuses unsaved scene drafts, unsaved record edits, invalid paths and unreadable documents; failed writes or record loads roll back personal files. Saves immediately without global Save.",
+		"Copy selected preset record values into personal CS Editor JSON files. Args: id, file=relative Forms payload path, settings=[JSON pointer leaves], overwrite=false skips existing personal values, true replaces selected personal values. Preset files remain unchanged. Refuses unsaved scene drafts, unsaved record edits, invalid paths and unreadable documents; failed writes or record loads roll back personal files. Saves immediately without global Save.",
 		([](Feature*, const json& args) {
 			auto& manager = RequireReady();
 			if (manager.HasPendingContextEdit())

@@ -1,6 +1,6 @@
-# Open Shaders - Settings Override System
+# Pseudo Pshaders - Settings Override System
 
-The Settings Override System allows mods to provide custom configuration overrides for Open Shaders features without modifying the main settings file. This enables better mod compatibility and allows multiple mods to adjust different settings independently.
+The Settings Override System allows mods to provide custom configuration overrides for Pseudo Pshaders features without modifying the main settings file. This enables better mod compatibility and allows multiple mods to adjust different settings independently.
 
 ## Directory Structure
 
@@ -120,7 +120,7 @@ To create feature-specific overrides, you need to use the correct feature short 
 
 ## How It Works
 
-1. **Discovery**: Override files are automatically discovered when Open Shaders loads
+1. **Discovery**: Override files are automatically discovered when Pseudo Pshaders loads
 2. **Priority**: Overrides are applied after the main settings are loaded but before features initialize
 3. **Merging**: Override values are merged into the existing settings, overwriting only the specified values
 4. **Global vs Feature**: Global overrides affect the main settings structure, while feature-specific overrides only affect individual features
@@ -163,7 +163,7 @@ Settings that normally require a restart still require one. Set `_metadata.enabl
 - Verify JSON syntax is valid
 - Ensure feature short name is correct
 - Check that the providing mod is enabled and the file does not set `_metadata.enabled` to `false`
-- Look for errors in the Open Shaders log (OpenShaders.log)
+- Look for errors in the Pseudo Pshaders log (CommunityShaders.log)
 
 ### JSON Validation
 
@@ -175,9 +175,9 @@ Use a JSON validator to ensure your override files have valid syntax:
 
 ### Log Messages
 
-Open Shaders logs override discovery and application:
+Pseudo Pshaders logs override discovery and application:
 
-- Check `OpenShaders.log` for override-related messages
+- Check `CommunityShaders.log` for override-related messages
 - Look for "Discovered X override files" and "Applied X override(s)" messages
 
 ## Examples

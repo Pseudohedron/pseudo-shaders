@@ -1144,12 +1144,12 @@ namespace
 			// in-progress compile if one is running. Only takes effect after a restart.
 			if (!QueueOnThread([cache]() { cache->RestorePreviousDiskCache(); }, Util::DevBenchUx::ExecutionThread::Render))
 				return UnavailableTaskQueue(Util::DevBenchUx::ExecutionThread::Render);
-			return json{ { "action", "restorePrevious" }, { "queued", true }, { "enqueued_at_frame", frame }, { "note", "cancels any in-progress compile and needs a compatible previous cache; check OpenShaders.log or inspect(kind=shadercache).featureSetRevertPending for the outcome, then restart to load it" } };
+			return json{ { "action", "restorePrevious" }, { "queued", true }, { "enqueued_at_frame", frame }, { "note", "cancels any in-progress compile and needs a compatible previous cache; check CommunityShaders.log or inspect(kind=shadercache).featureSetRevertPending for the outcome, then restart to load it" } };
 		}
 		if (action == "discardPrevious") {
 			// Mirrors the in-game "keep current cache" button: drops the rollback cache so the mismatch notice clears.
 			task->AddTask([cache]() { cache->DiscardPreviousDiskCache(); });
-			return json{ { "action", "discardPrevious" }, { "queued", true }, { "enqueued_at_frame", frame }, { "note", "refused while a feature-set change awaits commit or a restore is pending; check inspect(kind=shadercache).featureSetChanged and OpenShaders.log for the outcome" } };
+			return json{ { "action", "discardPrevious" }, { "queued", true }, { "enqueued_at_frame", frame }, { "note", "refused while a feature-set change awaits commit or a restore is pending; check inspect(kind=shadercache).featureSetChanged and CommunityShaders.log for the outcome" } };
 		}
 		if (action == "exportTrace") {
 			// Only reads records (mutex-guarded) and writes a file -- safe off-thread. Don't
@@ -1171,7 +1171,7 @@ namespace
 			}
 			const bool ok = cache->ExportCompileTrace(path);
 			if (!ok) {
-				return json{ { "action", "exportTrace" }, { "success", false }, { "error", "export failed or no task records for the current build; see OpenShaders.log" } };
+				return json{ { "action", "exportTrace" }, { "success", false }, { "error", "export failed or no task records for the current build; see CommunityShaders.log" } };
 			}
 			return json{ { "action", "exportTrace" }, { "success", true }, { "path", Util::PathHelpers::ToUtf8(path) } };
 		}
@@ -1770,7 +1770,7 @@ namespace
 				if (!feature->HasPersonalSettings())
 					return json{ { "error", "feature has no saved personal settings" }, { "shortName", shortName } };
 				if (!state->RestoreSavedFeatureSettings(feature))
-					return json{ { "error", "could not restore saved feature settings; check OpenShaders.log" }, { "shortName", shortName } };
+					return json{ { "error", "could not restore saved feature settings; check CommunityShaders.log" }, { "shortName", shortName } };
 				logger::info("DevBenchBridge: settings(loadFeature, {}) applied", shortName);
 				return json{ { "action", "loadFeature" }, { "shortName", shortName }, { "applied", true } };
 			},

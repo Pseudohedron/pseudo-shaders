@@ -1,7 +1,7 @@
 {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://open-shaders.org/schemas/wind-settings-v1.json",
-    "title": "Open Shaders Wind Settings",
+    "title": "Pseudo Pshaders Wind Settings",
     "type": "object",
     "additionalProperties": false,
     "required": ["version", "trees"],

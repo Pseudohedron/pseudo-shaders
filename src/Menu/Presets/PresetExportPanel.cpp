@@ -133,7 +133,7 @@ namespace
 			return T(TKEY("scene_export_baseline_features"), "Base Settings to include (your saved feature page edits):");
 		if (SelectedBaselineSource() == ExportSource::Preset)
 			return T("menu.presets.export_baseline_preset", "Base Settings to include (enabled preset values):");
-		return T("menu.presets.export_source_os", "OS Settings");
+		return T("menu.presets.export_source_os", "CS Settings");
 	}
 
 	std::string DescribeCollision(std::string name, const std::vector<std::filesystem::path>& files)
@@ -182,7 +182,7 @@ namespace
 	void DrawGuide()
 	{
 		Util::HelpMarker(T(TKEY("scene_export_guide"),
-			"CS Preset: Scene settings and OS Editor record files, plus optional Base Settings.\n\n"
+			"CS Preset: Scene settings and CS Editor record files, plus optional Base Settings.\n\n"
 			"E11 Preset: Effects 11 ENB files, plus any settings you include.\n\n"
 			"Base Settings Preset: Feature values used across all scenes."));
 	}
@@ -605,7 +605,7 @@ namespace
 	std::optional<bool> DrawSelectionControls(const char* id, std::array<char, kSearchBufferSize>& search, ExportSource& source, bool basePreset = false)
 	{
 		ImGui::PushID(id);
-		const char* labels[] = { basePreset ? T("menu.presets.export_source_os", "OS Settings") : T("menu.presets.export_source_user", "Saved User Edits"),
+		const char* labels[] = { basePreset ? T("menu.presets.export_source_os", "CS Settings") : T("menu.presets.export_source_user", "Saved User Edits"),
 			T("menu.presets.export_source_preset", "Enabled Presets") };
 		const auto firstSource = basePreset ? ExportSource::All : ExportSource::User;
 		int tab = source == firstSource ? 0 : 1;
@@ -1029,7 +1029,7 @@ namespace
 				}
 				ImGui::EndChild();
 				const auto* recordLabel = recordSource == ExportSource::User ?
-				                              T("menu.presets.record_selection", "Record files to include (your saved OS Editor edits):") :
+				                              T("menu.presets.record_selection", "Record files to include (your saved CS Editor edits):") :
 				                              T("menu.presets.export_record_preset", "Record files to include (enabled preset files):");
 				const auto recordIndex = static_cast<size_t>(recordSource);
 				if (BeginContentSection(T("menu.presets.export_record_title", "Record Files"), "ExportRecordPanel", recordLabel,

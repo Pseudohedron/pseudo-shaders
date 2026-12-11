@@ -779,7 +779,7 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 	if (restoring && !reloadFormEdits && previousFormRoots != catalog.GetActiveFormPackRoots()) {
 		catalog.LoadActiveState(previousCatalog);
 		catalog.SaveActiveState();
-		logger::warn("Save or discard unsaved OS Editor record edits before restoring different preset record sources");
+		logger::warn("Save or discard unsaved CS Editor record edits before restoring different preset record sources");
 		return;
 	}
 	auto* baselines = BaselineManager::GetSingleton();
@@ -858,8 +858,8 @@ void State::Load(ConfigMode a_configMode, bool a_allowReload)
 				}
 			} catch (const std::exception& e) {
 				feature->failedLoadedMessage = feature->failedLoadedMessage.empty() ?
-				                                   (feature->GetDisplayName() + " failed to load. Check OpenShaders.log") :
-				                                   (feature->failedLoadedMessage + "\n" + feature->GetDisplayName() + " failed to load. Check OpenShaders.log");
+				                                   (feature->GetDisplayName() + " failed to load. Check CommunityShaders.log") :
+				                                   (feature->failedLoadedMessage + "\n" + feature->GetDisplayName() + " failed to load. Check CommunityShaders.log");
 				logger::warn("Error loading setting for feature '{}': {}", feature->GetShortName(), e.what());
 			}
 		}

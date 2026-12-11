@@ -49,7 +49,7 @@ namespace
 		{ Ids::kShadersCache, "menu.settings.skip_clear_cache_dialogue", "Skip Clear Cache Dialogue" },
 		// Keybindings
 		{ Ids::kKeybindings, "menu.settings.toggle_key", "Toggle Key:" },
-		{ Ids::kKeybindings, "menu.settings.cs_editor_toggle_key", "OS Editor Toggle Key:" },
+		{ Ids::kKeybindings, "menu.settings.cs_editor_toggle_key", "CS Editor Toggle Key:" },
 		{ Ids::kKeybindings, "menu.settings.effects11_editor_key", "Effects 11 Editor Key:" },
 		{ Ids::kKeybindings, "menu.settings.overlay_toggle_key", "Overlay Toggle Key:" },
 		{ Ids::kKeybindings, "menu.settings.screenshot_key", "Screenshot Key:" },
@@ -94,7 +94,7 @@ namespace
 		{ Ids::kStyling, "menu.settings.frame_padding", "Frame Padding" },
 		{ Ids::kStyling, "menu.settings.item_spacing", "Item Spacing" },
 		{ Ids::kStyling, "menu.settings.styling_tab_borders", "Borders" },
-		{ Ids::kStyling, "menu.settings.widget_border_size", "OS Editor Widget Border Size" },
+		{ Ids::kStyling, "menu.settings.widget_border_size", "CS Editor Widget Border Size" },
 		{ Ids::kStyling, "menu.settings.styling_tab_rounding", "Rounding" },
 		{ Ids::kStyling, "menu.settings.section_tables", "Tables" },
 		{ Ids::kStyling, "menu.settings.section_docking", "Docking" },
@@ -113,7 +113,7 @@ namespace
 		{ Ids::kStyling, "menu.settings.surface_shadow_enabled", "Shadow" },
 		// Header & Effects
 		{ Ids::kHeaderEffects, "menu.settings.use_monochrome_icons", "Use Monochrome Icons" },
-		{ Ids::kHeaderEffects, "menu.settings.show_icon_buttons_in_header", "Show Icon Buttons in OS Editor" },
+		{ Ids::kHeaderEffects, "menu.settings.show_icon_buttons_in_header", "Show Icon Buttons in CS Editor" },
 		{ Ids::kHeaderEffects, "menu.settings.background_blur", "Background Blur" },
 		{ Ids::kHeaderEffects, "menu.settings.menu_fade", "Menu Fade" },
 		{ Ids::kHeaderEffects, "menu.settings.use_custom_cursor", "Use Custom Theme Cursor" },
@@ -789,7 +789,7 @@ void SettingsTabRenderer::RenderKeybindingsSection(SettingsState& state)
 	{
 		Util::SectionCard card("##KeysMenusEditors", ICON_TI_LAYOUT_COLUMNS, T("menu.settings.keys_menus_editors", "Menus & Editors"));
 		KeybindingRow(T("menu.settings.toggle_key", "Toggle Key:"), settings.ToggleKey, defaults.ToggleKey, state.settingToggleKey, "Change##toggle");
-		KeybindingRow(T("menu.settings.cs_editor_toggle_key", "OS Editor Toggle Key:"), settings.CSEditorToggleKey, defaults.CSEditorToggleKey, state.settingCSEditorToggleKey, "Change##CSEditorToggle");
+		KeybindingRow(T("menu.settings.cs_editor_toggle_key", "CS Editor Toggle Key:"), settings.CSEditorToggleKey, defaults.CSEditorToggleKey, state.settingCSEditorToggleKey, "Change##CSEditorToggle");
 		KeybindingRow(T("menu.settings.effects11_editor_key", "Effects 11 Editor Key:"), settings.Effects11EditorKey, defaults.Effects11EditorKey, state.settingEffects11EditorKey, "Change##Effects11Editor");
 	}
 
@@ -913,8 +913,8 @@ void SettingsTabRenderer::RenderHeaderEffectsSection()
 		Util::IconLoader::PendingReload() = true;
 	}
 
-	Util::CheckboxTip(T("menu.settings.show_icon_buttons_in_header", "Show Icon Buttons in OS Editor"), &themeSettings.ShowActionIcons,
-		T("menu.settings.show_icon_buttons_in_header_tooltip", "Shows OS Editor widget actions as icons. Turn this off to use text buttons. The editor's text button option takes priority."));
+	Util::CheckboxTip(T("menu.settings.show_icon_buttons_in_header", "Show Icon Buttons in CS Editor"), &themeSettings.ShowActionIcons,
+		T("menu.settings.show_icon_buttons_in_header_tooltip", "Shows CS Editor widget actions as icons. Turn this off to use text buttons. The editor's text button option takes priority."));
 
 	Util::SeparatorTextWithFont(T("menu.settings.visual_effects", "Visual Effects"), Menu::FontRole::Subheading);
 
