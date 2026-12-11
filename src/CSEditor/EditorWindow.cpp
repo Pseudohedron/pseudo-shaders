@@ -476,9 +476,9 @@ void EditorWindow::DrawBrowserHeader()
 			if (BrowserUI::FilterChip(label, { label }, browserMode == mode))
 				browserMode = mode;
 		};
-		modeButton(T(TKEY("weather_lighting_browser"), "OS Editor Browser"), BrowserMode::Editor);
+		modeButton(T(TKEY("weather_lighting_browser"), "CS Editor Browser"), BrowserMode::Editor);
 		ImGui::SameLine();
-		modeButton(T(TKEY("os_menu"), "OS Menu"), BrowserMode::Menu);
+		modeButton(T(TKEY("os_menu"), "CS Menu"), BrowserMode::Menu);
 	};
 	if (browserMode == BrowserMode::Menu)
 		globals::menu->DrawEditorMenuHeader(drawModes);
@@ -501,7 +501,7 @@ void EditorWindow::ShowObjectsWindow()
 	const int requestedMode = pendingBrowserMode.exchange(-1, std::memory_order_relaxed);
 	if (requestedMode != -1)
 		browserMode = static_cast<BrowserMode>(requestedMode);
-	Util::BeginWithCustomHeader("###OS Editor Browser", nullptr, [this] { DrawBrowserHeader(); });
+	Util::BeginWithCustomHeader("###CS Editor Browser", nullptr, [this] { DrawBrowserHeader(); });
 	if (ImGui::IsWindowDocked())
 		DrawBrowserHeader();
 	if (browserMode == BrowserMode::Menu) {
@@ -944,7 +944,7 @@ void EditorWindow::RenderUI()
 
 	// Global shortcuts yield to a focused text field so typing isn't hijacked.
 	if (CanUseEditorShortcuts()) {
-		auto* browser = ImGui::FindWindowByName("###OS Editor Browser");
+		auto* browser = ImGui::FindWindowByName("###CS Editor Browser");
 		auto* focused = ImGui::GetCurrentContext()->NavWindow;
 		const bool menuFocused = browserMode == BrowserMode::Menu && browser && focused && ImGui::IsWindowChildOf(focused, browser, false, false);
 		HandleHistoryShortcuts(menuFocused);
@@ -1137,7 +1137,7 @@ void EditorWindow::RenderUI()
 			if (Util::BeginRoundedMenu(T(TKEY("help"), "Help"))) {
 				ImGui::TextColored(Menu::GetSingleton()->GetTheme().StatusPalette.InfoColor, "%s", T(TKEY("keyboard_shortcuts"), "Keyboard Shortcuts:"));
 				ImGui::BulletText("%s", T(TKEY("shortcut_ctrl_f"), "Ctrl+F: Focus search"));
-				ImGui::BulletText("%s", T(TKEY("shortcut_ctrl_s"), "Ctrl+S: Save every OS Editor change"));
+				ImGui::BulletText("%s", T(TKEY("shortcut_ctrl_s"), "Ctrl+S: Save every CS Editor change"));
 				ImGui::BulletText("%s", T(TKEY("shortcut_ctrl_shift_s"), "Ctrl+Shift+S: Export preset"));
 				ImGui::BulletText("%s", T(TKEY("shortcut_ctrl_w"), "Ctrl+W: Close focused widget"));
 				ImGui::BulletText("%s", T(TKEY("shortcut_ctrl_r"), "Ctrl+R: Discard the focused widget's unsaved changes"));
@@ -1437,7 +1437,7 @@ void EditorWindow::RenderUI()
 					open = false;
 			}
 			ImGui::PopStyleVar();
-			Util::AddTooltip(T(TKEY("close_cs_editor"), "Close OS Editor (Esc)"));
+			Util::AddTooltip(T(TKEY("close_cs_editor"), "Close CS Editor (Esc)"));
 
 			barWindow->DC.LayoutType = barLayoutBackup;
 			barWindow->DC.MenuBarAppending = menuBarAppendingBackup;

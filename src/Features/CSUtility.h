@@ -20,7 +20,7 @@ struct CSUtility : Feature
 	}
 
 	virtual inline std::string GetName() override { return "CS Utility"; }
-	virtual std::string GetDisplayName() override { return T("feature.cs_utility.name", "OS Utility"); }
+	virtual std::string GetDisplayName() override { return T("feature.cs_utility.name", "CS Utility"); }
 	virtual inline std::string GetShortName() override { return "CSUtility"; }
 	virtual inline std::string_view GetShaderDefineName() override { return "CS_UTILITY"; }
 	virtual inline std::string_view GetCategory() const override { return FeatureCategories::kUtility; }
@@ -243,13 +243,13 @@ struct CSUtility : Feature
 	virtual void LoadSettings(json& o_json) override;
 	virtual void SaveSettings(json& o_json) override;
 	virtual void RestoreDefaultSettings() override;
-	/** @return true because OS Utility supports restoring the active tab. */
+	/** @return true because CS Utility supports restoring the active tab. */
 	virtual bool HasScopedDefaultSettings() const override { return true; }
-	/** Restores default settings for the active OS Utility tab. */
+	/** Restores default settings for the active CS Utility tab. */
 	virtual void RestoreCurrentPageDefaultSettings() override;
-	/** @return true because OS Utility reapplies overrides for the active tab. */
+	/** @return true because CS Utility reapplies overrides for the active tab. */
 	virtual bool HasScopedOverrideSettings() const override { return true; }
-	/** Reapplies override-controlled settings for the active OS Utility tab. */
+	/** Reapplies override-controlled settings for the active CS Utility tab. */
 	virtual bool ReapplyCurrentPageOverrideSettings() override;
 	virtual std::vector<std::string> GetCurrentPageSettingKeys() const override;
 	virtual void SetupResources() override;

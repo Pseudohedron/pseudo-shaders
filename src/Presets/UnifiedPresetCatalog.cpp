@@ -1084,7 +1084,7 @@ try {
 		return false;
 	}
 	if (forceFormReload && !FormEditSources::CanChangePacks()) {
-		logger::warn("[Presets] Save or discard unsaved OS Editor record edits before changing preset record sources");
+		logger::warn("[Presets] Save or discard unsaved CS Editor record edits before changing preset record sources");
 		return false;
 	}
 	const json previousState{ { kUserSettingsKey, SerializeActiveState() } };
@@ -1108,7 +1108,7 @@ try {
 			}
 			const bool reloadFormEdits = forceFormReload || previousFormRoots != GetActiveFormPackRoots();
 			if (reloadFormEdits && !FormEditSources::CanChangePacks())
-				throw std::runtime_error("Save or discard unsaved OS Editor record edits before changing preset record sources");
+				throw std::runtime_error("Save or discard unsaved CS Editor record edits before changing preset record sources");
 			if (reloadFormEdits)
 				history.emplace();
 			BaselineManager::GetSingleton()->Refresh();

@@ -280,7 +280,7 @@ namespace Util
 
 		/**
 		 * Returns the path to the plugin log file in the default SKSE logging folder.
-		 * @return Documents / "My Games" / "Skyrim..." / "SKSE" / "OpenShaders.log"
+		 * @return Documents / "My Games" / "Skyrim..." / "SKSE" / "CommunityShaders.log"
 		 */
 		std::filesystem::path GetLogPath();
 

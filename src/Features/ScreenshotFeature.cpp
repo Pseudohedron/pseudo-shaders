@@ -1424,7 +1424,7 @@ void ScreenshotFeature::ScreenshotWorkerLoop()
 
 		if (!saveOk) {
 			if (!screenshot.silent)
-				ShowInGameNotification("Screenshot failed - see OpenShaders.log");
+				ShowInGameNotification("Screenshot failed - see CommunityShaders.log");
 		} else {
 			logger::info("Saved screenshot to {}", screenshot.outputPath.string());
 			if (!screenshot.silent) {

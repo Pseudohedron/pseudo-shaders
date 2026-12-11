@@ -964,7 +964,7 @@ std::string RenderDoc::BuildAutomaticCaptureComments(const std::string& userComm
 		if (feature->loaded) {
 			std::string featVersion = feature->version.empty() ? "unknown" : feature->version;
 			const auto shortName = feature->GetShortName();
-			const auto featureName = shortName == "CSEditor" ? "OS Editor" : shortName == "CSUtility" ? "OS Utility" :
+			const auto featureName = shortName == "CSEditor" ? "CS Editor" : shortName == "CSUtility" ? "CS Utility" :
 			                                                                                            shortName;
 			enabledFeatures.push_back(std::format("{} ({})", featureName, featVersion));
 		}

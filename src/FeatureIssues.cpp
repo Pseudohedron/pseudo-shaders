@@ -66,8 +66,8 @@ namespace FeatureIssues
 		ReplaceAll(displayPath, "Community Shaders", dataLabel);
 		ReplaceAll(displayPath, "CommunityShaders", dataLabel);
 		ReplaceAll(displayPath, "CSDevTestUnknownFeature", "OSDevTestUnknownFeature");
-		ReplaceAll(displayPath, "CSEditor", "[OS Editor]");
-		ReplaceAll(displayPath, "CSUtility", "[OS Utility]");
+		ReplaceAll(displayPath, "CSEditor", "[CS Editor]");
+		ReplaceAll(displayPath, "CSUtility", "[CS Utility]");
 		return displayPath;
 	}
 
@@ -76,10 +76,8 @@ namespace FeatureIssues
 		ReplaceAll(text, "Community Shaders", Plugin::DISPLAY_NAME);
 		ReplaceAll(text, "CommunityShaders", Plugin::DISPLAY_NAME);
 		ReplaceAll(text, "CSDevTestUnknownFeature", "OSDevTestUnknownFeature");
-		ReplaceAll(text, "CS Editor", "OS Editor");
-		ReplaceAll(text, "CS Utility", "OS Utility");
-		ReplaceAll(text, "CSEditor", "OS Editor");
-		ReplaceAll(text, "CSUtility", "OS Utility");
+		ReplaceAll(text, "CSEditor", "CS Editor");
+		ReplaceAll(text, "CSUtility", "CS Utility");
 		return text;
 	}
 
@@ -558,7 +556,7 @@ namespace FeatureIssues
 			if (!logPath.empty()) {
 				if (Util::LabeledButton("##OpenLogs", Icons::TI(MenuIcons::kLogs), logsLabel, buttonSize))
 					openPath(logPath);
-				Util::HoverTip(T("menu.issues.open_logs_tooltip", "Opens the OpenShaders.log file for manual review."));
+				Util::HoverTip(T("menu.issues.open_logs_tooltip", "Opens the CommunityShaders.log file for manual review."));
 			}
 			if (Util::LabeledButton("##ClearIssues", Icons::TI(ICON_TI_TRASH), clearLabel, buttonSize))
 				ClearFeatureIssues();

@@ -19,7 +19,7 @@ namespace DevBenchBridge::ToolSpecs
 		R"(check inspect(kind=shadercache).featureSetRevertPending or the log for the outcome. discardPrevious: delete the rollback slot so the current cache is kept and the home-page mismatch notice clears -- mirrors the in-game 'keep current cache' button; )"
 		R"(refused while a feature-set change awaits commit (featureSetChanged), a restore is pending, or the cache is held. contentStore (param enabled: bool): toggle the developer/tester Advanced setting that persists compiled blobs keyed by the preprocessed source, entry, profile, flags and compiler; )"
 		R"(disk reads and writes require General.Enable Disk Cache. The store lives in Data/ShaderCache/ContentStore and survives invalidation, rotation and file-watcher wipes, )"
-		R"(but deleteDisk removes it too. Watch progress via inspect kind=shadercache and the openshaders.shaderRecompiled event. Read-only status (including rollback/backup-slot state) is inspect kind=shadercache. exportTrace: write every task record from the current build to a Chrome Trace Event Format JSON file (importable at ui.perfetto.dev or chrome://tracing) -- a timeline can localize external CPU contention during a build in a way aggregate stats can't. Runs synchronously on the calling thread (read-only over the record set plus a file write). Optional 'path' overrides the default (next to OpenShaders.log); )"
+		R"(but deleteDisk removes it too. Watch progress via inspect kind=shadercache and the openshaders.shaderRecompiled event. Read-only status (including rollback/backup-slot state) is inspect kind=shadercache. exportTrace: write every task record from the current build to a Chrome Trace Event Format JSON file (importable at ui.perfetto.dev or chrome://tracing) -- a timeline can localize external CPU contention during a build in a way aggregate stats can't. Runs synchronously on the calling thread (read-only over the record set plus a file write). Optional 'path' overrides the default (next to CommunityShaders.log); )"
 		R"(fails if the current build has no recorded tasks yet.")"
 		R"(,"inputSchema":{
 	"type": "object",
@@ -45,7 +45,7 @@ namespace DevBenchBridge::ToolSpecs
 		},
 		"path": {
 			"type": "string",
-			"description": "exportTrace only: destination file path; defaults to OpenShaders.log's directory."
+			"description": "exportTrace only: destination file path; defaults to CommunityShaders.log's directory."
 		}
 	},
 	"required": ["action"]

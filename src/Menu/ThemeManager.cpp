@@ -1036,9 +1036,9 @@ void ThemeManager::CreateDefaultThemeFiles()
 	auto defaultThemeFile = themesDir / "Default.json";
 	constexpr std::string_view defaultTheme = R"({
 	"DisplayName": "Default Theme",
-	"Description": "Default Open Shaders theme",
+	"Description": "Default Pseudo Pshaders theme",
 	"Version": "1.0",
-	"Author": "Open Shaders",
+	"Author": "Pseudo Pshaders",
 	"Theme": {
 		"UseSimplePalette": true,
 		"Palette": {

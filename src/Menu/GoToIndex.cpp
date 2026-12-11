@@ -329,7 +329,7 @@ namespace GoToIndex
 			addCommand("clear_cache", T("menu.palette.cmd_clear_cache", "Clear shader cache..."),
 				[] { Util::RequestClearShaderCacheConfirmation(Util::ResolveShaderCacheClearScope()); });
 			if (EditorWindow::CanBeOpen())
-				addCommand("cs_editor", T("menu.palette.cmd_cs_editor", "Open OS Editor"), {}, hint(Ids::kOpenEditor), Ids::kOpenEditor);
+				addCommand("cs_editor", T("menu.palette.cmd_cs_editor", "Open CS Editor"), {}, hint(Ids::kOpenEditor), Ids::kOpenEditor);
 #ifdef ENABLE_EFFECTS11
 			if (globals::features::effects11.loaded)
 				addCommand("effects11_editor", T("menu.palette.cmd_effects11_editor", "Open Effects 11 editor"), [] { Effects11Editor::GetSingleton().Open(true); }, hotkey(menuSettings.Effects11EditorKey));
