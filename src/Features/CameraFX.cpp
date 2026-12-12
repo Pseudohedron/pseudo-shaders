@@ -373,7 +373,7 @@ namespace
 			return {};
 		const auto& grade = grading->settings;
 		CameraFXModifiers::Blend blend;
-		blend.baseCinematic = { Util::ClampFinite(grade.gameCinematicBlend.x, 0.0f, 1.0f, 0.0f), Util::ClampFinite(grade.gameCinematicBlend.y, 0.0f, 1.0f, 0.0f),
+		blend.baseCinematic = float3{ Util::ClampFinite(grade.gameCinematicBlend.x, 0.0f, 1.0f, 0.0f), Util::ClampFinite(grade.gameCinematicBlend.y, 0.0f, 1.0f, 0.0f),
 			Util::ClampFinite(grade.gameCinematicBlend.z, 0.0f, 1.0f, 0.0f) };
 		blend.baseTint = Util::ClampFinite(grade.gameTintBlend, 0.0f, 1.0f, 0.0f);
 		blend.fade = Util::ClampFinite(grade.gameFadeBlend, 0.0f, 1.0f, 1.0f);
@@ -382,7 +382,7 @@ namespace
 
 	bool ProjectDirection(const RE::NiPoint3& a_direction, float2& o_uv, float& o_onScreen)
 	{
-		o_uv = { 0.5f, 0.5f };
+		o_uv = float2{ 0.5f, 0.5f };
 		o_onScreen = 0.0f;
 		auto* camera = RE::Main::WorldRootCamera();
 		if (!camera)
@@ -393,7 +393,7 @@ namespace
 		float z = 0.0f;
 		if (!camera->WorldPtToScreenPt3(point, x, y, z, 1e-5f) || z <= 0.0f || !std::isfinite(x) || !std::isfinite(y))
 			return false;
-		o_uv = { x, 1.0f - y };
+		o_uv = float2{ x, 1.0f - y };
 		const float inside = std::min({ x, y, 1.0f - x, 1.0f - y });
 		o_onScreen = Util::Smoothstep(-kScreenMargin, kScreenMargin, inside);
 		return o_onScreen > 0.0f;
@@ -912,8 +912,8 @@ void CameraFX::UpdateThemeClocks(float a_deltaTime)
 		beastPhase = 0.0f;
 	}
 
-	frameData.ThemeParams = { pulse, eyelid, hungerPulse, time };
-	frameData.Transform = { beastLevel, beastVampire ? 1.0f : 0.0f, beastPulse, 0.0f };
+	frameData.ThemeParams = float4{ pulse, eyelid, hungerPulse, time };
+	frameData.Transform = float4{ beastLevel, beastVampire ? 1.0f : 0.0f, beastPulse, 0.0f };
 }
 
 float CameraFX::UpdateLowHealth(float a_presence, float a_step)
@@ -934,13 +934,13 @@ float CameraFX::UpdateLowHealth(float a_presence, float a_step)
 
 void CameraFX::UpdateLights(RE::Sky* a_sky)
 {
-	frameData.SunScreen = {};
-	frameData.SunColor = {};
-	frameData.MoonScreen[0] = {};
-	frameData.MoonScreen[1] = {};
-	visibilityData.Lights[0] = {};
-	visibilityData.Lights[1] = {};
-	visibilityData.Lights[2] = {};
+	frameData.SunScreen = float4{};
+	frameData.SunColor = float4{};
+	frameData.MoonScreen[0] = float4{};
+	frameData.MoonScreen[1] = float4{};
+	visibilityData.Lights[0] = float4{};
+	visibilityData.Lights[1] = float4{};
+	visibilityData.Lights[2] = float4{};
 
 	if (!a_sky || a_sky->mode.get() != RE::Sky::Mode::kFull || Util::IsInterior())
 		return;
@@ -951,12 +951,12 @@ void CameraFX::UpdateLights(RE::Sky* a_sky)
 		float onScreen = 0.0f;
 		if (ProjectDirection(sunDirection, uv, onScreen)) {
 			const float aspect = frameData.Resolution.x / std::max(frameData.Resolution.y, 1.0f);
-			frameData.SunScreen = { uv.x, uv.y, onScreen, aspect };
-			visibilityData.Lights[0] = { uv.x, uv.y, 1.0f, 0.0f };
+			frameData.SunScreen = float4{ uv.x, uv.y, onScreen, aspect };
+			visibilityData.Lights[0] = float4{ uv.x, uv.y, 1.0f, 0.0f };
 		}
 		const auto& sunColor = a_sky->skyColor[RE::TESWeather::ColorTypes::kSun];
 		const float peak = std::max({ sunColor.red, sunColor.green, sunColor.blue, 1e-3f });
-		frameData.SunColor = { sunColor.red / peak, sunColor.green / peak, sunColor.blue / peak, 0.0f };
+		frameData.SunColor = float4{ sunColor.red / peak, sunColor.green / peak, sunColor.blue / peak, 0.0f };
 	}
 
 	const float night = Util::Smoothstep(0.0f, 0.1f, -sunDirection.z);
@@ -969,8 +969,8 @@ void CameraFX::UpdateLights(RE::Sky* a_sky)
 		float onScreen = 0.0f;
 		if (!ProjectDirection(Util::GetMoonDirection(moon), uv, onScreen))
 			continue;
-		frameData.MoonScreen[i] = { uv.x, uv.y, moonAmount[i] * onScreen, i == 0 ? kMasserRadius : kSecundaRadius };
-		visibilityData.Lights[i + 1] = { uv.x, uv.y, 1.0f, 0.0f };
+		frameData.MoonScreen[i] = float4{ uv.x, uv.y, moonAmount[i] * onScreen, i == 0 ? kMasserRadius : kSecundaRadius };
+		visibilityData.Lights[i + 1] = float4{ uv.x, uv.y, 1.0f, 0.0f };
 	}
 }
 
@@ -1037,7 +1037,7 @@ void CameraFX::UpdateFrame(float a_deltaTime, bool a_hasDepth)
 	const float meltRate = kFrostMeltRate * (1.0f + 3.0f * weatherState.heat);
 	frost = frostTarget > frost ? std::min(frostTarget, frost + step * kFrostGrowRate) : std::max(frostTarget, frost - step * meltRate);
 
-	frameData.Themes = { theme(Theme::kLowHealth, settings.LowHealth, settings.LowHealthStrength),
+	frameData.Themes = float4{ theme(Theme::kLowHealth, settings.LowHealth, settings.LowHealthStrength),
 		theme(Theme::kExhaustion, settings.Exhaustion, settings.ExhaustionStrength),
 		theme(Theme::kHunger, settings.Hunger, settings.HungerStrength),
 		theme(Theme::kPoison, settings.Poison, settings.PoisonStrength) };
@@ -1093,7 +1093,7 @@ void CameraFX::UpdateFrame(float a_deltaTime, bool a_hasDepth)
 	UpdateLights(sky);
 
 	const auto& generic = resolved.generic;
-	frameData.Grade = { generic.cinematic.x, generic.cinematic.y, generic.cinematic.z, time };
+	frameData.Grade = float4{ generic.cinematic.x, generic.cinematic.y, generic.cinematic.z, time };
 	frameData.TintColor = generic.tint;
 	frameData.FadeColor = generic.fade;
 	// The game's own fade, which has already darkened the scene whenever Camera FX leaves the modifiers to the game
