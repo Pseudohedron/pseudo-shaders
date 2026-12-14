@@ -717,7 +717,7 @@ ID3D11RenderTargetView* CameraFX::GetLensTarget(const SceneTarget& a_scene, bool
 {
 	o_uiLayer = false;
 	auto& upscaling = globals::features::upscaling;
-	if (upscaling.loaded && upscaling.d3d12SwapChainActive && upscaling.ShouldUseFrameGenerationThisFrame()) {
+	if (upscaling.loaded && upscaling.d3d12SwapChainActive && upscaling.ShouldUseFrameGenerationThisFrame() && globals::features::hdrDisplay.ShouldUseD3D12UIBuffer()) {
 		auto* ui = upscaling.dx12SwapChain.uiBufferWrapped;
 		if (ui && ui->rtv) {
 			o_uiLayer = true;
