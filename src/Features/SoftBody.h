@@ -70,7 +70,7 @@ struct SoftBody : Feature
 	struct Hooks;
 
 private:
-	// The kinds of record, in the order of their slots from t121
+	// The kinds of record, in the order of their slots from t90
 	enum Kind : size_t
 	{
 		kVertices,

@@ -656,9 +656,9 @@ void BodyFluids::DrawSettings()
 		ImGui::Text("%s", T(TKEY("outflow_tooltip"), "Fluid let out inside a character, in a vaginal, anal or oral scene, stays in while he is in. Once he pulls out, some of it pools in the opening and pours back out of it, a little at a time, then runs down the skin."));
 	}
 
-	ImGui::Checkbox(T(TKEY("hide_other"), "Hide OCum Ascended's Fluids"), &settings.HideOtherFluids);
+	ImGui::Checkbox(T(TKEY("hide_other_fluids"), "Hide OCum Ascended's Fluids"), &settings.HideOtherFluids);
 	if (auto _tt = Util::HoverTooltipWrapper()) {
-		ImGui::Text("%s", T(TKEY("hide_other_tooltip"), "Stops that mod's skin overlays, impact decals and fluid meshes from being drawn. Its spray particles are not hidden yet."));
+		ImGui::Text("%s", T(TKEY("hide_other_fluids_tooltip"), "Stops that mod's skin overlays, impact decals and fluid meshes from being drawn. Its spray particles are not hidden yet."));
 	}
 }
 

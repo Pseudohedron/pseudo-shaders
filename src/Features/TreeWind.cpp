@@ -7,6 +7,7 @@
 #include "Globals.h"
 #include "RE/B/BGSDistantObjectBlock.h"
 #include "State.h"
+#include "ShaderCache.h"
 
 #define I18N_KEY_PREFIX "feature.tree_wind."
 
@@ -391,6 +392,14 @@ void TreeWind::SetShaderResources(ID3D11DeviceContext* a_context)
 		return;
 	}
 	if (type != RE::BSShader::Type::Lighting && type != RE::BSShader::Type::Utility)
+		return;
+
+	// LOD wind excludes skinned draws; their b8 can hold Soft Body's shape records.
+	const auto descriptor = globals::state->modifiedVertexDescriptor;
+	const auto skinned = type == RE::BSShader::Type::Lighting ?
+	                         static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::Skinned) :
+	                         static_cast<uint32_t>(SIE::ShaderCache::UtilityShaderFlags::Skinned);
+	if (descriptor & skinned)
 		return;
 
 	ID3D11Buffer* buffer = drawBendWeights ? windOnCB->CB() : windOffCB->CB();

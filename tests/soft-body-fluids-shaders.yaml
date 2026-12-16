@@ -1,0 +1,114 @@
+shaders:
+  - file: package/Shaders/Lighting.hlsl
+    configs:
+      VSHADER:
+        common_defines: [VSHADER, SKINNED, FACEGEN_RGB_TINT, SOFT_BODY]
+        entries:
+          - entry: Lighting:Vertex:SoftBody
+            defines: []
+          - entry: Lighting:Vertex:SoftBodyReverseZ
+            defines: [REVERSE_Z]
+      PSHADER:
+        common_defines:
+          - PSHADER
+          - SKINNED
+          - FACEGEN_RGB_TINT
+          - SOFT_BODY
+          - BODY_FLUIDS
+          - CS_SKIN
+          - WETNESS_EFFECTS
+          - LIGHT_LIMIT_FIX
+          - DYNAMIC_CUBEMAPS
+          - SKYLIGHTING
+          - SSS
+          - VANILLA_FRESNEL
+          - NIGHT_EYE
+        entries:
+          - entry: Lighting:Pixel:Film
+            defines: [DEFERRED]
+          - entry: Lighting:Pixel:FilmPBRReverseZ
+            defines: [DEFERRED, TRUE_PBR, REVERSE_Z]
+          - entry: Lighting:Pixel:Volume
+            defines: [DEFERRED, BODY_FLUIDS_VOLUME]
+          - entry: Lighting:Pixel:VolumePBRReverseZ
+            defines: [DEFERRED, BODY_FLUIDS_VOLUME, TRUE_PBR, REVERSE_Z]
+          - entry: Lighting:Pixel:Optics
+            defines: [BODY_FLUIDS_VOLUME, BODY_FLUIDS_OPTICS]
+          - entry: Lighting:Pixel:OpticsPBRReverseZ
+            defines:
+              - BODY_FLUIDS_VOLUME
+              - BODY_FLUIDS_OPTICS
+              - TRUE_PBR
+              - REVERSE_Z
+  - file: package/Shaders/Utility.hlsl
+    configs:
+      VSHADER:
+        common_defines:
+          - VSHADER
+          - SKINNED
+          - SOFT_BODY
+          - SOFT_BODY_UTILITY_CURVE
+          - ALPHA_TEST
+          - VC
+          - TEXTURE
+          - SHADOWFILTER=0
+        entries:
+          - entry: Utility:Vertex:Depth
+            defines: [RENDER_DEPTH]
+          - entry: Utility:Vertex:Shadow
+            defines: [RENDER_SHADOWMAP]
+          - entry: Utility:Vertex:DepthReverseZ
+            defines: [RENDER_DEPTH, REVERSE_Z]
+  - file: package/Shaders/Effect.hlsl
+    configs:
+      VSHADER:
+        common_defines:
+          - VSHADER
+          - SKINNED
+          - SOFT_BODY
+          - TEXTURE
+          - TEXCOORD
+          - NORMALS
+          - MOTIONVECTORS_NORMALS
+        entries:
+          - entry: Effect:Vertex:SoftBody
+            defines: []
+          - entry: Effect:Vertex:SoftBodyReverseZ
+            defines: [REVERSE_Z]
+  - file: features/Body Fluids/Shaders/BodyFluids/Land.cs.hlsl
+    configs:
+      CSHADER:
+        common_defines: [COMPUTESHADER]
+        entries:
+          - entry: BodyFluids:Compute:Landing
+            defines: []
+  - file: features/Body Fluids/Shaders/BodyFluids/Splat.cs.hlsl
+    configs:
+      CSHADER:
+        common_defines: [COMPUTESHADER]
+        entries:
+          - entry: BodyFluids:Compute:Splat
+            defines: []
+  - file: features/Body Fluids/Shaders/BodyFluids/Transmission.cs.hlsl
+    configs:
+      CSHADER:
+        common_defines: [COMPUTESHADER]
+        entries:
+          - entry: BodyFluids:Compute:Transmission
+            defines: []
+          - entry: BodyFluids:Compute:TransmissionReverseZ
+            defines: [REVERSE_Z]
+  - file: features/Body Fluids/Shaders/BodyFluids/Atlas.ps.hlsl
+    configs:
+      PSHADER:
+        common_defines: [PSHADER]
+        entries:
+          - entry: BodyFluids:Pixel:Atlas
+            defines: []
+  - file: features/Body Fluids/Shaders/BodyFluids/Owner.ps.hlsl
+    configs:
+      PSHADER:
+        common_defines: [PSHADER]
+        entries:
+          - entry: BodyFluids:Pixel:Owner
+            defines: []

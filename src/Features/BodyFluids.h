@@ -9,35 +9,6 @@
 #include "Utils/D3D.h"
 #include "Utils/Particles.h"
 
-/**
- * @brief Fluid on characters: strands of it in the air, and what they leave lying on skin.
- *
- * Each part of a character that can carry fluid, its body, its head and its hands, has a film: a map of
- * how thick the fluid lies, in game units, laid out like that part's texture, so the fluid stays where it
- * is on the skin however the body moves. The film is bound to the pixel shader (t104) for the Lighting
- * draws of that part, and the BODY_FLUIDS define shades the skin under it as liquid. Fluid is put into a film by splats, which a compute shader
- * adds to the map before the frame is drawn.
- *
- * To know where a body's skin is, the body is drawn a second time, right after its own draw and with the
- * same vertex shader, into an atlas: the position of each point of the texture, laid out like the film.
- *
- * Fluid leaves a character in spurts. Each is a strand: a chain of points that fly, stretch and tear, and
- * that land on a body. There they spread, run down the skin leaving a trail in the film, and drip from
- * where the skin faces down. A compute shader finds where a flight ends, and how the skin lies under a
- * point, against the atlases. Strands are drawn as tubes with the skin's own shaders, so they are lit as
- * the body is; a point lying on skin is placed from the atlas each frame, so it moves with the skin.
- *
- * Fluid that meets anything else first lands on it: the world, or what a character wears. That is found
- * against the frame's depth, which the depth pass leaves before anything else is drawn. Whose pixel it is
- * comes from a mask the draws of the characters near the emitter are drawn into again; there it lies still in
- * the space of the nearest bone of that character's skeleton, and anywhere else it lies still in the world.
- * Without a film it leaves no trail, and it is looked at again now and then to keep it on what it lies on.
- *
- * Fluid let out inside another body is held there, all of it while the shaft is in, wherever its tip is. Once the
- * shaft is out, some of it seeps back: it pools in the opening, and pours out of it each time enough has. The
- * vagina and anus are found by where they lie from the receiver's pelvis, and that the shaft is in one by the
- * OStim scene; anything else, the mouth among them, by the skin the shaft went in through.
- */
 struct BodyFluids : Feature, RE::BSTEventSink<SKSE::ModCallbackEvent>
 {
 	virtual inline std::string GetName() override { return "Body Fluids"; }
