@@ -3,6 +3,8 @@
 #include <array>
 
 #include "Features/Bloom.h"
+#include "Features/SoftBody.h"
+#include "Features/BodyFluids.h"
 #include "Features/CSUtility.h"
 #include "Features/CloudRelight.h"
 #include "Features/CloudShadows.h"
@@ -52,7 +54,7 @@ std::pair<unsigned char*, size_t> _GetFeatureBufferData(Ts... feat_datas)
 	constexpr size_t totalSize = (... + sizeof(Ts));
 	static_assert(((sizeof(Ts) % 16 == 0) && ...));
 	// Keep FeatureData b6 byte offsets stable even when Snow Cover is not loaded.
-	static_assert(totalSize == 4160);
+	static_assert(totalSize == 4192);
 	alignas(16) static thread_local std::array<unsigned char, totalSize> storage;
 	size_t offset = 0;
 
@@ -114,5 +116,7 @@ std::pair<unsigned char*, size_t> GetFeatureBufferData(bool a_inWorld)
 		globals::features::waterCustomization.GetCommonBufferData(),
 		globals::features::proceduralNightSky.GetCommonBufferData(),
 		globals::features::nightEye.GetCommonBufferData(),
-		globals::features::radianceCascades.GetCommonBufferData());
+		globals::features::radianceCascades.GetCommonBufferData(),
+		globals::features::softBody.GetCommonBufferData(),
+		globals::features::bodyFluids.GetCommonBufferData());
 }

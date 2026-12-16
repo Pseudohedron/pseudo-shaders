@@ -5,6 +5,8 @@
 
 #include "FeatureIssues.h"
 #include "FeatureVersions.h"
+#include "Features/BodyFluids.h"
+#include "Features/SoftBody.h"
 #include "Features/CSEditor.h"
 #include "Features/CSUtility.h"
 #include "Features/CloudRelight.h"
@@ -336,6 +338,8 @@ namespace
 			&globals::features::unifiedWater,
 			&globals::features::horizonFix,
 			&globals::features::treeWind,
+			&globals::features::softBody,
+			&globals::features::bodyFluids,
 			&globals::features::exponentialHeightFog,
 			&globals::features::hdrDisplay,
 			&globals::features::physicalSky,

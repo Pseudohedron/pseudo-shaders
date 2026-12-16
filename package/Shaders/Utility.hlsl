@@ -7,6 +7,12 @@
 #include "Common/ReverseZ.hlsli"
 #include "Common/SharedData.hlsli"
 #include "Common/Skinned.hlsli"
+#if defined(VR)
+#	undef SOFT_BODY
+#endif
+#if defined(SOFT_BODY)
+#	include "SoftBody/SoftBody.hlsli"
+#endif
 #if defined(VSHADER)
 #	include "Common/TreeWind.hlsli"
 #endif
@@ -48,7 +54,7 @@ struct VS_INPUT
 };
 #endif
 
-struct PS_INPUT
+struct RasterOutput
 {
 	float4 PositionCS: SV_POSITION0;
 
@@ -101,13 +107,20 @@ struct PS_INPUT
 #endif
 };
 
+typedef RasterOutput PS_INPUT;
 #if defined(RENDER_SHADOWMAP_PB)
-struct VS_OUTPUT : PS_INPUT
+struct VS_OUTPUT : RasterOutput
 {
 	float3 ViewPos: TEXCOORD6;
 };
+#elif defined(SOFT_BODY_UTILITY_CURVE) && defined(SKINNED) && !defined(PSHADER)
+struct VS_OUTPUT : RasterOutput
+{
+	SoftBody::CurvePoint SoftBodyCurve;
+	float3 SoftBodyWorldPosition: TEXCOORD18;
+};
 #else
-typedef PS_INPUT VS_OUTPUT;
+typedef RasterOutput VS_OUTPUT;
 #endif
 
 #ifdef VSHADER
@@ -156,13 +169,17 @@ float2 SmoothSaturate(float2 value)
 #		include "TreeWind/TreeWind.hlsli"
 #	endif
 
-#	if defined(TREE_WIND_VS)
+#	if defined(TREE_WIND_VS) || defined(SOFT_BODY_VS)
 VS_OUTPUT main(VS_INPUT input, uint vertexID : SV_VertexID)
 #	else
 VS_OUTPUT main(VS_INPUT input)
 #	endif
 {
 	VS_OUTPUT vsout;
+#	if defined(SOFT_BODY_VS) && defined(SOFT_BODY_UTILITY_CURVE)
+	vsout.SoftBodyCurve = (SoftBody::CurvePoint)0;
+	vsout.SoftBodyWorldPosition = 0.0;
+#	endif
 
 	uint eyeIndex = Stereo::GetEyeIndexVS(
 #	if defined(VR)
@@ -192,8 +209,9 @@ VS_OUTPUT main(VS_INPUT input)
 	float4 positionCS = float4(0, 0, 0, 0);
 #		if defined(SKINNED)
 	precise int4 boneIndices = 765.01.xxxx * input.BoneIndices.xyzw;
+	precise float4 boneWeights = input.BoneWeights / dot(input.BoneWeights, 1.0);
 	float3x4 worldMatrix = Skinned::GetBoneTransformMatrix(
-		Bones, boneIndices, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, input.BoneWeights);
+		Bones, boneIndices, FrameBuffer::CameraPosAdjust[eyeIndex].xyz, boneWeights);
 #		endif
 	TreeWind::Sample treeWindSample;
 	treeWindSample.trunkVelocity = 0.0.xxx;
@@ -250,6 +268,14 @@ VS_OUTPUT main(VS_INPUT input)
 	float3x3 treeBendNormalTransform = (float3x3)Math::IdentityMatrix;
 #		if defined(SKINNED)
 	precise float4 positionWS = float4(mul(positionMS, transpose(worldMatrix)), 1);
+#			if defined(SOFT_BODY_VS)
+	SoftBody::Deformation softBody = SoftBody::Load(vertexID);
+	positionWS.xyz += softBody.Offset;
+#				if defined(SOFT_BODY_UTILITY_CURVE)
+	vsout.SoftBodyCurve = SoftBody::GetCurvePoint(softBody, mul(softBody.Rotation, (float3x3)worldMatrix), FrameBuffer::CameraViewProj[eyeIndex]);
+	vsout.SoftBodyWorldPosition = positionWS.xyz;
+#				endif
+#			endif
 	if (treeBendEnabled) {
 		float3 restWorldPosition = mul(float4(input.PositionMS.xyz, 1.0), transpose(worldMatrix));
 		positionWS.xyz += TreeWind::GetWorldDisplacement(
@@ -295,7 +321,11 @@ VS_OUTPUT main(VS_INPUT input)
 #		if defined(RENDER_NORMAL)
 	float3 normalVS = float3(1, 1, 1);
 #			if defined(SKINNED)
-	float3x3 boneRSMatrix = Skinned::GetBoneRSMatrix(Bones, boneIndices, input.BoneWeights);
+	#				if defined(SOFT_BODY_VS)
+	float3x3 boneRSMatrix = mul(softBody.Rotation, (float3x3)worldMatrix);
+#				else
+	float3x3 boneRSMatrix = Skinned::GetBoneRSMatrix(Bones, boneIndices, boneWeights);
+#				endif
 	normalMS = normalize(mul(normalMS, transpose(boneRSMatrix)));
 	if (treeBendEnabled)
 		normalMS = normalize(mul(treeBendNormalTransform, normalMS));
@@ -398,6 +428,37 @@ VS_OUTPUT main(VS_INPUT input)
 #	endif  // VR
 	return vsout;
 }
+#endif
+
+#if defined(SOFT_BODY_CURVE) && defined(SOFT_BODY_UTILITY_CURVE)
+#	define SOFT_BODY_CLIP PositionCS
+#	define SOFT_BODY_WORLD SoftBodyWorldPosition
+#	include "SoftBody/Hull.hlsli"
+#	if defined(DOMAINSHADER)
+[domain("tri")] RasterOutput main(SoftBody::PatchConstants constants, float3 uvw : SV_DomainLocation, const OutputPatch<VS_OUTPUT, 3> patch)
+{
+	RasterOutput vsout;
+	SOFT_BODY_BLEND(PositionCS);
+#		if defined(ALPHA_TEST) || defined(ADDITIONAL_ALPHA_MASK)
+	SOFT_BODY_BLEND(TexCoord1);
+#		endif
+#		if defined(ALPHA_TEST) && defined(VC) && !defined(TREE_ANIM)
+	SOFT_BODY_BLEND(Alpha);
+#		endif
+	vsout.PositionCS += SoftBody::GetBulge(patch[0].SoftBodyCurve, patch[1].SoftBodyCurve, patch[2].SoftBodyCurve,
+		patch[0].SoftBodyWorldPosition, patch[1].SoftBodyWorldPosition, patch[2].SoftBodyWorldPosition, uvw).Clip;
+#		if defined(RENDER_SHADOWMAP)
+	vsout.CasterClipZW = vsout.PositionCS.zw;
+#		endif
+#		if defined(RENDER_SHADOWMAP) && defined(RENDER_SHADOWMAP_CLAMPED)
+	vsout.PositionCS.z = max(0, vsout.PositionCS.z);
+#		endif
+#		if defined(ALPHA_TEST) || defined(ADDITIONAL_ALPHA_MASK)
+	vsout.TexCoord1.xy = vsout.PositionCS.zw;
+#		endif
+	return vsout;
+}
+#	endif
 #endif
 
 struct PS_OUTPUT

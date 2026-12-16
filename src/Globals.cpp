@@ -4,6 +4,8 @@
 
 #include "Deferred.h"
 #include "Feature.h"
+#include "Features/BodyFluids.h"
+#include "Features/SoftBody.h"
 #include "Features/CSEditor.h"
 #include "Features/CSUtility.h"
 #include "Features/CloudRelight.h"
@@ -125,6 +127,8 @@ namespace globals
 		TerrainHelper terrainHelper{};
 		TerrainShadows terrainShadows{};
 		TreeWind treeWind{};
+		SoftBody softBody{};
+		BodyFluids bodyFluids{};
 		UnifiedWater unifiedWater{};
 		VanillaFresnel vanillaFresnel{};
 		VolumetricLighting volumetricLighting{};

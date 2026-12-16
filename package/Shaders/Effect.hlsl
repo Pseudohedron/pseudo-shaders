@@ -213,7 +213,17 @@ float GetProjectedV(float3 worldPosition, uint a_eyeIndex = 0)
 }
 #	endif
 
+#	if defined(VR)
+#		undef SOFT_BODY
+#	endif
+#	if defined(SOFT_BODY)
+#		include "SoftBody/SoftBody.hlsli"
+#	endif
+#	if defined(SOFT_BODY_VS)
+VS_OUTPUT main(VS_INPUT input, uint vertexID : SV_VertexID)
+#	else
 VS_OUTPUT main(VS_INPUT input)
+#	endif
 {
 	VS_OUTPUT vsout;
 	uint eyeIndex = Stereo::GetEyeIndexVS(
@@ -240,15 +250,23 @@ VS_OUTPUT main(VS_INPUT input)
 
 #	if defined(SKINNED)
 	precise int4 actualIndices = 765.01.xxxx * input.BoneIndices.xyzw;
+	precise float4 boneWeights = input.BoneWeights / dot(input.BoneWeights, 1.0);
 #		if defined(MOTIONVECTORS_NORMALS)
 	float3x4 previousBoneTransformMatrix =
-		Skinned::GetBoneTransformMatrix(PreviousBones, actualIndices, PreviousBonesPivot[eyeIndex], input.BoneWeights);
+		Skinned::GetBoneTransformMatrix(PreviousBones, actualIndices, PreviousBonesPivot[eyeIndex], boneWeights);
 	precise float4 previousWorldPosition =
 		float4(mul(inputPosition, transpose(previousBoneTransformMatrix)), 1);
 #		endif
 	float3x4 boneTransformMatrix =
-		Skinned::GetBoneTransformMatrix(Bones, actualIndices, BonesPivot[eyeIndex], input.BoneWeights);
+		Skinned::GetBoneTransformMatrix(Bones, actualIndices, BonesPivot[eyeIndex], boneWeights);
 	precise float4 worldPosition = float4(mul(inputPosition, transpose(boneTransformMatrix)), 1);
+#		if defined(SOFT_BODY_VS)
+	SoftBody::Deformation softBody = SoftBody::Load(vertexID);
+	worldPosition.xyz += softBody.Offset;
+#			if defined(MOTIONVECTORS_NORMALS)
+	previousWorldPosition.xyz += softBody.PreviousOffset;
+#			endif
+#		endif
 	float4 viewPos = mul(viewProj, worldPosition);
 #	else
 	precise float4 worldPosition = float4(mul(World[eyeIndex], inputPosition), 1);
@@ -260,7 +278,10 @@ VS_OUTPUT main(VS_INPUT input)
 	vsout.Position = viewPos;
 
 #	if defined(SKINNED)
-	float3x3 boneRSMatrix = Skinned::GetBoneRSMatrix(Bones, actualIndices, input.BoneWeights);
+	float3x3 boneRSMatrix = Skinned::GetBoneRSMatrix(Bones, actualIndices, boneWeights);
+#		if defined(SOFT_BODY_VS)
+	boneRSMatrix = mul(softBody.Rotation, boneRSMatrix);
+#		endif
 	float3x3 boneRSMatrixTr = transpose(boneRSMatrix);
 #	endif
 

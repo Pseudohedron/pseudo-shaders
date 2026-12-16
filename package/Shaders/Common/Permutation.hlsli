@@ -118,6 +118,8 @@ namespace Permutation
 		static const int THLand5HasDisplacement = (1 << 5);
 		static const int THLandHasDisplacement = (1 << 9);
 		static const int TVMeshVariation = (1 << 10);
+		static const int BFFilm = (1 << 15);
+		static const int BFTorso = (1 << 16);
 	}
 
 	cbuffer PerShader : register(b4)

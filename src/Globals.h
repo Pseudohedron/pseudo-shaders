@@ -41,6 +41,8 @@ struct TerrainBlending;
 struct TerrainHelper;
 struct TerrainShadows;
 struct TreeWind;
+struct SoftBody;
+struct BodyFluids;
 struct UnifiedWater;
 struct VanillaFresnel;
 struct VolumetricLighting;
@@ -162,6 +164,8 @@ namespace globals
 		extern TerrainHelper terrainHelper;
 		extern TerrainShadows terrainShadows;
 		extern TreeWind treeWind;
+		extern SoftBody softBody;
+		extern BodyFluids bodyFluids;
 		extern UnifiedWater unifiedWater;
 		extern VanillaFresnel vanillaFresnel;
 		extern VolumetricLighting volumetricLighting;
