@@ -1,4 +1,5 @@
 #include "Deferred.h"
+#include "Features/BodyFluids.h"
 #include "EngineFixes/WaterReflectionCubemapFix.h"
 #include "Features/ViewAtmosphere.h"
 
@@ -581,6 +582,9 @@ void Deferred::DeferredPasses()
 
 		context->CSSetShader(nullptr, nullptr, 0);
 	}
+
+	if (!globals::game::isVR && globals::features::bodyFluids.loaded)
+		globals::features::bodyFluids.CompositeTransmission(Util::AsReal(main.texture), Util::AsReal(main.UAV), Util::AsReal(motionVectors.UAV), Util::AsReal(finalDepthCopy.depthSRV));
 
 	if (dynamicCubemaps.loaded)
 		dynamicCubemaps.PostDeferred();

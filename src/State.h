@@ -113,7 +113,10 @@ public:
 	};
 
 	/** @brief Per-draw-call hook: updates feature state, constant buffers, and overlay. */
-	void Draw();
+	void Draw(bool a_isCompute = false);
+	bool BeginTessellation(ID3D11HullShader* a_hull, ID3D11DomainShader* a_domain, ID3D11Buffer* a_constants);
+	void EndTessellation();
+	bool IsTessellating() const { return tessellating; }
 	/** @brief Keeps one GPU timer open across each contiguous batch of Grass draw calls. */
 	void UpdateGrassGpuPass();
 	/** @brief Accumulates per-shader-type draw call counts and frame timing for the performance overlay. */
@@ -532,7 +535,9 @@ public:
 		THLand5HasDisplacement = 1 << 5,
 		ETMaterialModel = 0b111 << 6,
 		THLandHasDisplacement = 1 << 9,
-		TVMeshVariation = 1 << 10
+		TVMeshVariation = 1 << 10,
+		BFFilm = 1 << 15,
+		BFTorso = 1 << 16
 	};
 
 	bool inWorld = false;
@@ -910,6 +915,7 @@ private:
 	bool featureResourcesReady = false;
 	bool postProcessingFallback = false;
 	static SharedDataCB sharedData;
+	bool tessellating = false;
 	winrt::com_ptr<ID3DUserDefinedAnnotation> pPerf;
 	std::mutex statsMutex;
 };

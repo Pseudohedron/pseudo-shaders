@@ -23,6 +23,22 @@
 #include "Common/Triplanar.hlsli"
 #include "Common/VR.hlsli"
 
+#if defined(VR)
+#	undef SOFT_BODY
+#	undef BODY_FLUIDS
+#endif
+#if defined(SOFT_BODY)
+#	include "SoftBody/SoftBody.hlsli"
+#endif
+#if defined(BODY_FLUIDS) && defined(PSHADER) && !defined(LANDSCAPE)
+#	define BODY_FLUIDS_PS
+#	include "BodyFluids/BodyFluids.hlsli"
+#	include "BodyFluids/Debug.hlsli"
+#	if defined(BODY_FLUIDS_OPTICS)
+#		include "BodyFluids/Transmission.hlsli"
+#	endif
+#endif
+
 #if defined(VSHADER)
 #	include "Common/TreeWind.hlsli"
 #endif
@@ -102,7 +118,7 @@ struct VS_INPUT
 };
 #endif
 
-struct VS_OUTPUT
+struct RasterOutput
 {
 	float4 Position: SV_POSITION0;
 #if (defined(PROJECTED_UV) && !defined(SKINNED)) || defined(LANDSCAPE)
@@ -145,12 +161,23 @@ struct VS_OUTPUT
 #else
 	float3 ModelPosition: TEXCOORD12;
 #endif
+#if defined(SOFT_BODY) && defined(SKINNED)
+	float4 SoftBodyContact: TEXCOORD19;
+#endif
 #if defined(FUR_SHELLS)
 	nointerpolation float FurShell: TEXCOORD13;
 	float4 FurRoot: TEXCOORD14;
 	float3 FurTouch: TEXCOORD15;
 #endif
 };
+#if defined(SOFT_BODY) && defined(SKINNED) && !defined(PSHADER)
+struct VS_OUTPUT : RasterOutput
+{
+	SoftBody::CurvePoint SoftBodyCurve;
+};
+#else
+ typedef RasterOutput VS_OUTPUT;
+#endif
 #ifdef VSHADER
 
 cbuffer PerTechnique : register(b0)
@@ -243,7 +270,13 @@ float2 GetTreeShiftVector(float4 position, float4 color, float2 animationStrengt
 #		include "TreeWind/TreeWind.hlsli"
 #	endif
 
-#	if defined(TREE_WIND_VS)
+float4 GetFogParam(float4 viewPos)
+{
+	float amount = min(FogParam.w, exp2(FogParam.z * log2(saturate(length(FrameBuffer::ToStandardClip(viewPos, FrameBuffer::IsReverseProjection(Proj[0]))) * FogParam.y - FogParam.x))));
+	return float4(lerp(FogNearColor.xyz, FogFarColor.xyz, amount), amount);
+}
+
+#	if defined(TREE_WIND_VS) || defined(SOFT_BODY_VS)
 VS_OUTPUT main(VS_INPUT input, uint vertexID : SV_VertexID)
 #	else
 VS_OUTPUT main(VS_INPUT input)
@@ -260,10 +293,11 @@ VS_OUTPUT main(VS_INPUT input)
 	);
 #	if defined(SKINNED)
 	precise int4 actualIndices = 765.01.xxxx * input.BoneIndices.xyzw;
+	precise float4 boneWeights = input.BoneWeights / dot(input.BoneWeights, 1.0);
 	float3x4 previousWorldMatrix =
-		Skinned::GetBoneTransformMatrix(PreviousBones, actualIndices, PreviousBonesPivot[eyeIndex], input.BoneWeights);
+		Skinned::GetBoneTransformMatrix(PreviousBones, actualIndices, PreviousBonesPivot[eyeIndex], boneWeights);
 	float3x4 worldMatrix =
-		Skinned::GetBoneTransformMatrix(Bones, actualIndices, BonesPivot[eyeIndex], input.BoneWeights);
+		Skinned::GetBoneTransformMatrix(Bones, actualIndices, BonesPivot[eyeIndex], boneWeights);
 #	endif
 #	if defined(LODOBJECTS) || defined(LODOBJECTSHD)
 	const bool treeBendEnabled = false;
@@ -362,6 +396,11 @@ VS_OUTPUT main(VS_INPUT input)
 		float4(mul(previousInputPosition, transpose(previousWorldMatrix)), 1);
 
 	precise float4 worldPosition = float4(mul(inputPosition, transpose(worldMatrix)), 1);
+#		if defined(SOFT_BODY_VS)
+	SoftBody::Deformation softBody = SoftBody::Load(vertexID);
+	worldPosition.xyz += softBody.Offset;
+	previousWorldPosition.xyz += softBody.PreviousOffset;
+#		endif
 #	else   // !SKINNED
 	precise float4 previousWorldPosition = float4(mul(PreviousWorld[eyeIndex], previousInputPosition), 1);
 	precise float4 worldPosition = float4(mul(World[eyeIndex], inputPosition), 1);
@@ -445,7 +484,11 @@ VS_OUTPUT main(VS_INPUT input)
 #	endif
 
 #	if defined(SKINNED)
-	float3x3 boneRSMatrix = Skinned::GetBoneRSMatrix(Bones, actualIndices, input.BoneWeights);
+	#		if defined(SOFT_BODY_VS)
+	float3x3 boneRSMatrix = mul(softBody.Rotation, (float3x3)worldMatrix);
+#		else
+	float3x3 boneRSMatrix = Skinned::GetBoneRSMatrix(Bones, actualIndices, boneWeights);
+#		endif
 #	endif
 
 #	if !defined(MODELSPACENORMALS)
@@ -555,11 +598,107 @@ VS_OUTPUT main(VS_INPUT input)
 	vsout.FurTouch = furTouchDebug;
 #	endif
 
+#	if defined(SOFT_BODY_VS)
+	vsout.SoftBodyContact = float4(softBody.Contact, softBody.Published);
+	vsout.SoftBodyCurve = SoftBody::GetCurvePoint(softBody, boneRSMatrix, ViewProj[eyeIndex]);
+#	endif
 	return vsout;
 }
+
+#	if defined(BODY_FLUIDS_ATLAS)
+struct BodyFluidsAtlasVertex
+{
+	float4 Position: SV_POSITION0;
+	float4 WorldPosition: POSITION1;
+	float4 PreviousWorldPosition: POSITION2;
+};
+BodyFluidsAtlasVertex ToAtlas(VS_OUTPUT vsout)
+{
+	BodyFluidsAtlasVertex atlas;
+	atlas.Position = float4(vsout.TexCoord0.x * 2.0 - 1.0, 1.0 - vsout.TexCoord0.y * 2.0, 0.5, 1.0);
+	atlas.WorldPosition = vsout.WorldPosition;
+	atlas.PreviousWorldPosition = vsout.PreviousWorldPosition;
+	return atlas;
+}
+#		if defined(TREE_WIND_VS) || defined(SOFT_BODY_VS)
+BodyFluidsAtlasVertex AtlasMain(VS_INPUT input, uint vertexID : SV_VertexID)
+{
+	return ToAtlas(main(input, vertexID));
+}
+#		else
+BodyFluidsAtlasVertex AtlasMain(VS_INPUT input)
+{
+	return ToAtlas(main(input));
+}
+#		endif
+#	endif
+
+#	if defined(BODY_FLUIDS_STRAND)
+#		include "BodyFluids/Strand.hlsli"
+VS_OUTPUT StrandMain(uint vertexID : SV_VertexID, uint segment : SV_InstanceID)
+{
+	VS_OUTPUT vsout = (VS_OUTPUT)0;
+	BodyFluids::StrandVertex vertex = BodyFluids::GetStrandVertexOnGrid(segment, vertexID / (BodyFluids::Sides + 1u), vertexID % (BodyFluids::Sides + 1u), ViewProj[0]);
+	vsout.Position = vertex.Valid ? mul(ViewProj[0], float4(vertex.Position, 1.0)) : float4(2.0, 2.0, 2.0, 1.0);
+	vsout.TexCoord0.xy = vertex.UV;
+#		if defined(SKINNED) || !defined(MODELSPACENORMALS)
+	vsout.TBN0 = float3(vertex.Tangent.x, vertex.Bitangent.x, vertex.Normal.x);
+	vsout.TBN1 = float3(vertex.Tangent.y, vertex.Bitangent.y, vertex.Normal.y);
+	vsout.TBN2 = float3(vertex.Tangent.z, vertex.Bitangent.z, vertex.Normal.z);
+#		endif
+	vsout.WorldPosition = float4(vertex.Position, 1.0);
+	vsout.PreviousWorldPosition = float4(vertex.PreviousPosition, 1.0);
+	vsout.Color = float4(vertex.Contact, vertex.OnSkin, vertex.OverSkin, vertex.Thickness);
+	vsout.FogParam = GetFogParam(vsout.Position);
+	vsout.ModelPosition = vertex.Coordinate;
+	return vsout;
+}
+#	endif
 #endif  // VSHADER
 
-typedef VS_OUTPUT PS_INPUT;
+#if defined(SOFT_BODY_CURVE)
+#	define SOFT_BODY_CLIP Position
+#	define SOFT_BODY_WORLD WorldPosition
+#	include "SoftBody/Hull.hlsli"
+#	if defined(DOMAINSHADER)
+[domain("tri")] RasterOutput main(SoftBody::PatchConstants constants, float3 uvw : SV_DomainLocation, const OutputPatch<VS_OUTPUT, 3> patch)
+{
+	RasterOutput vsout;
+	SOFT_BODY_BLEND(Position);
+	SOFT_BODY_BLEND(TexCoord0);
+#		if defined(WORLD_MAP)
+	SOFT_BODY_BLEND(InputPosition);
+#		endif
+	SOFT_BODY_BLEND(TBN0);
+	SOFT_BODY_BLEND(TBN1);
+	SOFT_BODY_BLEND(TBN2);
+#		if defined(EYE)
+	SOFT_BODY_BLEND(EyeNormal);
+#		endif
+	precise float4 interpolatedWorldPosition = mad(uvw.z, patch[2].WorldPosition, mad(uvw.x, patch[0].WorldPosition, uvw.y * patch[1].WorldPosition));
+	vsout.WorldPosition = interpolatedWorldPosition;
+	SOFT_BODY_BLEND(PreviousWorldPosition);
+	SOFT_BODY_BLEND(Color);
+	SOFT_BODY_BLEND(FogParam);
+	SOFT_BODY_BLEND(ModelPosition);
+	SOFT_BODY_BLEND(SoftBodyContact);
+#		if defined(FUR_SHELLS)
+	SOFT_BODY_BLEND(FurShell);
+	SOFT_BODY_BLEND(FurRoot);
+	SOFT_BODY_BLEND(FurTouch);
+#		endif
+	SoftBody::Bulge bulge = SoftBody::GetBulge(patch[0].SoftBodyCurve, patch[1].SoftBodyCurve, patch[2].SoftBodyCurve,
+		patch[0].WorldPosition.xyz, patch[1].WorldPosition.xyz, patch[2].WorldPosition.xyz, uvw);
+	vsout.Position += bulge.Clip;
+	vsout.WorldPosition.xyz += bulge.World;
+	vsout.PreviousWorldPosition.xyz += SoftBody::GetPreviousBulge(patch[0].SoftBodyCurve, patch[1].SoftBodyCurve, patch[2].SoftBodyCurve,
+		patch[0].PreviousWorldPosition.xyz, patch[1].PreviousWorldPosition.xyz, patch[2].PreviousWorldPosition.xyz, uvw);
+	return vsout;
+}
+#	endif
+#endif
+
+typedef RasterOutput PS_INPUT;
 
 #if defined(TERRAIN_BLENDING)
 // Terrain Blending is loaded; objects only read its settings, so they keep this after the undef below.
@@ -1305,6 +1444,51 @@ bool UseSkylightingShadowVisibility()
 #	endif
 
 #	include "Common/LightingEval.hlsli"
+#	if defined(BODY_FLUIDS_PS)
+#		define BODY_FLUIDS_HIGHLIGHT
+void AddFluidHighlight(BodyFluids::Layer fluid, DirectContext context, inout DirectLightingOutput lightingOutput)
+{
+#		if defined(BODY_FLUIDS_VOLUME)
+	lightingOutput.specular = 0.0;
+#		endif
+	[branch] if (fluid.Wet > 0.0)
+	{
+		context.worldNormal = fluid.Normal;
+#		if defined(TRUE_PBR)
+		context.lightDir = context.coatLightDir;
+		context.viewDir = context.coatViewDir;
+		context.halfVector = context.coatHalfVector;
+#		endif
+		float NdotL = dot(fluid.Normal, context.lightDir);
+		float NdotV = dot(fluid.Normal, context.viewDir);
+		if (NdotL <= 0.0 || NdotV <= 0.0)
+			return;
+		float3 underlying = (1.0 - fluid.Wet * BRDF::F_Schlick(BodyFluids::Reflectance, NdotL)) * (1.0 - fluid.Wet * BRDF::F_Schlick(BodyFluids::Reflectance, NdotV));
+		lightingOutput.diffuse *= underlying;
+		lightingOutput.specular *= underlying;
+		lightingOutput.specular += fluid.Wet * context.lightColor * context.detailedShadow * MicrofacetSpecular(context, BodyFluids::Reflectance, fluid.Roughness) * Color::PBRLightingCompensation * Color::PBRLightingScale;
+	}
+}
+float3 FluidEnvironmentReflectance(BodyFluids::Layer fluid, float3 viewDirection)
+{
+	float2 brdf = BRDF::EnvBRDF(fluid.Roughness, saturate(dot(fluid.Normal, viewDirection)));
+	return BodyFluids::Reflectance * brdf.x + brdf.y;
+}
+#		if !defined(BODY_FLUIDS_VOLUME)
+void ApplyFluidEnvironmentLayer(BodyFluids::Layer fluid, float3 viewDirection, bool viewSpace, inout float3 normal, inout float roughness, inout float3 reflectance)
+{
+	float weight = fluid.Wet * saturate(1.0 - fluid.Roughness / max(roughness, 1e-4));
+	[branch] if (weight > 0.0)
+	{
+		float3 layerNormal = viewSpace ? normalize(FrameBuffer::WorldToView(fluid.Normal, false)) : fluid.Normal;
+		normal = normalize(lerp(normal, layerNormal, weight));
+		roughness = lerp(roughness, fluid.Roughness, weight);
+		reflectance = lerp(reflectance, FluidEnvironmentReflectance(fluid, viewDirection), weight);
+	}
+}
+#		endif
+#	endif
+
 #	if defined(NIGHT_EYE)
 #		include "NightEye/NightEye.hlsli"
 #	endif
@@ -2155,7 +2339,7 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 #		endif
 #	endif  // LOD_LAND_BLEND
 
-#	if defined(DO_ALPHA_TEST) && !defined(SPARKLE) && !(defined(LANDSCAPE) && !defined(LOD_LAND_BLEND))
+#	if !defined(BODY_FLUIDS_VOLUME) && defined(DO_ALPHA_TEST) && !defined(SPARKLE) && !(defined(LANDSCAPE) && !defined(LOD_LAND_BLEND))
 	float alpha = baseColor.w;
 #		if defined(EMAT) && !defined(LANDSCAPE)
 #			if defined(PARALLAX)
@@ -2463,6 +2647,31 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 	}
 #	endif
 
+#	if defined(SOFT_BODY) && defined(SKINNED)
+	float contactSkin = 0.0;
+#		if defined(SKIN)
+	if (!(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::IsBeastRace))
+		contactSkin = saturate(baseColor.a);
+#		endif
+	SoftBody::ShadeContact(baseColor.xyz, input.SoftBodyContact, contactSkin);
+#	endif
+#	if defined(BODY_FLUIDS_PS)
+#		if defined(SKINNED) || !defined(MODELSPACENORMALS)
+	float3 fluidShapeNormal = float3(input.TBN0.z, input.TBN1.z, input.TBN2.z);
+#		else
+	float3 fluidShapeNormal = worldNormal;
+#		endif
+	BodyFluids::Layer fluid = BodyFluids::GetLayer(baseColor.xyz, worldNormal, vertexNormal, uv, input.WorldPosition.xyz, fluidShapeNormal, input.Color.w, input.ModelPosition.xyz, input.Color.xyz, SampColorSampler);
+#		if defined(BODY_FLUIDS_VOLUME)
+	float fluidSkin = input.Color.y * input.Color.z;
+#			if defined(BODY_FLUIDS_OPTICS)
+	float fluidContact = input.Color.y;
+#			endif
+	input.Color = 1.0;
+	screenSpaceNormal = normalize(FrameBuffer::WorldToView(fluid.Normal, false));
+#		endif
+#	endif
+
 	MaterialProperties material = (MaterialProperties)0;
 	float2 uvOriginal_ddx = ddx(uvOriginal);
 	float2 uvOriginal_ddy = ddy(uvOriginal);
@@ -2484,7 +2693,9 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 	}
 	if (foliageNormals)
 		material.Roughness = PBR::FilterFoliageRoughness(material.Roughness, ddx(worldNormal), ddy(worldNormal));
+#		if !defined(BODY_FLUIDS_VOLUME)
 	material.Metallic = saturate(rawRMAOS.y);
+#		endif
 	material.AO = rawRMAOS.z;
 
 	// Apply vertex color to base color so PBR metals use it. On LANDSCAPE,
@@ -2629,7 +2840,7 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 #		endif  // VANILLA_FRESNEL
 #	endif      // TRUE_PBR
 
-#	if defined(CS_SKIN_SHADING)
+#	if defined(CS_SKIN_SHADING) && !defined(BODY_FLUIDS_VOLUME)
 	if (skinEnabled) {
 		const float extraRoughness = BRDF::F_Schlick(0.04f, saturate(dot(worldNormal.xyz, viewDirection))).x * skinData.fuzzParams.w;
 		material.Roughness = saturate(skinData.skinParams.x - skinData.skinParams.z * material.Glossiness);
@@ -2667,6 +2878,13 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 	}
 #	endif
 
+#	if defined(BODY_FLUIDS_VOLUME)
+	material.F0 = BodyFluids::Reflectance;
+	material.Roughness = fluid.Roughness;
+#		if defined(TRUE_PBR)
+	material.CoatStrength = 0.0;
+#		endif
+#	endif
 	bool dynamicCubemap = false;
 
 #	if defined(ENVMAP) || defined(MULTI_LAYER_PARALLAX) || defined(EYE)
@@ -3104,6 +3322,9 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 
 	float3 wetnessNormal = wetnessState.normal;
 	waterRoughnessSpecular = wetnessState.roughness;
+#		if defined(BODY_FLUIDS_VOLUME)
+	waterRoughnessSpecular = 1;
+#		endif
 
 #		if defined(CHARACTER_RAIN_SURFACE)
 	float3 characterSpotSurfaceNormal = worldNormal.xyz;
@@ -3546,6 +3767,9 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 	}
 #	endif
 
+#	if defined(BODY_FLUIDS_HIGHLIGHT)
+	AddFluidHighlight(fluid, dirLightContext, dirLightOutput);
+#	endif
 	lightsDiffuseColor += dirLightOutput.diffuse;
 	lightsSpecularColor += dirLightOutput.specular;
 #	if defined(TRUE_PBR)
@@ -3617,6 +3841,9 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 			characterRainSpecular += CharacterRainSpots::EvaluateLighting(characterSpotSurfaceNormal, pointLightContext,
 				characterSpotRoughness, characterCoatMask, characterCoatIntensity);
 #				endif
+#			endif
+#			if defined(BODY_FLUIDS_HIGHLIGHT)
+		AddFluidHighlight(fluid, pointLightContext, pointLightOutput);
 #			endif
 		lightsDiffuseColor += pointLightOutput.diffuse;
 		lightsSpecularColor += pointLightOutput.specular;
@@ -3819,6 +4046,9 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 				characterSpotRoughness, characterCoatMask, characterCoatIntensity);
 #				endif
 #			endif
+#			if defined(BODY_FLUIDS_HIGHLIGHT)
+		AddFluidHighlight(fluid, pointLightContext, pointLightOutput);
+#			endif
 
 		lightsDiffuseColor += pointLightOutput.diffuse;
 		lightsSpecularColor += pointLightOutput.specular;
@@ -3846,6 +4076,9 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 #	endif  // EYE
 
 	// sRGB by default, linear if LL on
+#	if defined(BODY_FLUIDS_VOLUME)
+	float3 emitColor = 0.0;
+#	else
 	float3 emitColor = Color::EmitColor(EmitColor, Permutation::MaterialEmissiveMultiplier);
 #	if !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
 	bool hasGlowmap = (0x3F & (Permutation::PixelShaderDescriptor >> 24)) == Permutation::LightingTechnique::Glowmap;
@@ -3871,6 +4104,7 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 	}
 #	endif
 
+#	endif
 #	if !defined(TRUE_PBR)
 	diffuseColor += emitColor.xyz;
 #	endif
@@ -4024,6 +4258,9 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 #	endif
 	GetIndirectLobeWeights(indirectLobeWeights, indirectContext, material,
 		uvOriginal);
+#	if defined(BODY_FLUIDS_VOLUME)
+	indirectLobeWeights.specular = fluid.Wet * FluidEnvironmentReflectance(fluid, viewDirection);
+#	endif
 
 #	if defined(WETNESS_EFFECTS)
 	float3 wetnessReflectance = 0.0;
@@ -4220,6 +4457,33 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 	}
 #	endif
 
+#	if defined(BODY_FLUIDS_OPTICS)
+	float3 opticalNormal = dot(fluid.Normal, viewDirection) >= 0.0 ? fluid.Normal : -fluid.Normal;
+	float facing = saturate(dot(opticalNormal, viewDirection));
+	float opticalDepth = 2.0 * fluid.Thickness * lerp(facing, 0.5, fluidContact);
+	float reflectance = fluid.Wet * Color::RGBToLuminance(BRDF::F_Schlick(BodyFluids::Reflectance, facing));
+	float transmission = FluidOptics::Transmission(fluid.Milky, opticalDepth, reflectance);
+	float3 reflected = Color::IrradianceToLinear(Color::Ambient(max(0.0, SharedData::GetAmbient(reflect(-viewDirection, opticalNormal)))));
+#		if defined(DYNAMIC_CUBEMAPS)
+	uint envWidth, envHeight, envMips;
+	DynamicCubemaps::EnvReflectionsTexture.GetDimensions(0, envWidth, envHeight, envMips);
+	if (envWidth > 0) {
+#			if defined(SKYLIGHTING)
+		reflected = DynamicCubemaps::GetDynamicCubemapSpecularIrradiance(opticalNormal, viewDirection, fluid.Roughness, input.WorldPosition.xyz, skylightingSpecularSH, skylightingSpecularFadeOut);
+#			else
+		reflected = DynamicCubemaps::GetDynamicCubemapSpecularIrradiance(opticalNormal, viewDirection, fluid.Roughness, input.WorldPosition.xyz);
+#			endif
+	}
+#		endif
+	float3 scatter = Color::IrradianceToLinear(color.xyz) * fluid.Milky;
+	float3 radiance = scatter + specularColor + reflected * fluid.Wet * FluidEnvironmentReflectance(fluid, viewDirection);
+	float2 displacement = FluidOptics::RefractionUV(input.WorldPosition.xyz, -viewDirection, opticalNormal, opticalDepth, FrameBuffer::CameraViewProj[0]);
+	psout = (PS_OUTPUT)0;
+	psout.Diffuse = float4(PreExposure::Encode(radiance), transmission);
+	psout.MotionVectors = float4(displacement, screenMotionVector);
+	return psout;
+#	else
+
 #	if !defined(DEFERRED)
 	color.xyz = Color::IrradianceToLinear(color.xyz);
 	color.xyz += specularColor;
@@ -4228,11 +4492,16 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 	float3 directLinearColor = color.xyz;
 #		endif
 	float3 specularNormal = worldNormal;
-#		if defined(TRUE_PBR)
+#		if defined(BODY_FLUIDS_VOLUME)
+	specularNormal = fluid.Normal;
+#		elif defined(TRUE_PBR)
 	if (thinSurfaceNormals)
 		specularNormal = PBR::GetThinSurfaceNormal(specularNormal, viewDirection);
 #		endif
 
+#		if defined(BODY_FLUIDS_HIGHLIGHT) && !defined(BODY_FLUIDS_VOLUME)
+	ApplyFluidEnvironmentLayer(fluid, viewDirection, false, specularNormal, material.Roughness, indirectLobeWeights.specular);
+#		endif
 	if (any(indirectLobeWeights.specular > 0)
 #		if defined(WETNESS_EFFECTS)
 	    || any(wetnessReflectance > 0)
@@ -4361,7 +4630,9 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 	color.xyz = 0;
 #	endif
 
-#	if defined(LANDSCAPE) && !defined(LOD_LAND_BLEND)
+#	if defined(BODY_FLUIDS_VOLUME)
+	psout.Diffuse.w = 1.0;
+#	elif defined(LANDSCAPE) && !defined(LOD_LAND_BLEND)
 	psout.Diffuse.w = 0;
 #	else
 #		if !defined(DO_ALPHA_TEST) || defined(SPARKLE)
@@ -4523,6 +4794,11 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 #			endif
 #		endif
 
+#		if defined(BODY_FLUIDS_VOLUME)
+	screenSpaceNormal = normalize(FrameBuffer::WorldToView(fluid.Normal, false));
+#		elif defined(BODY_FLUIDS_HIGHLIGHT)
+	ApplyFluidEnvironmentLayer(fluid, viewDirection, true, screenSpaceNormal, material.Roughness, indirectLobeWeights.specular);
+#		endif
 	psout.Reflectance = float4(indirectLobeWeights.specular, psout.Diffuse.w);
 	psout.NormalGlossiness = float4(GBuffer::EncodeNormal(screenSpaceNormal), saturate(1.0 - material.Roughness), psout.Diffuse.w);
 
@@ -4534,6 +4810,9 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 
 #		if defined(SSS) && defined(SKIN)
 	float skinSSSAmount = baseColor.a;
+#			if defined(BODY_FLUIDS_VOLUME)
+	skinSSSAmount *= fluidSkin;
+#			endif
 #			if defined(CS_SKIN_SHADING)
 	if (skinEnabled)
 		skinSSSAmount *= skinData.sssParams.z;
@@ -4649,6 +4928,28 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 #		undef LANDSCAPE_PARALLAX_ENABLED
 #	endif
 
+#	if defined(BODY_FLUIDS_PS) && defined(DEFERRED)
+	BodyFluids::ShadeSurface(fluid, psout.Masks);
+#	endif
+#	if defined(BODY_FLUIDS_PS)
+	uint fluidDebug = (Permutation::ExtraFeatureDescriptor >> BodyFluids::DebugViewShift) & 0xFu;
+	[branch] if (fluidDebug != 0u && fluid.Thickness > 0.0)
+	{
+#		if defined(BODY_FLUIDS_VOLUME)
+		const bool showFluidDiagnostic = true;
+#		else
+		const bool showFluidDiagnostic = fluidDebug > 2u;
+#		endif
+		if (showFluidDiagnostic) {
+			psout.Diffuse.rgb = BodyFluids::DebugColor(fluidDebug, fluid, input.Position.z, viewPosition.z, int2(input.Position.xy), screenUV, specularColor);
+#		if defined(DEFERRED)
+			psout.Specular.rgb = 0.0;
+			psout.Reflectance.rgb = 0.0;
+			psout.Masks.x = 0.0;
+#		endif
+		}
+	}
+#	endif
 	psout.Diffuse.rgb = PreExposure::EncodeScene(psout.Diffuse.rgb);
 #	if defined(DEFERRED)
 	psout.Specular.rgb = PreExposure::EncodeScene(psout.Specular.rgb);
@@ -4666,6 +4967,7 @@ FUR_EARLY_DEPTH_STENCIL PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFro
 #	endif
 
 	return psout;
+#	endif
 }
 
 #endif  // PSHADER

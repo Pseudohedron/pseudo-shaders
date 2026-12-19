@@ -42,6 +42,7 @@
 #include "Features/RenderDoc.h"
 #include "Features/ReverseZ.h"
 #include "Features/TreeWind.h"
+#include "Features/SoftBody.h"
 
 #include "Plugin.h"
 
@@ -732,6 +733,8 @@ namespace SIE
 					defines[lastIndex++] = { "GLINT", nullptr };
 				}
 			}
+			if (descriptor & static_cast<uint32_t>(ShaderCache::LightingShaderFlags::SoftBody))
+				defines[lastIndex++] = { "SOFT_BODY", nullptr };
 			if ((descriptor & static_cast<uint32_t>(ShaderCache::LightingShaderFlags::LandscapeSeams)) != 0) {
 				defines[lastIndex++] = { "LANDSCAPE_SEAMS", nullptr };
 			}
@@ -1073,6 +1076,8 @@ namespace SIE
 				defines[lastIndex++] = { "MOTIONVECTORS_NORMALS", nullptr };
 			}
 
+			if (descriptor & static_cast<uint32_t>(ShaderCache::EffectShaderFlags::SoftBody))
+				defines[lastIndex++] = { "SOFT_BODY", nullptr };
 			if (descriptor & static_cast<uint32_t>(ShaderCache::EffectShaderFlags::Deferred)) {
 				defines[lastIndex++] = { "DEFERRED", nullptr };
 			}
@@ -1334,6 +1339,11 @@ namespace SIE
 
 			// Utility does not take the general feature defines (features that define for every shader type would
 			// change Utility permutations); Tree Wind needs its define here so depth and shadows sway with Lighting.
+			if (descriptor & static_cast<uint32_t>(ShaderCache::UtilityShaderFlags::SoftBody)) {
+				defines[lastIndex++] = { "SOFT_BODY", nullptr };
+				if (::SoftBody::CanCurveUtility(descriptor))
+					defines[lastIndex++] = { "SOFT_BODY_UTILITY_CURVE", nullptr };
+			}
 			if (globals::features::treeWind.loaded && globals::features::treeWind.HasShaderDefine(RE::BSShader::Type::Utility)) {
 				defines[lastIndex++] = { globals::features::treeWind.GetShaderDefineName().data(), nullptr };
 			}
@@ -3771,7 +3781,7 @@ namespace SIE
 		StandaloneShaderClass shaderClass,
 		StandaloneShaderReadyCallback onReady)
 	{
-		const char* profile = shaderClass == StandaloneShaderClass::Vertex ? "vs_5_0" : shaderClass == StandaloneShaderClass::Pixel ? "ps_5_0" :
+		const char* profile = shaderClass == StandaloneShaderClass::Vertex ? "vs_5_0" : shaderClass == StandaloneShaderClass::Pixel ? "ps_5_0" : shaderClass == StandaloneShaderClass::Hull ? "hs_5_0" : shaderClass == StandaloneShaderClass::Domain ? "ds_5_0" :
 		                                                                                                                              "cs_5_0";
 		const std::filesystem::path srcPath{ sourcePath };
 		const auto srcPathStr = Util::WStringToString(sourcePath);
@@ -3823,6 +3833,14 @@ namespace SIE
 				} else if (shaderClass == StandaloneShaderClass::Pixel) {
 					winrt::com_ptr<ID3D11PixelShader> created;
 					result = device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, created.put());
+					shader.attach(created.detach());
+				} else if (shaderClass == StandaloneShaderClass::Hull) {
+					winrt::com_ptr<ID3D11HullShader> created;
+					result = device->CreateHullShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, created.put());
+					shader.attach(created.detach());
+				} else if (shaderClass == StandaloneShaderClass::Domain) {
+					winrt::com_ptr<ID3D11DomainShader> created;
+					result = device->CreateDomainShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, created.put());
 					shader.attach(created.detach());
 				} else {
 					winrt::com_ptr<ID3D11ComputeShader> created;

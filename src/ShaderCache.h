@@ -866,7 +866,9 @@ namespace SIE
 		{
 			Vertex,
 			Pixel,
-			Compute
+			Compute,
+			Hull,
+			Domain
 		};
 
 		/** Receives an owned reference of the requested stage; otherwise follows ComputeShaderReadyCallback. */
@@ -1126,6 +1128,7 @@ namespace SIE
 			TruePbr = 1 << 3,
 			Deferred = 1 << 4,
 			LandscapeSeams = 1 << 5,
+			SoftBody = 1 << 7,
 			// Community Shaders end
 			DetailMaps = 1 << 6,
 			Specular = 1 << 9,
@@ -1252,7 +1255,8 @@ namespace SIE
 			SkyObject = 1 << 24,
 			MsnSpuSkinned = 1 << 25,
 			MotionVectorsNormals = 1 << 26,
-			Deferred = 1 << 27
+			Deferred = 1 << 27,
+			SoftBody = 1 << 29
 		};
 
 		enum class UtilityShaderFlags : uint64_t
@@ -1288,6 +1292,7 @@ namespace SIE
 			LocalMapFogOfWar = 1 << 28,
 			OpaqueEffect = 1 << 29,
 			TruePbr = 1 << 30,
+			SoftBody = 1u << 31,
 		};
 
 		// Shader blocking data for developer mode

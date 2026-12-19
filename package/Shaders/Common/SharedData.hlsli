@@ -987,6 +987,21 @@ namespace SharedData
 		float2 pad;
 	};
 
+	struct SoftBodySettings
+	{
+		float PressureBlanch;
+		uint DebugView;
+		float2 pad;
+	};
+
+	struct BodyFluidsSettings
+	{
+		float Density;
+		float Roughness;
+		float Relief;
+		float TexelSize;
+	};
+
 	cbuffer FeatureData : register(b6)
 	{
 		GrassLightingSettings grassLightingSettings;
@@ -1028,6 +1043,8 @@ namespace SharedData
 		ProceduralNightSkySettings proceduralNightSkySettings;
 		NightEyeSettings nightEyeSettings;
 		RadianceCascadesSettings radianceCascadesSettings;
+		SoftBodySettings softBodySettings;
+		BodyFluidsSettings bodyFluidsSettings;
 	};
 
 	Texture2D<float4> DepthTexture : register(t17);
